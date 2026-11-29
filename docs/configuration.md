@@ -1503,11 +1503,16 @@ schemas are exactly the fixed overhead [`taurus usage`](working-with-it.md#the-c
 exists to report, re-sent on every iteration of every turn. Anthropic is the
 one backend here that serves them back at about a tenth of the price.
 
-Taurus uses two of the four allowed breakpoints:
+Taurus uses three of the four allowed breakpoints:
 
 - one after the system prompt, which also covers the tools rendered before it
-- one on the newest turn, so the cached prefix grows with the conversation
-  instead of resetting each iteration
+- one at the end of the stable history, so the cached prefix grows with the
+  conversation instead of resetting each iteration
+- one where the previous request put that second one, which is the entry this
+  request reads. Anthropic looks back only about twenty blocks from a
+  breakpoint for an earlier entry, and a round of many parallel tool calls is
+  more blocks than that, so without this one a wide round would write the
+  whole conversation to the cache again, at a premium
 
 Cached tokens count toward the input total, so a well-cached turn reports what
 the request carried, not only the part that missed.

@@ -16,7 +16,8 @@
 //! - **Prompt caching is on by default.** The system prompt and tool schemas are
 //!   the fixed overhead `taurus usage` exists to report — re-sent on every
 //!   iteration of every turn — and this is the one backend here that will serve
-//!   them back at a tenth of the price for marking two breakpoints.
+//!   them back at a tenth of the price for marking three breakpoints. See
+//!   `convert.rs` for where they sit.
 
 mod convert;
 mod wire;
