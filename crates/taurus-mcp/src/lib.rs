@@ -97,10 +97,10 @@ pub fn is_mcp_tool(name: &str) -> bool {
 /// manager must hold one per server for as long as its tools are registered.
 struct Connection {
     _service: RunningService<RoleClient, ()>,
-    /// A stdio server's process, which ends when this is dropped: spawned with
-    /// `kill_on_drop`, and after the service so its pipes close first. `None`
-    /// for an HTTP server, which has no process here to end.
-    _child: Option<tokio::process::Child>,
+    /// A stdio server's process tree, which ends when this is dropped, and
+    /// after the service so its pipes close first. `None` for an HTTP server,
+    /// which has no process here to end. See [`ServerProcess`].
+    _child: Option<ServerProcess>,
     /// What it was started from, with every variable filled in. What a reload
     /// compares against to decide whether starting it again would start
     /// anything different. `None` if the entry would not resolve a second
@@ -121,6 +121,30 @@ struct Connection {
     wrapped: std::sync::Mutex<(bool, Vec<Arc<dyn Tool>>)>,
     /// Its prompts, when it offers any. See [`prompts`].
     prompts: Vec<McpPrompt>,
+}
+
+/// A stdio server's process, and everything it started, ended when this is
+/// dropped.
+///
+/// A tree rather than a plain child because a server is so often started
+/// through something else: `npx`, `uvx`, a `.cmd` shim. The child Taurus has
+/// is that launcher, and the server is *its* child, so ending the launcher
+/// alone left the server running after a disconnect or a quit, under its own
+/// name in the process list. Ended from a destructor, so with
+/// [`taurus_process::Tree::end_now`], which waits for nothing async.
+///
+/// Its own process group on Unix also keeps a terminal's Ctrl-C, which the CLI
+/// turns into canceling the turn, from reaching every server as well.
+struct ServerProcess(taurus_process::Tree);
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        // A server that has already exited answers with an error, and that is
+        // the ordinary way for one to be gone.
+        if let Err(error) = self.0.end_now() {
+            tracing::debug!(%error, "ending an MCP server's process tree");
+        }
+    }
 }
 
 /// One server entry as it would actually be started: every `${VAR}` replaced.
@@ -820,7 +844,7 @@ async fn handshake(
     (
         RunningService<RoleClient, ()>,
         Vec<rmcp::model::Tool>,
-        Option<tokio::process::Child>,
+        Option<ServerProcess>,
     ),
     String,
 > {
@@ -847,16 +871,18 @@ async fn handshake(
                     // app has nowhere for an inherited stderr to go, and that
                     // is where a server says why it will not start. See
                     // `StderrTail`.
-                    .stderr(std::process::Stdio::piped())
-                    // Held by the connection and ended with it. See
-                    // `Connection`.
-                    .kill_on_drop(true);
-                let mut spawned = process.spawn().map_err(|e| start_failure(&command, &e))?;
-                let (Some(stdout), Some(stdin)) = (spawned.stdout.take(), spawned.stdin.take())
+                    .stderr(std::process::Stdio::piped());
+                // A tree, held by the connection and ended with it, launcher
+                // and all. See [`ServerProcess`].
+                let mut spawned = ServerProcess(
+                    taurus_process::Tree::spawn(process)
+                        .map_err(|e| start_failure(&command, &e))?,
+                );
+                let (Some(stdout), Some(stdin)) = (spawned.0.take_stdout(), spawned.0.take_stdin())
                 else {
                     return Err("the server started without the pipes it was given".into());
                 };
-                let heard = spawned.stderr.take().map(StderrTail::drain);
+                let heard = spawned.0.take_stderr().map(StderrTail::drain);
                 child = Some(spawned);
                 // Spoken to through its pipes rather than rmcp's own child
                 // transport, so every line is capped on the way in. See
@@ -2314,6 +2340,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, "Hello, Ada");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disconnecting_ends_what_a_launcher_started_and_not_only_the_launcher() {
+        /*
+         * `npx` and `uvx` are the launcher, and the server is their child.
+         * Ending the launcher alone left the server running. Played here by a
+         * shell that starts the stand-in and, beside it, something that writes
+         * a marker unless the whole tree is ended. The stand-in itself exits
+         * once its stdin closes, so the marker is what tells the two apart.
+         */
+        let dir = tempfile::TempDir::new().unwrap();
+        let alive = dir.path().join("alive");
+        let ServerConfig::Stdio {
+            command, args, env, ..
+        } = stand_in(&["search"])
+        else {
+            unreachable!("the stand-in is a stdio server");
+        };
+        let quoted: Vec<String> = std::iter::once(&command)
+            .chain(&args)
+            .map(|word| format!("'{word}'"))
+            .collect();
+        // `; wait` keeps the shell from exec-ing into the server, so the
+        // server is the launcher's child the way it is under `npx`.
+        let line = format!(
+            "(sleep 3 && touch '{}') </dev/null >/dev/null 2>&1 & {}; wait",
+            alive.display(),
+            quoted.join(" ")
+        );
+        let launcher = ServerConfig::Stdio {
+            command: "sh".into(),
+            args: vec!["-c".into(), line],
+            env,
+            disabled: false,
+        };
+
+        let manager = McpManager::new();
+        manager
+            .connect_all(&config_of([("npx-like", launcher)]))
+            .await;
+        let statuses = manager.statuses().await;
+        assert!(statuses[0].connected, "{:?}", statuses[0].error);
+
+        manager.shutdown().await;
+        for _ in 0..100 {
+            assert!(
+                !alive.exists(),
+                "something the launcher started outlived the disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test]

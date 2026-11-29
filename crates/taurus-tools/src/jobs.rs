@@ -202,9 +202,10 @@ struct Job {
     /// [`Output::hear`].
     served: Notify,
     stop: CancellationToken,
-    /// The process group to end at once, where there is one. See
+    /// How to end its whole tree at once, from outside the task that owns it:
+    /// the process group on Unix, the Job Object on Windows. See
     /// [`Jobs::stop_all`].
-    group: Option<u32>,
+    ender: taurus_process::Ender,
     /// The workspace as it stood when this started, until it exits.
     ///
     /// `None` when the caller keeps no checkpoints — a piped run, an example,
@@ -458,7 +459,7 @@ impl Jobs {
             outcome: Mutex::new(None),
             finished: Notify::new(),
             stop: CancellationToken::new(),
-            group: child.group(),
+            ender: child.ender(),
             sweep: Mutex::new(before),
             diffed: Mutex::new(None),
             claimed: Mutex::new(HashSet::new()),
@@ -713,10 +714,8 @@ impl Jobs {
             if job.outcome.lock().unwrap().is_some() {
                 continue;
             }
-            if let Some(group) = job.group {
-                if let Err(trouble) = taurus_process::end_group_now(group) {
-                    tracing::debug!("{trouble}");
-                }
+            if let Err(trouble) = job.ender.end_now() {
+                tracing::debug!("{trouble}");
             }
         }
         let nested: Vec<Arc<Jobs>> = {
@@ -1170,7 +1169,9 @@ mod tests {
     /// goes, runtime and all, with no chance for the task that would have
     /// ended each tree to run. And a delegate's commands are in a roster of
     /// their own, which stopping the workspace's has to reach.
-    #[cfg(unix)]
+    ///
+    /// On every platform. On Windows it is the job that has to be ended here,
+    /// since the process going doesn't end one.
     #[test]
     fn leaving_ends_what_a_delegate_left_running_as_the_runtime_goes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1306,7 +1307,7 @@ mod tests {
             outcome: Mutex::new(None),
             finished: Notify::new(),
             stop: CancellationToken::new(),
-            group: None,
+            ender: taurus_process::Ender::default(),
             sweep: Mutex::new(None),
             diffed: Mutex::new(None),
             claimed: Mutex::new(HashSet::new()),
@@ -1555,7 +1556,7 @@ mod tests {
             outcome: Mutex::new(None),
             finished: Notify::new(),
             stop: CancellationToken::new(),
-            group: None,
+            ender: taurus_process::Ender::default(),
             sweep: Mutex::new(None),
             diffed: Mutex::new(None),
             claimed: Mutex::new(HashSet::new()),

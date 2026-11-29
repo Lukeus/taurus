@@ -756,16 +756,6 @@ the backlog, and they're the minority.
   happens once, in a commit, against the source. A person can do that
   properly; a model emitting a package name at runtime can't. See
   [MCP servers](configuration.md#mcp-servers).
-- **Stopping a stdio MCP server ends only the program Taurus started.** A
-  server launched through `npx`, `uvx` or a `.cmd` shim is that launcher's
-  child, and when Taurus disconnects or quits, the launcher is killed and the
-  server under it can be left running. Hooks and background commands don't
-  have this problem: they run in a process group (on Windows, a Job Object),
-  and the whole group is ended. Doing the same for MCP servers means ending
-  the group when a connection is dropped, which needs the async kill to run
-  from a destructor and the Windows path checked on Windows. That isn't built
-  yet. Until it is, a server that outlives a quit shows up in your process
-  list under its own name.
 - **A switched-off server's cost is only as fresh as the last time it ran.**
   The panel prices it from what it listed when it last connected, and says
   when that was. A server that has never run here, or whose command or URL has
@@ -1931,11 +1921,16 @@ the backlog, and they're the minority.
   turn. The cost is that problems in a *different* theme, in a file you
   aren't using, aren't reported until you open Settings › Appearance.
 - **Ending a child reaches its whole tree — everything that stayed inside
-  it.** A hook that hits its timeout, a background command that's Stopped,
-  and a skill's script are all usually a shell or an interpreter. Killing the
-  child alone would reach `/bin/sh` or `cmd.exe` and leave the linter, the
-  build or the watcher running while the app reported it stopped. So each
-  starts as a tree (`taurus_process::Tree`).
+  it.** A hook that hits its timeout, a command that's Stopped or times out,
+  a skill's script, and a stdio MCP server are all usually a shell, an
+  interpreter or a launcher. Killing the child alone would reach `/bin/sh`,
+  `cmd.exe` or `npx` and leave the linter, the build or the server running
+  while the app reported it stopped. So each starts as a tree
+  (`taurus_process::Tree`). A foreground command's tree is also ended when its
+  own shell exits, so what it forked can't write after the look at the
+  protected files. An MCP server's tree is ended when its connection is
+  dropped, from a destructor, so a disconnect or a quit doesn't leave the
+  server under an `npx` running.
 
   On Unix that's a process group of its own, ended with
   `kill -KILL -- -<pgid>`. On Windows it's a Job Object: the child starts
@@ -1943,10 +1938,15 @@ the backlog, and they're the minority.
   after that is in the job, however its parents come and go. Both are tested
   against a real tree on every platform in CI. That includes a grandchild
   whose parent has already exited, the shape an npm `.cmd` shim leaves every
-  time. The cost on Unix is a fork of `kill`, and only on a path where
-  something has already hung or been stopped by hand. On Windows it's a
-  snapshot of the system's threads each time a hook or background command
-  starts, to let the suspended child go.
+  time. The cost on Unix is a fork of `kill`: on a path where something has
+  already hung or been stopped by hand, and once at the end of every
+  foreground command. On Windows it's a snapshot of the system's threads each
+  time a tree starts, to let the suspended child go, and a wait that's polled:
+  every few milliseconds at first, backing off to a tenth of a second. The
+  wait is polled because the job can only be ended through the child, and
+  quitting has to reach it from outside the task waiting on it. A Windows job
+  doesn't end when the app does, since `process-wrap` 9.1 never asks for one
+  that ends with its last handle, so quitting ends each one by hand.
 
   The Unix spelling is a scar twice over. Without the `--`, procps reads
   `-123` as a signal, not a pid, and signals *the caller's* group: eleven of
@@ -1962,23 +1962,18 @@ the backlog, and they're the minority.
   on the child's behalf, such as a scheduled task or a service. Nothing short
   of a container catches those, and a hook or command that does it means to
   leave something running.
-- **A foreground command is killed one process at a time.** A *foreground*
-  `run_command` stays in the parent's process group on purpose. That way a
-  terminal's own Ctrl-C reaches the whole tree without anything in this code
-  having to run first, which is worth more than a group would be. So its
-  timeout kills the shell alone. Making it a tree would be the same small
-  change as above. It hasn't been made, but it has a safety argument now. The
-  look at the files that decide what runs happens when the command's own
-  process exits, so a granted `python3 x.py` that forks, lets the parent go,
-  and writes `.git/config` a second later writes after the look has read the
-  set and found nothing. On macOS the sandbox allows `.git/config` on purpose,
-  so there the look was the only guard on it; on Windows, or on Linux without
-  `bwrap`, that's true of `.git/hooks` as well. Ending what's left in the
-  group before the look would close the plain fork, at the cost of a Ctrl-C
-  that has to go through Taurus. A child that calls `setsid` leaves the group
-  either way, and only a sandbox follows it, which on macOS and Linux it
-  does. Reading the set once more at the next tool call is the other way in,
-  and it's a change to how the look holds its reading.
+- **A foreground command's Ctrl-C goes through Taurus.** A foreground
+  `run_command` is a process group of its own, like a background one, so a
+  terminal's Ctrl-C reaches Taurus and not the command. The CLI turns it into
+  canceling the turn, which ends the tree. If Taurus itself is gone first,
+  killed outright or its terminal closed, nothing ends the tree, and the
+  command runs on until it finishes. A program that opens `/dev/tty` itself
+  (an `ssh` password prompt, `gpg`'s pinentry) isn't in the terminal's
+  foreground group either, so it stops at its first read until the timeout
+  ends it, instead of taking keystrokes meant for Taurus. Something the
+  command meant to leave running (`server &`) is ended with it; `background:
+  true` is the way to keep one. A child that calls `setsid` leaves the group,
+  and only a sandbox follows it, which on macOS and Linux it does.
 - **The built-in voice is the operating system's.** It sounds different on
   each platform, and on Linux it's `espeak-ng`, which is robotic. One neural
   voice downloaded on first use, the way the speech model is, would sound the
