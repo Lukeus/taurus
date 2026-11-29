@@ -3685,6 +3685,49 @@ async fn the_model_last_used_is_remembered_per_workspace() {
 }
 
 #[tokio::test]
+async fn remembering_the_model_writes_nothing_into_the_workspace() {
+    // It used to write `.taurus/settings.json` after every turn: an untracked
+    // folder in the repository, and a trust prompt over a file Taurus wrote.
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, _home) = host(&workspace);
+    host.set_workspace(&workspace).await.unwrap();
+    host.remember_session("ollama", "qwen-coder").await;
+
+    assert!(!workspace.join(".taurus").exists());
+    assert_eq!(
+        crate::config::last_used(&workspace),
+        Some(crate::config::LastUsed {
+            provider: "ollama".into(),
+            model: "qwen-coder".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_untrusted_workspace_still_reopens_on_its_own_model() {
+    // Kept in the user's home, so it needs no trust to be read back. Kept in
+    // the workspace, it was never read until the workspace was trusted.
+    let first_dir = TempDir::new().unwrap();
+    let first = first_dir.path().canonicalize().unwrap();
+    let second_dir = TempDir::new().unwrap();
+    let second = second_dir.path().canonicalize().unwrap();
+    let (host, _home) = host(&first);
+    crate::trust::revoke(&first).unwrap();
+
+    host.set_workspace(&first).await.unwrap();
+    host.remember_session("ollama", "qwen-coder").await;
+    host.set_workspace(&second).await.unwrap();
+    host.remember_session("ollama", "gemma3").await;
+
+    host.set_workspace(&first).await.unwrap();
+    assert_eq!(
+        host.settings().await.last_model.as_deref(),
+        Some("qwen-coder")
+    );
+}
+
+#[tokio::test]
 async fn a_broken_workspace_config_is_reported_rather_than_swallowed() {
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
