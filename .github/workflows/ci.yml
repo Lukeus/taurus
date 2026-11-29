@@ -209,6 +209,11 @@ jobs:
       # glob. See `df::table_url`.
       - run: cargo test -p taurus-process -p taurus-tools -p taurus-skills -p taurus-mcp -p taurus-hooks -p taurus-data
 
+      # How a conversation is written to disk. A file lock that Windows refused
+      # for a handle opened to append alone stopped every transcript from being
+      # written there, and nothing caught it because these ran on Linux only.
+      - run: cargo test -p taurus-host --lib sessions::
+
       # Through the same script a contributor runs, in the default shell of each
       # OS. Pinning this step to bash was what kept a Windows-only break in the
       # script invisible to a matrix that includes Windows.
