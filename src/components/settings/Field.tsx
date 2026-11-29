@@ -48,7 +48,7 @@ export function same(a: unknown, b: unknown): boolean {
  */
 export function FromProject({ field }: { field: string }) {
   const status = useStore((s) => s.status);
-  if (!status?.settings.from_project.includes(field)) return null;
+  if (!status?.settings?.from_project?.includes(field)) return null;
   return (
     <p className="hint">
       This project's <code>.taurus/settings.json</code> sets this, so that's

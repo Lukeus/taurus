@@ -200,14 +200,20 @@ impl Host {
     ///
     /// A refused write is returned and changes nothing in memory, so the list
     /// in use stays the one on disk.
+    ///
+    /// Applied through the same local reload a hand edit gets. Swapping the
+    /// list alone left everything resolved *from* it stale until the next
+    /// reload: a sub-agent's `provider:`, `search_code`'s embedding provider,
+    /// and the Providers, Routes and Agents problems. A provider deleted here
+    /// went on being called by the agents that named it, and the route that
+    /// named it showed no problem. The reload records the fingerprint too, so
+    /// the next turn doesn't read this write again.
     pub async fn set_providers(&self, providers: Vec<ProviderConfig>) -> Result<(), String> {
         config::save_providers(&providers)?;
-        let workspace = self.workspace.read().await.clone();
-        // This write is already applied below; the next turn needn't reload
-        // for it.
-        *self.providers_seen.write().await = provider_freshness(&workspace);
-        let (effective, _) = config::load_providers(Some(&workspace));
-        *self.providers.write().await = effective;
+        self.reload_local().await;
+        // Unconditionally, as before: `reload_local` forgets only when the
+        // effective list moved, and a workspace override can leave it equal
+        // while the global entry underneath it changed.
         self.forget_providers();
         Ok(())
     }

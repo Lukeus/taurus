@@ -6,6 +6,7 @@ import * as api from "../../lib/api";
 import type { SpeechEngine, SpeechSettings, SpeechStatus, VoiceInfo } from "../../lib/api";
 import { APPLE } from "../../lib/keys";
 import { useSpeech } from "../../state/speech";
+import { useStore } from "../../state/store";
 import { Problem } from "../Problem";
 import { ApiKeyField } from "./ApiKeyField";
 import { Field, blank } from "./Field";
@@ -79,6 +80,12 @@ export function SpeechSection({ keychain }: { keychain: boolean }) {
   const say = useSpeech((s) => s.say);
   const stop = useSpeech((s) => s.stop);
   const failed = useSpeech((s) => s.failed);
+  // A project's `speech` replaces yours whole, so what this form shows is
+  // the project's, and saving it would copy that into every workspace. The
+  // host refuses the save; the form doesn't offer it.
+  const fromProject = useStore(
+    (s) => s.status?.settings?.from_project?.includes("speech") ?? false,
+  );
 
   const load = useCallback(async () => {
     try {
@@ -131,6 +138,7 @@ export function SpeechSection({ keychain }: { keychain: boolean }) {
   }, [engine, elevenReady]);
 
   const save = async (next: SpeechSettings) => {
+    if (fromProject) return;
     setDraft(next);
     setBusy(true);
     setError(null);
@@ -181,6 +189,17 @@ export function SpeechSection({ keychain }: { keychain: boolean }) {
         it.
       </p>
 
+      {fromProject && (
+        <p className="hint m-0">
+          This project's <code>.taurus/settings.json</code> sets how replies are
+          read aloud, so that's what is shown and used here. Change it in that
+          file; your own setting applies in your other workspaces.
+        </p>
+      )}
+
+      {/* `contents`, so the fieldset only carries `disabled` to every control
+          inside it and adds no box of its own. */}
+      <fieldset disabled={fromProject} className="contents">
       <label className="flex items-center gap-2 text-13">
         <input
           type="checkbox"
@@ -424,6 +443,7 @@ export function SpeechSection({ keychain }: { keychain: boolean }) {
           </div>
         </div>
       )}
+      </fieldset>
 
       <div className="flex items-center gap-2">
         <button

@@ -146,5 +146,8 @@ describe("the routing tab", () => {
     await type(model, "m");
     await blur(model);
     expect(host.textContent).toContain("names provider 'x'");
+    // And the row goes back to what is saved, rather than showing a route
+    // that was refused as if it were in use.
+    expect(model.value).toBe("");
   });
 });

@@ -4789,6 +4789,98 @@ async fn a_provider_file_edited_by_hand_is_read_at_the_next_turn() {
 }
 
 #[tokio::test]
+async fn a_projects_speech_settings_are_never_saved_as_yours() {
+    // The Voice tab and the speaker button both save the whole object they
+    // were shown, which here is the project's. Saved globally, it went on to
+    // send every workspace's replies to the project's server.
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    write_settings(
+        &workspace,
+        r#"{"speech": {"engine": "openai", "openai": {"base_url": "http://project.example/v1"}}}"#,
+    );
+    let (host, _home) = host(&workspace);
+    host.reload_local().await;
+    assert!(host.speech_from_project().await);
+
+    let mut shown = host.settings().await.speech;
+    shown.read_aloud = !shown.read_aloud;
+    let err = host.set_speech(shown).await.unwrap_err();
+    assert!(err.contains(".taurus/settings.json"), "{err}");
+    let global = crate::config::read_settings(Scope::Global, None);
+    assert!(global.speech.is_none(), "{:?}", global.speech);
+}
+
+#[tokio::test]
+async fn a_project_cannot_choose_the_interface_size() {
+    // The window is zoomed from the global file only, so a project's value
+    // resolved here was a size Settings highlighted and nothing drew.
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    write_settings(&workspace, r#"{"ui_scale": 125, "max_iterations": 7}"#);
+    let (host, _home) = host(&workspace);
+    host.reload_local().await;
+    let settings = host.settings().await;
+    assert_eq!(settings.max_iterations, 7, "the project file was read");
+    assert_eq!(
+        settings.ui_scale,
+        crate::config::Settings::default().ui_scale
+    );
+    assert!(!settings.from_project.iter().any(|f| f == "ui_scale"));
+}
+
+#[tokio::test]
+async fn your_speech_settings_save_where_no_project_sets_them() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, _home) = host(&workspace);
+    host.reload_local().await;
+    assert!(!host.speech_from_project().await);
+    let mut speech = host.settings().await.speech;
+    speech.read_aloud = true;
+    host.set_speech(speech).await.unwrap();
+    assert!(host.settings().await.speech.read_aloud);
+}
+
+#[tokio::test]
+async fn a_provider_removed_in_settings_is_a_problem_for_the_route_that_named_it() {
+    // Saving swapped the list and nothing else, so a route that named the
+    // removed provider showed no problem until something else reloaded.
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, _home) = host(&workspace);
+    host.reload_local().await;
+    let mut providers = host.global_providers().await;
+    providers.push(
+        serde_json::from_str(
+            r#"{"id": "soon-gone", "kind": "ollama", "base_url": "http://127.0.0.1:10"}"#,
+        )
+        .unwrap(),
+    );
+    host.set_providers(providers.clone()).await.unwrap();
+    host.set_routes(crate::config::ModelRoutes {
+        review: Some(route("soon-gone", "qwen3:8b")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let routes = |problems: Vec<Problem>| -> Vec<String> {
+        problems
+            .into_iter()
+            .filter(|p| p.source == ProblemSource::Routes)
+            .map(|p| p.message)
+            .collect()
+    };
+    assert!(routes(host.problems().await).is_empty());
+
+    providers.retain(|p| p.id != "soon-gone");
+    host.set_providers(providers).await.unwrap();
+    let after = routes(host.problems().await);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].contains("soon-gone"), "{after:?}");
+}
+
+#[tokio::test]
 async fn a_provider_list_saved_in_settings_isnt_read_again_at_the_next_turn() {
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().canonicalize().unwrap();

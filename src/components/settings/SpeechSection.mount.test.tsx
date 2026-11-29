@@ -103,3 +103,33 @@ describe("the OpenAI-shaped voice", () => {
     act(() => root.unmount());
   });
 });
+
+describe("speech a project sets", () => {
+  it("is shown but not saved as yours", async () => {
+    const { useStore } = await import("../../state/store");
+    const before = useStore.getState().status;
+    useStore.setState({
+      status: { settings: { from_project: ["speech"] } } as unknown as typeof before,
+    });
+    const saved: unknown[] = [];
+    invoke.mockImplementation((command: string, args?: { settings?: unknown }) => {
+      if (command === "speech_status") return Promise.resolve(STATUS);
+      if (command === "save_speech_settings") saved.push(args?.settings);
+      return Promise.resolve([]);
+    });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<SpeechSection keychain />));
+    await act(async () => {});
+
+    expect(host.textContent).toContain(".taurus/settings.json");
+    const box = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(box.matches(":disabled")).toBe(true);
+    await act(async () => box.click());
+    expect(saved).toEqual([]);
+
+    act(() => root.unmount());
+    useStore.setState({ status: before });
+  });
+});
