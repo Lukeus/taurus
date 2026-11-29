@@ -62,6 +62,10 @@ pub struct WireMessage {
     /// the call that produced it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// The reasoning behind an assistant's tool calls, in the turn still
+    /// going. See [`crate::convert::messages_to_wire`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
