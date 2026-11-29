@@ -22,7 +22,7 @@ use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::pty::{strip_ansi, EscapeCarry};
 use crate::budget::OutputBudget;
@@ -244,12 +244,15 @@ impl Tool for RunCommand {
             }
         }
 
-        let mut child = piped(program, args, &cwd, input.stdin.is_some())
-            .spawn()
-            .map_err(|e| match &fenced {
-                Some(_) => cannot_start_fenced(e),
-                None => cannot_start(e),
-            })?;
+        // A tree, like a background command, so a timeout, a Stop and the
+        // command's own exit each end everything it started and not the shell
+        // alone. See [`piped`] for what that costs a terminal's Ctrl-C.
+        let mut child =
+            taurus_process::Tree::spawn(piped(program, args, &cwd, input.stdin.is_some()))
+                .map_err(|e| match &fenced {
+                    Some(_) => cannot_start_fenced(e),
+                    None => cannot_start(e),
+                })?;
 
         // Drain the pipes concurrently with the wait. A child that fills its
         // stdout buffer blocks forever if nobody is reading, which would turn
@@ -260,12 +263,12 @@ impl Tool for RunCommand {
         // into stdout and stderr is kept for the model, which is reading the
         // result rather than watching it.
         let drain_stdout = spawn_stream(
-            child.stdout.take(),
+            child.take_stdout(),
             ctx.progress.clone(),
             SpillTo::new("stdout", ctx),
         );
         let drain_stderr = spawn_stream(
-            child.stderr.take(),
+            child.take_stderr(),
             ctx.progress.clone(),
             SpillTo::new("stderr", ctx),
         );
@@ -276,11 +279,16 @@ impl Tool for RunCommand {
         // pipe holds: the child waits for its output to be read, and nothing
         // reads it until every byte of its input has gone in — a wait no
         // timeout could end, because the timeout had not started.
-        let feed = feed_stdin(child.stdin.take(), input.stdin.as_deref());
+        let feed = feed_stdin(child.take_stdin(), input.stdin.as_deref());
         let status = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => {
-                let _ = child.start_kill();
+                // Before returning, because the look at the protected files
+                // runs once this call has, and a tree still running could
+                // write after it.
+                if let Err(error) = child.end().await {
+                    debug!(%error, "ending a canceled command's tree");
+                }
                 return Err(ToolError::Canceled);
             }
             result = tokio::time::timeout(timeout, async {
@@ -293,7 +301,9 @@ impl Tool for RunCommand {
             Ok(Ok(status)) => status,
             Ok(Err(e)) => return Err(ToolError::Failed(e.to_string())),
             Err(_) => {
-                let _ = child.start_kill();
+                if let Err(error) = child.end().await {
+                    debug!(%error, "ending a timed-out command's tree");
+                }
                 // What it printed is kept. A test run that hangs on its last
                 // test has already said which ones passed, and a bare "timed
                 // out" sends the model to run the whole thing again and pay
@@ -317,6 +327,13 @@ impl Tool for RunCommand {
             drain_stdout.settled(KILL_GRACE),
             drain_stderr.settled(KILL_GRACE)
         );
+        // Whatever the shell left behind is ended with it, whether or not it
+        // still holds the output: `(sleep 1; git config …) >/dev/null &` has
+        // let go of the pipes and would otherwise write after the look at the
+        // protected files, which runs once this call returns. Something meant
+        // to outlive the call is what `background` is for. A group that has
+        // already emptied answers with an error, which is the ordinary case.
+        let _ = child.end().await;
         let (stdout, stderr) =
             tokio::join!(shown(stdout, "stdout", ctx), shown(stderr, "stderr", ctx));
         let mut report = report_for(code, &stdout, Some(&stderr));
@@ -474,15 +491,19 @@ pub(super) fn timed_out(after: Duration, pty: bool, printed: &str) -> String {
 
 /// A command with three pipes, the way both paths want it.
 ///
-/// Built here and started by each path itself, because the two start it
-/// differently. The foreground starts a plain child, left in Taurus's own
-/// process group on purpose: a command there is one the terminal's own Ctrl-C
-/// reaches, whole tree included, without anything here having to run first —
-/// and that is worth keeping over a tree this code would then have to end
-/// itself. A background command is ended deliberately later — by Stop, or by
-/// the workspace closing — so it starts as a [`taurus_process::Tree`], whose
-/// whole tree goes with it: the child of a `sh -c` is the shell rather than
-/// the program somebody wanted stopped.
+/// Both paths start it as a [`taurus_process::Tree`], whose whole tree goes
+/// when it is ended: the child of a `sh -c` is the shell rather than the
+/// program somebody wanted stopped. A background command is ended later, by
+/// Stop or by the workspace closing. A foreground one is ended by its timeout,
+/// by Stop, and by its own shell exiting, so nothing it forked is left to
+/// write after the look at the protected files has run.
+///
+/// The price is a terminal's Ctrl-C. A tree is a process group of its own, so
+/// the signal reaches Taurus and not the command, and it is Taurus that ends
+/// it: the CLI turns Ctrl-C into canceling the turn, which ends the tree from
+/// the cancel arm. A program that opens `/dev/tty` itself is no longer in the
+/// terminal's foreground group either, so it stops at its first read until the
+/// timeout ends it, rather than taking keystrokes meant for Taurus.
 fn piped(program: String, args: Vec<String>, cwd: &std::path::Path, stdin: bool) -> Command {
     let mut command = Command::new(program);
     crate::login_path::apply(&mut command)
@@ -803,11 +824,11 @@ where
 pub(super) const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Said when a command exited and something it started still holds its output.
-const LEFT_RUNNING: &str = "\n\n[taurus] The command exited, but something it started is still \
+const LEFT_RUNNING: &str = "\n\n[taurus] The command exited, but something it started was still \
                             running and holding its output open, so this is what it had printed \
-                            by then. Nothing after this is captured, and it won't be stopped for \
-                            you. To keep reading something long-lived, run it with background \
-                            set to true rather than with `&`.";
+                            by then, and what was left running has been stopped. To keep \
+                            something long-lived running, run it with background set to true \
+                            rather than with `&`.";
 
 /// A pipe being read to its end, and what it has said so far.
 ///
@@ -1484,6 +1505,109 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::Canceled));
+    }
+
+    /// A grandchild that writes `alive` after `delay` seconds, unless it was
+    /// ended first, having let go of the command's output so nothing waits on
+    /// it. The shape of `python3 x.py` forking and letting its parent exit.
+    #[cfg(unix)]
+    fn detached_writer(alive: &std::path::Path, delay: u32) -> String {
+        format!(
+            "(sleep {delay} && touch '{}') </dev/null >/dev/null 2>&1 &",
+            alive.display()
+        )
+    }
+
+    /// Watches `alive` for long enough that a grandchild still running would
+    /// have written it.
+    #[cfg(unix)]
+    async fn never_appears(alive: &std::path::Path, what: &str) {
+        for _ in 0..80 {
+            assert!(!alive.exists(), "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_foreground_command_forked_is_ended_before_the_call_returns() {
+        /*
+         * The look at the protected files runs once this call returns, so a
+         * fork left running could write `.git/config` after it had looked.
+         * Ending the tree on the shell's exit is what closes that.
+         */
+        let (ctx, dir) = test_ctx();
+        let alive = dir.path().join("alive");
+        let out = RunCommand
+            .execute(
+                serde_json::json!({
+                    "command": format!("{} echo started", detached_writer(&alive, 1)),
+                    "timeout_secs": 30
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .to_text()
+            .to_string();
+        assert!(out.contains("started"), "{out}");
+        never_appears(
+            &alive,
+            "a fork outlived the foreground command that started it",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_ends_what_the_command_started_and_not_only_the_shell() {
+        let (ctx, dir) = test_ctx();
+        let alive = dir.path().join("alive");
+        let started = std::time::Instant::now();
+        let err = RunCommand
+            .execute(
+                serde_json::json!({
+                    "command": format!("sleep 2 && touch '{}'", alive.display()),
+                    "timeout_secs": 1
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        // The tree went, pipes and all, so the wait for output is not the
+        // grace period's.
+        assert!(
+            started.elapsed() < Duration::from_millis(1900),
+            "took {:?}",
+            started.elapsed()
+        );
+        never_appears(&alive, "the shell's child outlived the timeout").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canceling_ends_what_the_command_started() {
+        let (ctx, dir) = test_ctx();
+        let alive = dir.path().join("alive");
+        let cancel = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        });
+        let err = RunCommand
+            .execute(
+                serde_json::json!({
+                    "command": format!("sleep 1 && touch '{}'", alive.display()),
+                    "timeout_secs": 30
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Canceled));
+        never_appears(&alive, "the shell's child outlived Stop").await;
     }
 
     #[tokio::test]

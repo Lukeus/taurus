@@ -7,13 +7,16 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(windows)]
 use process_wrap::tokio::ChildWrapper;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// A child process, started so that it can be ended together with everything
 /// it starts.
 ///
 /// For a child something will later end on purpose: a hook that hits its
-/// timeout, a background command that is stopped. Both are nearly always a
-/// shell, so the child is `/bin/sh` or `cmd.exe` and the work is *its* child —
+/// timeout, a command that is stopped or times out, an MCP server whose
+/// connection is dropped. Nearly all are a shell or a launcher, so the child is
+/// `/bin/sh`, `cmd.exe` or `npx` and the work is *its* child —
 /// ending the child alone would leave the linter, the build or the watcher
 /// running while the app said it had stopped. Measured before any of this
 /// existed: a hook whose script ran `sleep 47` left the `sleep` running after
@@ -47,8 +50,15 @@ use process_wrap::tokio::ChildWrapper;
 ///
 /// Ends the child itself, through `kill_on_drop`, and not the tree. The same on
 /// both platforms, so a hook or command that leaves something running and exits
-/// on its own is treated the same way on each: only [`end`](Self::end) reaches
-/// past the child.
+/// on its own is treated the same way on each: only [`end`](Self::end), or an
+/// [`Ender`], reaches past the child.
+///
+/// That includes the process exiting. On Unix a group outlives the process
+/// that made it, and on Windows the job does too: `process-wrap` would ask for
+/// a job that ends with its last handle, but only when it sees its own
+/// `KillOnDrop` wrapper, and in 9.1 the lookup runs on the emptied command (see
+/// [`NoWindow`]), so it never does. A tree that has to go when the app does is
+/// ended through an [`Ender`] on the way out.
 pub struct Tree {
     #[cfg(unix)]
     child: tokio::process::Child,
@@ -58,8 +68,56 @@ pub struct Tree {
     /// shell has exited while something it started holds its stdout open.
     #[cfg(unix)]
     group: Option<u32>,
+    /// Shared with this tree's [`Ender`]s, which is the only way to end a job
+    /// from outside the task that owns the tree: ending one is a call on the
+    /// child, and there's no handle to the job that this workspace could make
+    /// without `unsafe`. Locked only for a call that doesn't block, never
+    /// across an `await`. See [`Tree::wait`].
     #[cfg(windows)]
-    child: Box<dyn ChildWrapper>,
+    child: Arc<Mutex<Box<dyn ChildWrapper>>>,
+}
+
+/// A way to end a [`Tree`] from somewhere that doesn't own it, and can't wait:
+/// a window's close handler, or the last lines of a CLI before it returns.
+///
+/// Cloned out of the tree when it starts, and held beside it. Ending one
+/// waits for nothing async, so it works after the runtime that would have run
+/// [`Tree::end`] is already gone.
+#[derive(Clone, Debug, Default)]
+pub struct Ender {
+    #[cfg(unix)]
+    group: Option<u32>,
+    /// Weak, so an ender kept after its tree was dropped ends nothing rather
+    /// than keeping a finished child's job alive.
+    #[cfg(windows)]
+    child: Option<Weak<Mutex<Box<dyn ChildWrapper>>>>,
+}
+
+impl Ender {
+    /// Ends the tree and everything in it, if it's still there.
+    ///
+    /// An ender for a tree that has already gone, or for no tree at all,
+    /// does nothing and says nothing. A kill that ran and failed says what
+    /// went wrong.
+    pub fn end_now(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            match self.group {
+                Some(group) => end_group_now(group),
+                None => Ok(()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let Some(child) = self.child.as_ref().and_then(Weak::upgrade) else {
+                return Ok(());
+            };
+            let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+            child
+                .start_kill()
+                .map_err(|e| format!("could not end the Job Object the process tree is in: {e}"))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -107,12 +165,6 @@ impl Tree {
     /// A tree that had already exited reports itself as a failure here, with
     /// what `kill` said, so the message says what was asked rather than
     /// claiming something is wrong.
-    /// The process group this tree is, for ending it from somewhere that
-    /// can't wait. See [`end_group_now`].
-    pub fn group(&self) -> Option<u32> {
-        self.group
-    }
-
     pub async fn end(&mut self) -> Result<(), String> {
         let group = kill_group(self.group).await;
         // The leader as well, which the signal to its group has nearly always
@@ -120,6 +172,27 @@ impl Tree {
         // be run, which is then left where it was rather than worse off.
         let _ = self.child.start_kill();
         group
+    }
+
+    /// [`end`](Self::end), for somewhere that can't wait: a destructor.
+    ///
+    /// Runs the same `kill` and waits for it on this thread, which costs a
+    /// fork. For a tree being let go of, such as an MCP server whose
+    /// connection is dropped, where an `npx` launcher's child would otherwise
+    /// go on running once the launcher was killed.
+    pub fn end_now(&mut self) -> Result<(), String> {
+        let group = match self.group {
+            Some(group) => end_group_now(group),
+            None => Ok(()),
+        };
+        let _ = self.child.start_kill();
+        group
+    }
+
+    /// A way to end this tree from somewhere that doesn't own it. See
+    /// [`Ender`].
+    pub fn ender(&self) -> Ender {
+        Ender { group: self.group }
     }
 }
 
@@ -141,27 +214,52 @@ impl Tree {
             // `CreationFlags`. See [`NoWindow`] for why.
             .wrap(NoWindow)
             .spawn()?;
-        Ok(Self { child })
+        Ok(Self {
+            child: Arc::new(Mutex::new(child)),
+        })
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Box<dyn ChildWrapper>> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The child's stdin, if it was piped and has not been taken already.
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin().take()
+        self.child().stdin().take()
     }
 
     /// The child's stdout, if it was piped and has not been taken already.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout().take()
+        self.child().stdout().take()
     }
 
     /// The child's stderr, if it was piped and has not been taken already.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr().take()
+        self.child().stderr().take()
     }
 
     /// Waits for the child itself to exit.
+    ///
+    /// Polled, because the child is shared with this tree's [`Ender`]s and a
+    /// lock held across `process-wrap`'s own `wait` would keep every one of
+    /// them from ending it. Each look is `try_wait`, which doesn't block. It
+    /// starts at a few milliseconds, so a quick hook isn't held up, and backs
+    /// off to a tenth of a second for a long build.
+    ///
+    /// The child itself, as on Unix, and not the whole job: `process-wrap`'s
+    /// `wait` goes on to wait for every process in the job, so a command that
+    /// left something running never counted as finished.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+        let mut pause = std::time::Duration::from_millis(2);
+        loop {
+            // Its own statement, so the lock is let go before the sleep.
+            let exited = self.child().try_wait()?;
+            if let Some(status) = exited {
+                return Ok(status);
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_millis(100));
+        }
     }
 
     /// Ends the child and everything it started, and says what went wrong if
@@ -171,16 +269,22 @@ impl Tree {
     /// to walk, no parent that has to still be alive, and nothing to start
     /// first. A job whose processes have all exited already is ended without
     /// complaint.
-    /// Always `None`: a Job Object ends with the last handle to it, which is
-    /// this process's, so a tree here can't outlive the app that started it.
-    pub fn group(&self) -> Option<u32> {
-        None
+    pub async fn end(&mut self) -> Result<(), String> {
+        self.end_now()
     }
 
-    pub async fn end(&mut self) -> Result<(), String> {
-        self.child
-            .start_kill()
-            .map_err(|e| format!("could not end the Job Object the process tree is in: {e}"))
+    /// [`end`](Self::end), for somewhere that can't wait. Terminating a job
+    /// doesn't wait for anything, so the two are the same call here.
+    pub fn end_now(&mut self) -> Result<(), String> {
+        self.ender().end_now()
+    }
+
+    /// A way to end this tree from somewhere that doesn't own it. See
+    /// [`Ender`].
+    pub fn ender(&self) -> Ender {
+        Ender {
+            child: Some(Arc::downgrade(&self.child)),
+        }
     }
 }
 
