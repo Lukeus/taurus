@@ -2327,8 +2327,84 @@ pub fn settings_problems(workspace: Option<&Path>) -> Vec<String> {
     problems
 }
 
+/// Where the model each workspace was last worked on is kept: the user's own
+/// home, keyed by folder, the way trust is.
+///
+/// Not the workspace's `.taurus/settings.json`, where it used to go. That file
+/// is project config: writing it after every turn left an untracked `.taurus/`
+/// in every repository Taurus touched, and made each of them ask to be trusted
+/// over a file Taurus had written itself. Until it was trusted the workspace's
+/// model was never read back either, so the memory did nothing where it was
+/// most often written.
+const LAST_USED_FILE: &str = "last-used.json";
+
+/// One workspace's entry in [`LAST_USED_FILE`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LastUsed {
+    pub provider: String,
+    pub model: String,
+}
+
+fn last_used_file() -> PathBuf {
+    home_dir().join(LAST_USED_FILE)
+}
+
+fn read_last_used() -> std::collections::BTreeMap<String, LastUsed> {
+    std::fs::read_to_string(last_used_file())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The provider and model `workspace` was last worked on, if it has been.
+///
+/// Not trust-gated: the file is in the user's home and only Taurus writes it,
+/// so a repository has no say in what it holds.
+pub fn last_used(workspace: &Path) -> Option<LastUsed> {
+    read_last_used().remove(&workspace.to_string_lossy().into_owned())
+}
+
+/// Records `provider` and `model` as what `workspace` was last worked on.
+pub fn remember_last_used(workspace: &Path, provider: &str, model: &str) -> Result<(), String> {
+    let mut all = read_last_used();
+    all.insert(
+        workspace.to_string_lossy().into_owned(),
+        LastUsed {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        },
+    );
+    let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+    let path = last_used_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    replace_file(&path, &json).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+}
+
+/// Whether a workspace settings file holds only what earlier versions of
+/// Taurus wrote there themselves: the model it was last used with.
+///
+/// Such a file isn't the project's decision, so it isn't asked about: see
+/// [`crate::trust::pending`]. A file that won't parse is not this; it is
+/// somebody's, and it's reported.
+pub(crate) fn only_bookkeeping(workspace: &Path) -> bool {
+    match read_layer(Scope::Workspace, Some(workspace)) {
+        Ok(stored) => stored
+            .keys()
+            .iter()
+            .all(|k| k == "last_provider" || k == "last_model"),
+        Err(_) => false,
+    }
+}
+
 /// Reads both layers and resolves them field by field.
+///
+/// The model the workspace was last worked on wins over both: see
+/// [`last_used`]. A trusted project's own `last_model`, from a version that
+/// wrote it there, is still read beneath that.
 pub fn load_settings(workspace: Option<&Path>) -> Settings {
+    let remembered = workspace.and_then(last_used);
     let workspace = crate::trust::for_reading(workspace);
     let mut merged = read_settings(Scope::Global, workspace);
     let mut project = read_settings(Scope::Workspace, workspace);
@@ -2338,6 +2414,10 @@ pub fn load_settings(workspace: Option<&Path>) -> Settings {
     project.routes = None;
     let from_project = project.keys();
     merged.overlay(project);
+    if let Some(LastUsed { provider, model }) = remembered {
+        merged.last_provider = Some(provider);
+        merged.last_model = Some(model);
+    }
     Settings {
         from_project,
         ..merged.resolve()

@@ -94,7 +94,10 @@ the command palette too, as **Switch to** and its name.
 
 Picking a new workspace closes the conversation on screen and opens what the
 new folder has, as launching there would: its most recent conversation, or a
-fresh one on the provider and model last used there. The one you left is in
+fresh one on the provider and model last used there. That memory is kept in
+`~/.taurus/last-used.json`, keyed by folder, not in the project: Taurus
+writes nothing into a repository to remember it, and an untrusted one
+remembers its model too. The one you left is in
 its own folder's rail, and reopening it there picks up where it stopped. A
 turn sent to a conversation from another folder is refused. The backend
 enforces that, not the window.

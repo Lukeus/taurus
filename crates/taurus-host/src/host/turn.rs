@@ -721,26 +721,26 @@ impl Host {
         self.workspace.read().await.clone()
     }
 
-    /// Records the provider and model just used, in both layers.
+    /// Records the provider and model just used: globally, and for this
+    /// workspace.
     ///
-    /// The workspace copy is what makes a repo reopen on the model it was last
-    /// worked in; the global copy is the starting point for a workspace that
-    /// has no memory of its own yet.
+    /// The workspace's entry is what makes a repo reopen on the model it was
+    /// last worked in; the global one is the starting point for a workspace
+    /// that has no memory of its own yet. Both are kept in the user's home,
+    /// never in the workspace: see [`config::last_used`].
     pub async fn remember_session(&self, provider_id: &str, model: &str) {
         let workspace = self.workspace.read().await.clone();
-        for (scope, dir) in [
-            (Scope::Global, None),
-            (Scope::Workspace, Some(workspace.as_path())),
-        ] {
-            // Logged rather than returned: remembering the model is a side
-            // effect of a turn that has already happened, and a settings file
-            // that won't parse is reported on its own by the next reload.
-            if let Err(e) = config::edit_settings(scope, dir, |s| {
-                s.last_provider = Some(provider_id.to_string());
-                s.last_model = Some(model.to_string());
-            }) {
-                tracing::warn!(error = %e, "could not remember the model");
-            }
+        // Logged rather than returned: remembering the model is a side
+        // effect of a turn that has already happened, and a settings file
+        // that won't parse is reported on its own by the next reload.
+        if let Err(e) = config::edit_settings(Scope::Global, None, |s| {
+            s.last_provider = Some(provider_id.to_string());
+            s.last_model = Some(model.to_string());
+        }) {
+            tracing::warn!(error = %e, "could not remember the model");
+        }
+        if let Err(e) = config::remember_last_used(&workspace, provider_id, model) {
+            tracing::warn!(error = %e, "could not remember this workspace's model");
         }
 
         let mut settings = self.settings.write().await;

@@ -88,8 +88,11 @@ Your own `~/.taurus` still applies in full, so Taurus works normally in a fresh
 clone. It just doesn't take instructions from the clone.
 
 **Taurus asks nothing about a workspace that has no config of its own**, which
-is most of them. The question only appears when the folder actually holds
-something, and it lists what:
+is most of them. A `.taurus/settings.json` holding only `last_provider` and
+`last_model` doesn't count: earlier versions wrote that into every workspace
+themselves, and the model a folder was last used with is now kept in
+`~/.taurus/last-used.json` instead. The question only appears when the folder
+actually holds something, and it lists what:
 
 ```
 This project has configuration Taurus is not reading.
