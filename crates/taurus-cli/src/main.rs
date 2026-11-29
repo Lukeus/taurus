@@ -716,6 +716,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
 
         Command::Models { session } => {
             let host = build_host(&session, Policy::default(), servers).await?.host;
+            host.require_provider(session.provider.as_deref()).await?;
             let (provider_id, _) = host
                 .resolve_model(session.provider.as_deref(), None)
                 .await?;

@@ -22,7 +22,7 @@ would write one project's overrides into the file every other project reads.
 | `providers.json` | Backends, including the header a key is sent in. Never the key itself, which lives in the OS keychain or an env var. Edit it by hand while the app is open and your next message uses the new list. | Overrides and additions for this project. |
 | `mcp.json` | MCP servers over stdio or HTTP, in the same format Claude Desktop uses. Values may name env vars, and `env` and `headers` may name [saved credentials](#saved-credentials). The **MCP** panel reads and writes it; **Edit mcp.json** opens it. | Extra servers, or `{"disabled": true}` to switch an inherited one off. |
 | `search.json` | Web search backends and which one is active. Never the key itself, which lives in the OS keychain or an env var, as with providers. | A different backend for this project, or field overrides on an inherited one. |
-| `settings.json` | Last workspace, the two synthesis toggles, `shell_integration` (whether the terminal dock marks each command; on by default), theme and theme id, fallback model, `max_iterations`, `max_concurrent_agents` (how many sub-agents one message runs at once, 2 by default, 1 to 8, see [how many run at once](capabilities.md#how-many-run-at-once)), `context_strategy` (`compact` or `relay`, see [the context window](working-with-it.md#the-context-window)), `context_limit` (the working context in tokens, 200,000 by default, `0` for the model's whole window), `plugins`, which plugins are switched on or off, `voice_model`, the speech model the mic transcribes with (`base.en` by default, see [Talking instead of typing](working-with-it.md#talking-instead-of-typing)), `voice_language`, the language the multilingual models expect (a code such as `en` or `de`, or `auto`, the default), `notify_when_done` (on by default), `verify_changes`, whether a turn that changed files and ran nothing is asked once to check its work (on by default, see [Checking its work](working-with-it.md#one-thing-extends-a-turn)), `ui_scale` (the interface size in percent, 75 to 150), `terminal_shell` (read from this file only, never a project's), `checkpoint_clone_limit_gb` (how much one workspace's kept clones of large and binary files may hold, 20 by default, `0` for none, also read from this file only; see [Rewinding a turn](safety.md#rewinding-a-turn)), `terminal_font` and `terminal_font_size`, and `speech`, which reads replies aloud: `read_aloud` (off by default), `engine` (`system`, `elevenlabs` or `openai`), and each engine's own voice, model and `api_key_env` (plus `base_url` and `api_key_header` for `openai`, see [Reading replies aloud through the same gateway](#reading-replies-aloud-through-the-same-gateway)), kept so switching engines loses nothing (see [Hearing replies read aloud](working-with-it.md#hearing-replies-read-aloud)). A file that doesn't parse is shown at the top of **Settings › Behavior**, and the app won't write to it until you fix or delete it, so a typo never costs you the rest of the file. | The provider and model this project was last worked in, a step limit for turns here, how many sub-agents run at once, the context strategy, and the working context. Settings always writes the global file; when this one sets a value, **Settings › Behavior** says so under that control, because this one wins here. |
+| `settings.json` | Last workspace, the two synthesis toggles, `shell_integration` (whether the terminal dock marks each command; on by default), theme and theme id, fallback model, `max_iterations`, `max_concurrent_agents` (how many sub-agents one message runs at once, 2 by default, 1 to 8, see [how many run at once](capabilities.md#how-many-run-at-once)), `context_strategy` (`compact` or `relay`, see [the context window](working-with-it.md#the-context-window)), `context_limit` (the working context in tokens, 200,000 by default, `0` for the model's whole window), `plugins`, which plugins are switched on or off, `voice_model`, the speech model the mic transcribes with (`base.en` by default, see [Talking instead of typing](working-with-it.md#talking-instead-of-typing)), `voice_language`, the language the multilingual models expect (a code such as `en` or `de`, or `auto`, the default), `notify_when_done` (on by default), `verify_changes`, whether a turn that changed files and ran nothing is asked once to check its work (on by default, see [Checking its work](working-with-it.md#one-thing-extends-a-turn)), `ui_scale` (the interface size in percent, 75 to 150, read from this file only), `terminal_shell` (read from this file only, never a project's), `checkpoint_clone_limit_gb` (how much one workspace's kept clones of large and binary files may hold, 20 by default, `0` for none, also read from this file only; see [Rewinding a turn](safety.md#rewinding-a-turn)), `terminal_font` and `terminal_font_size`, and `speech`, which reads replies aloud: `read_aloud` (off by default), `engine` (`system`, `elevenlabs` or `openai`), and each engine's own voice, model and `api_key_env` (plus `base_url` and `api_key_header` for `openai`, see [Reading replies aloud through the same gateway](#reading-replies-aloud-through-the-same-gateway)), kept so switching engines loses nothing (see [Hearing replies read aloud](working-with-it.md#hearing-replies-read-aloud)). A project's file can set `speech` too, and then it replaces yours whole in that project: **Settings › Voice** shows it and won't save it as yours, so change it in that file. A file that doesn't parse is shown at the top of **Settings › Behavior**, and the app won't write to it until you fix or delete it, so a typo never costs you the rest of the file. | The provider and model this project was last worked in, a step limit for turns here, how many sub-agents run at once, the context strategy, and the working context. Settings always writes the global file; when this one sets a value, **Settings › Behavior** says so under that control, because this one wins here. |
 | `themes/` | Custom palettes, typefaces, wordmarks, logos, corner radii and column insets. See [Themes](#themes). | Themes that travel with the project, so a repository can brand the app for everyone who opens it. |
 | `sketch-library.excalidrawlib` | The shapes in the sketch editor's library, in Excalidraw's own format. Written when a shape is added or removed; see [Sketching](working-with-it.md#sketching). | Not read. The library is yours, not a project's. |
 | `skills/` | Skills available in every workspace. | Skills that travel with the project. |
@@ -88,8 +88,11 @@ Your own `~/.taurus` still applies in full, so Taurus works normally in a fresh
 clone. It just doesn't take instructions from the clone.
 
 **Taurus asks nothing about a workspace that has no config of its own**, which
-is most of them. The question only appears when the folder actually holds
-something, and it lists what:
+is most of them. A `.taurus/settings.json` holding only `last_provider` and
+`last_model` doesn't count: earlier versions wrote that into every workspace
+themselves, and the model a folder was last used with is now kept in
+`~/.taurus/last-used.json` instead. The question only appears when the folder
+actually holds something, and it lists what:
 
 ```
 This project has configuration Taurus is not reading.
@@ -1389,6 +1392,13 @@ Ollama needs nothing but a `base_url`. Its models are probed: tool support,
 vision, thinking, and the context window all come back from `/api/show`, per
 model tag, remembered for the life of the provider.
 
+Two optional fields are for an Ollama that isn't on your own machine. A key,
+from `api_key_env` or `taurus key set <id>`, goes out as
+`Authorization: Bearer` on every request, for a server behind an
+authenticating proxy or ollama.com's API. A `models` list replaces
+`/api/tags` as the menu, for a server that lists more than you want to pick
+from. Capabilities are still probed per model either way.
+
 The context window it reports is the wrong number for Taurus. A model reports
 the window it was **trained** for. What your machine can serve at a speed
 anyone will wait for is a different number, and nothing on the wire reports
@@ -1419,6 +1429,37 @@ without. A model trained for less than the ceiling keeps its own smaller
 window either way. Taurus only ever takes the smaller of the two, because
 asking for more window than a model has gets you an error, not a larger
 window.
+
+**The cost of a large window depends on the runner.** The table above is
+the llama.cpp runner, which allocates the whole cache up front. Ollama's MLX
+runner on Apple Silicon allocates it as it fills. Measured on
+`qwen3.8:27b-mlx` (trained window 262,144) on a 48 GB machine:
+
+| Allocated | Prompt | Prompt eval | Rate |
+|---|---|---|---|
+| 32,768 | 16,463 | 27.5s | 598 tok/s |
+| 262,144 | 16,357 | 26.2s | 625 tok/s |
+| 262,144 | 65,464 | 136.7s | 479 tok/s |
+
+There a 262,144 ceiling costs nothing until the conversation actually uses
+it. To run a model at its whole quarter-million-token window:
+
+```jsonc
+[{ "id": "ollama", "base_url": "http://localhost:11434", "context_length": 262144 }]
+```
+
+The working context in **Settings → Behavior** still applies on top of
+this, and it's 200,000 by default. Set it to `0`, or to at least the ceiling,
+to fill the whole window; `ollama ps` shows what Ollama actually allocated.
+
+A large window filled cold is slow to read back: after the model was
+unloaded, or once a relay has rewritten the start of the conversation, the
+whole prompt is evaluated again, and Ollama sends nothing while it does. The
+rate falls as the prompt grows, so a full 262,144-token window can take well
+over ten minutes on the machine above. Taurus normally gives up on a
+response after ten minutes of silence. For Ollama it waits as long as the
+ceiling would take to read at 100 tokens a second, if that's longer: about 44
+minutes at 262,144, and the usual ten minutes at the default.
 
 Compaction plans against the same number, by construction: the request
 allocates exactly the window the harness is filling, so the two can't
@@ -1465,11 +1506,16 @@ schemas are exactly the fixed overhead [`taurus usage`](working-with-it.md#the-c
 exists to report, re-sent on every iteration of every turn. Anthropic is the
 one backend here that serves them back at about a tenth of the price.
 
-Taurus uses two of the four allowed breakpoints:
+Taurus uses three of the four allowed breakpoints:
 
 - one after the system prompt, which also covers the tools rendered before it
-- one on the newest turn, so the cached prefix grows with the conversation
-  instead of resetting each iteration
+- one at the end of the stable history, so the cached prefix grows with the
+  conversation instead of resetting each iteration
+- one where the previous request put that second one, which is the entry this
+  request reads. Anthropic looks back only about twenty blocks from a
+  breakpoint for an earlier entry, and a round of many parallel tool calls is
+  more blocks than that, so without this one a wide round would write the
+  whole conversation to the cache again, at a premium
 
 Cached tokens count toward the input total, so a well-cached turn reports what
 the request carried, not only the part that missed.

@@ -84,6 +84,11 @@ impl Client {
         }
     }
 
+    /// How long this client waits through silence before it gives up.
+    pub fn stall(&self) -> Duration {
+        self.stall
+    }
+
     /// Names a failure to get a response, or to finish reading one.
     ///
     /// reqwest's own `Display` for a timeout is a wrapper naming the URL, which

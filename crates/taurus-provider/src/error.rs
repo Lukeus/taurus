@@ -122,8 +122,18 @@ impl ProviderError {
             // is a spent account rather than a busy one (OpenAI's
             // `insufficient_quota` comes with no Retry-After), which only
             // cost the user every backoff before the same refusal.
-            Self::Api { status, body, .. } => match status {
-                429 => !out_of_quota(body),
+            //
+            // A 429 that says how long to wait is a busy one whatever its
+            // wording: Gemini's per-minute limit reads "You exceeded your
+            // current quota, please check your plan and billing details" and
+            // then "Please retry in 31.5s".
+            Self::Api {
+                status,
+                body,
+                retry_after,
+                ..
+            } => match status {
+                429 => retry_after.is_some() || !out_of_quota(body),
                 501 | 505 => false,
                 s => *s >= 500,
             },
@@ -338,6 +348,18 @@ mod tests {
         ] {
             assert!(!not.is_transient(), "{not}");
         }
+
+        // Gemini's per-minute limit, in the same words as a spent account but
+        // with a wait attached: that one is worth waiting out.
+        let paced = ProviderError::Api {
+            provider: "gemini".into(),
+            status: 429,
+            body: "You exceeded your current quota, please check your plan and billing \
+                   details. Please retry in 31.5s."
+                .into(),
+            retry_after: Some(std::time::Duration::from_millis(31_500)),
+        };
+        assert!(paced.is_transient(), "{paced}");
     }
 
     #[test]

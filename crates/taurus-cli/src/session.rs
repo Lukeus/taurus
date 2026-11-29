@@ -103,6 +103,10 @@ async fn open_session(
     resume: Option<&Option<String>>,
     args: &SessionArgs,
 ) -> Result<(Session, SessionLog, String, String), String> {
+    runtime
+        .host
+        .require_provider(args.provider.as_deref())
+        .await?;
     let opening = resumed(runtime, resume).await?;
     let (provider, model) = opening.choice(args);
     let (provider_id, model) = runtime.host.resolve_model(provider, model).await?;
@@ -537,6 +541,7 @@ async fn turn(
             renderer.handle(&event);
         }
         renderer.finish();
+        renderer
     });
 
     // Lent to the loop for the turn, which records each round as it happens
@@ -552,7 +557,10 @@ async fn turn(
     } else {
         agent.run_turn(session, Message::user(prompt), tx).await
     };
-    printer.await.map_err(|e| e.to_string())?;
+    let mut renderer = printer.await.map_err(|e| e.to_string())?;
+    if let Err(e) = &outcome {
+        renderer.failed(&e.to_string());
+    }
     drop(agent);
     *log = Arc::try_unwrap(shared)
         .map_err(|_| "the transcript was still in use after the turn".to_string())?

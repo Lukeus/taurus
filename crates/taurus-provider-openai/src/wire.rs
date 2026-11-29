@@ -35,10 +35,11 @@ pub struct ChatBody {
 }
 
 impl ChatBody {
-    pub fn from_request(request: &ChatRequest) -> Self {
+    /// `replay_reasoning`: see [`crate::convert::messages_with_reasoning`].
+    pub fn from_request(request: &ChatRequest, replay_reasoning: bool) -> Self {
         Self {
             model: request.model.clone(),
-            messages: crate::convert::messages_to_wire(request),
+            messages: crate::convert::messages_with_reasoning(request, replay_reasoning),
             stream: true,
             tools: crate::convert::tools_to_wire(&request.tools),
             temperature: request.temperature,

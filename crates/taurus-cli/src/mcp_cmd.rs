@@ -104,6 +104,7 @@ async fn cost(
     let mut with = rest.clone();
     with.extend(theirs.iter().cloned());
 
+    host.require_provider(provider).await?;
     let (provider_id, model) = host.resolve_model(provider, model).await?;
     let backend = host.provider(&provider_id).await?;
     println!(

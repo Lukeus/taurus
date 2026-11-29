@@ -446,6 +446,8 @@ pub struct SessionLog {
     /// The file's length and line count as this log last left it, or found it
     /// when it was resumed. See [`Self::still_ours`].
     seen: Option<Shape>,
+    /// Whether a failed lock has been reported. See [`Self::lock`].
+    unlocked_warned: bool,
 }
 
 impl SessionLog {
@@ -477,6 +479,7 @@ impl SessionLog {
             marks: Vec::new(),
             tail_unchecked: true,
             seen: None,
+            unlocked_warned: false,
         }
     }
 
@@ -505,6 +508,7 @@ impl SessionLog {
             marks: loaded.turns.clone(),
             tail_unchecked: true,
             seen: Shape::of(&loaded.path),
+            unlocked_warned: false,
         }
     }
 
@@ -545,6 +549,7 @@ impl SessionLog {
             marks: Vec::new(),
             tail_unchecked: true,
             seen: None,
+            unlocked_warned: false,
         }
     }
 
@@ -560,6 +565,7 @@ impl SessionLog {
             marks: Vec::new(),
             tail_unchecked: true,
             seen: None,
+            unlocked_warned: false,
         }
     }
 
@@ -667,11 +673,8 @@ impl SessionLog {
             return created;
         };
         // Held for the round, for the reason `write` holds it for one record.
-        if let Err(e) = file.lock() {
-            self.warn(&e);
-            return created;
-        }
-        if !self.still_ours() {
+        self.lock(&file);
+        if !self.still_ours(&mut file) {
             return created;
         }
         // Straight after the header, before the turn's first message.
@@ -815,14 +818,32 @@ impl SessionLog {
         let Some(mut file) = self.open() else {
             return false;
         };
-        if let Err(e) = file.lock() {
-            self.warn(&e);
-            return false;
-        }
-        if !self.still_ours() {
+        self.lock(&file);
+        if !self.still_ours(&mut file) {
             return false;
         }
         self.append(&mut file, record)
+    }
+
+    /// Takes the lock on an open transcript, or says once why it couldn't.
+    ///
+    /// A lock that can't be taken is written through rather than obeyed. It
+    /// guards against a rare splice, two processes appending to one
+    /// conversation at once, and refusing to write without it lost every
+    /// conversation outright wherever locking fails: on Windows, before the
+    /// transcript was opened for reading too, and on a filesystem with no
+    /// locks at all. Released when `file` closes.
+    fn lock(&mut self, file: &std::fs::File) {
+        if let Err(e) = file.lock() {
+            if !self.unlocked_warned {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "could not lock the session transcript; writing it without the lock"
+                );
+                self.unlocked_warned = true;
+            }
+        }
     }
 
     /// Whether the transcript is as this log last left it.
@@ -838,17 +859,21 @@ impl SessionLog {
     /// Lines, not bytes, decide. A rename rewrites the header in place, which
     /// changes the length and keeps every line, and a write that failed
     /// partway leaves a fragment with no end, which isn't a line.
-    fn still_ours(&mut self) -> bool {
+    ///
+    /// Read through `file`, the handle holding the lock, and never by opening
+    /// the path again: a Windows lock is mandatory, so a second handle can't
+    /// read what the first has locked, even in the same process.
+    fn still_ours(&mut self, file: &mut std::fs::File) -> bool {
         let Some(seen) = self.seen else {
             return true;
         };
-        let Ok(len) = std::fs::metadata(&self.path).map(|m| m.len()) else {
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
             return true;
         };
         if len == seen.len {
             return true;
         }
-        match Shape::of(&self.path) {
+        match Shape::of_file(file) {
             Some(now) if now.lines == seen.lines => {
                 self.seen = Some(now);
                 true
@@ -876,8 +901,14 @@ impl SessionLog {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // Read as well as append. Windows locks only a handle opened for
+            // reading or writing, and append alone is neither, so every lock
+            // failed there and, until a failed lock stopped refusing the write,
+            // no conversation was ever saved. It also lets the checks below
+            // read through the handle that holds the lock.
             std::fs::OpenOptions::new()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(&self.path)
         })();
@@ -911,7 +942,7 @@ impl SessionLog {
                         len: meta.len(),
                         lines: before.lines + 1 + u64::from(ended),
                     }),
-                    _ => Shape::of(&self.path),
+                    _ => Shape::of_file(file),
                 };
                 true
             }
@@ -930,7 +961,7 @@ impl SessionLog {
     fn end_torn_line(&mut self, file: &mut std::fs::File) -> std::io::Result<bool> {
         let mut ended = false;
         if self.tail_unchecked {
-            if ends_mid_line(&self.path) {
+            if ends_mid_line_in(file) {
                 file.write_all(b"\n")?;
                 ended = true;
             }
@@ -961,11 +992,24 @@ struct Shape {
 
 impl Shape {
     fn of(path: &Path) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
-        Some(Self {
+        Some(Self::of_bytes(&std::fs::read(path).ok()?))
+    }
+
+    /// The same, read through a handle that's already open, and perhaps
+    /// locked. See [`SessionLog::still_ours`].
+    fn of_file(file: &mut std::fs::File) -> Option<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_to_end(&mut bytes).ok()?;
+        Some(Self::of_bytes(&bytes))
+    }
+
+    fn of_bytes(bytes: &[u8]) -> Self {
+        Self {
             len: bytes.len() as u64,
             lines: bytes.iter().filter(|b| **b == b'\n').count() as u64,
-        })
+        }
     }
 }
 
@@ -1034,6 +1078,14 @@ pub(crate) fn ends_mid_line(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
+    let mut last = [0u8];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n'
+}
+
+/// [`ends_mid_line`], through a handle that's already open. Appending writes
+/// at the end wherever the handle was left, so reading here moves nothing.
+fn ends_mid_line_in(file: &mut std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
     let mut last = [0u8];
     file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
@@ -2175,6 +2227,43 @@ mod tests {
             session.push(Message::assistant("ok"));
         }
         session
+    }
+
+    #[test]
+    fn a_new_conversation_is_listed_after_its_first_turn() {
+        // What the app does with a new conversation: create its log, write the
+        // first round, and list the workspace. On Windows every write here was
+        // skipped, because the lock it took first always failed, so a new
+        // conversation never reached the rail and was gone after a restart.
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/project");
+        let session = session_with("fresh1", &["hello"]);
+        let mut log = SessionLog::create(&session, workspace, None);
+        assert!(
+            log.record(&session),
+            "the first round creates the transcript"
+        );
+        let listed = list(Some(workspace));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "fresh1");
+        assert_eq!(load("fresh1").unwrap().session.messages.len(), 2);
+    }
+
+    #[test]
+    fn the_transcript_is_opened_so_it_can_be_locked_and_read() {
+        // Windows' LockFileEx refuses a handle opened for appending alone; it
+        // needs read or write access. Reading through it is the portable proof
+        // of the read access the lock depends on there, and the in-lock checks
+        // read through this same handle, since Windows locks are mandatory.
+        let _home = isolated_home();
+        let session = session_with("readable1", &["hello"]);
+        let mut log = SessionLog::create(&session, Path::new("/tmp/project"), None);
+        assert!(log.record(&session));
+        let mut file = log.open().expect("opens");
+        file.lock().expect("locks");
+        let shape = Shape::of_file(&mut file).expect("reads through the locked handle");
+        assert!(shape.lines >= 3, "{shape:?}");
+        assert!(!ends_mid_line_in(&mut file));
     }
 
     #[test]

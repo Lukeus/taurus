@@ -662,6 +662,24 @@ export function Settings({
 }
 
 /**
+ * Re-reads the status after a limit was saved, and says so if that fails.
+ *
+ * Kept apart from the save, which had already taken: inside the same `try`, a
+ * refresh that failed reported the value as having "stayed at" the old one
+ * and put the field back, while the new one was in force.
+ */
+async function refreshAfterSave(
+  refresh: () => Promise<void>,
+  onError?: (message: string | null) => void,
+) {
+  try {
+    await refresh();
+  } catch (e) {
+    onError?.(`Saved, but the settings couldn't be read back: ${e}`);
+  }
+}
+
+/**
  * How many model turns one message may take.
  *
  * Committed on blur or Enter rather than per keystroke: typing `50` passes
@@ -695,11 +713,14 @@ export function IterationLimit({
     onError?.(null);
     try {
       await api.setMaxIterations(next);
-      await refresh();
     } catch (e) {
       setDraft(String(limit));
       onError?.(`Round trips per message stayed at ${limit}: ${e}`);
+      return;
     }
+    // Outside the save's `try`: it took, and a status read that fails after
+    // it is not the value staying where it was.
+    await refreshAfterSave(refresh, onError);
   };
 
   return (
@@ -745,11 +766,12 @@ export function DelegateLimit({
     onError?.(null);
     try {
       await api.setMaxConcurrentAgents(next);
-      await refresh();
     } catch (e) {
       setDraft(String(count));
       onError?.(`Agents at once stayed at ${count}: ${e}`);
+      return;
     }
+    await refreshAfterSave(refresh, onError);
   };
 
   return (
@@ -798,11 +820,12 @@ export function ContextLimit({
     onError?.(null);
     try {
       await api.setContextLimit(next);
-      await refresh();
     } catch (e) {
       setDraft(shown(limit));
       onError?.(`Working context stayed at ${shown(limit)}: ${e}`);
+      return;
     }
+    await refreshAfterSave(refresh, onError);
   };
 
   return (
@@ -999,6 +1022,7 @@ export function ThemePicker({
               ? "Follows your system setting, including when it changes at sunset."
               : "Stays this way in every workspace, whatever the system does."}
         </p>
+        <FromProject field="theme" />
       </section>
 
       <section className="section">
@@ -1062,6 +1086,7 @@ export function ThemePicker({
             </button>
           ))}
         </div>
+        <FromProject field="theme_id" />
 
         <div className="settings-actions">
           <button onClick={() => setEditing({ theme: null })}>New theme</button>

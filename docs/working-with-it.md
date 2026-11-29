@@ -94,7 +94,10 @@ the command palette too, as **Switch to** and its name.
 
 Picking a new workspace closes the conversation on screen and opens what the
 new folder has, as launching there would: its most recent conversation, or a
-fresh one on the provider and model last used there. The one you left is in
+fresh one on the provider and model last used there. That memory is kept in
+`~/.taurus/last-used.json`, keyed by folder, not in the project: Taurus
+writes nothing into a repository to remember it, and an untrusted one
+remembers its model too. The one you left is in
 its own folder's rail, and reopening it there picks up where it stopped. A
 turn sent to a conversation from another folder is refused. The backend
 enforces that, not the window.
@@ -1851,6 +1854,16 @@ The trade-off: CLI prose appears a line at a time, not a token at a time,
 since a line has to be complete before it can be styled. Redrawing the
 current line with cursor escapes instead corrupts output as soon as a line
 wraps.
+
+Text from two rounds of one turn, with no tool line between them to break
+it, is separated by a blank line rather than run together. That's the
+once-per-turn check of a write, and every round under `--quiet`.
+
+`taurus run --json` prints one event per line on stdout and nothing else.
+A turn that finishes ends on `{"type":"turn_finished",…}`. One that fails
+ends on `{"type":"error","message":…}` and exits non-zero, including a
+failure the backend reports before the model has said anything, so a script
+can tell a failed turn from a stream that was cut off.
 
 ### Code is colored, and so is a diff
 

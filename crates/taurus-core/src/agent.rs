@@ -133,7 +133,8 @@ pub struct AgentConfig {
     pub max_iterations: u32,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-    /// Messages kept verbatim when compacting.
+    /// Messages kept verbatim when compacting, per 32k of window: a larger
+    /// window keeps proportionally more, always within half the budget.
     pub keep_recent_messages: usize,
     /// Tools the model may call. Empty means every registered tool.
     pub allowed_tools: Vec<String>,
@@ -321,6 +322,11 @@ const MIN_RESERVE_SHARE: f32 = 0.05;
 /// past which holding room back costs more history than the answer it protects
 /// could be worth.
 const MAX_RESERVE_SHARE: f32 = 0.25;
+
+/// How much window each [`AgentConfig::keep_recent_messages`] is for: the
+/// count holds as set below 64k, and grows with the window past it. See
+/// `Agent::kept_messages`.
+const KEPT_PER_WINDOW: u32 = 32_768;
 
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -2216,18 +2222,28 @@ impl Agent {
     /// What the recent messages kept verbatim cost, calibrated: the part of
     /// the history summarizing cannot touch. `keep_tokens` is uncalibrated,
     /// like every bound [`split_for_compaction`] is given.
-    fn tail_tokens(&self, session: &Session, keep_tokens: u32) -> u32 {
-        let (drop_count, _) = split_for_compaction(
-            &session.messages,
-            self.config.keep_recent_messages,
-            keep_tokens,
-        );
+    fn tail_tokens(&self, session: &Session, window: u32, keep_tokens: u32) -> u32 {
+        let (drop_count, _) =
+            split_for_compaction(&session.messages, self.kept_messages(window), keep_tokens);
         session.calibrated(
             session.messages[drop_count..]
                 .iter()
                 .map(crate::session::estimate_message)
                 .sum(),
         )
+    }
+
+    /// The most recent messages summarizing keeps verbatim, on `window`.
+    ///
+    /// [`AgentConfig::keep_recent_messages`] for every [`KEPT_PER_WINDOW`] of
+    /// window. The tokens are the real bound (half the budget; see
+    /// [`split_for_compaction`]), and the count is only a ceiling under them,
+    /// but a fixed ceiling of eight bound first on every large window: a
+    /// 262,144-token conversation summarized down to its last four exchanges,
+    /// a few thousand tokens out of the 115,000 it was allowed to keep.
+    fn kept_messages(&self, window: u32) -> usize {
+        let units = (window / KEPT_PER_WINDOW).max(1) as usize;
+        self.config.keep_recent_messages.saturating_mul(units)
     }
 
     fn reply_reserve(&self, window: u32) -> u32 {
@@ -2297,7 +2313,7 @@ impl Agent {
                     "handing over early"
                 );
                 self.persist(session).await;
-                self.hand_over(session, ui, relay, spent).await;
+                self.hand_over(session, ui, relay, spent, budget).await;
             }
             return summarizing;
         }
@@ -2359,11 +2375,8 @@ impl Agent {
         // as too large on its own, or fit by a sliver and was summarized again
         // every round.
         let keep_tokens = ((budget / 2) as f32 / session.calibration()) as u32;
-        let (_, kept) = split_for_compaction(
-            &session.messages,
-            self.config.keep_recent_messages,
-            keep_tokens,
-        );
+        let (_, kept) =
+            split_for_compaction(&session.messages, self.kept_messages(window), keep_tokens);
         // Down to a low-water mark rather than to the budget: each cut edits
         // an old message and costs the cached prefix from there on, so a trim
         // that freed just enough would be followed by another next round.
@@ -2398,7 +2411,7 @@ impl Agent {
                 .saturating_add(overhead)
                 >= budget
                 && self
-                    .tail_tokens(session, keep_tokens)
+                    .tail_tokens(session, window, keep_tokens)
                     .saturating_add(overhead)
                     >= budget
             {
@@ -2435,7 +2448,7 @@ impl Agent {
         // the harness writes don't need a model, and the tail the size check
         // below protects is dropped rather than kept.
         if relaying {
-            self.hand_over(session, ui, relay, spent).await;
+            self.hand_over(session, ui, relay, spent, budget).await;
             return summarizing;
         }
 
@@ -2443,11 +2456,8 @@ impl Agent {
             return summarizing;
         }
 
-        let (drop_count, kept) = split_for_compaction(
-            &session.messages,
-            self.config.keep_recent_messages,
-            keep_tokens,
-        );
+        let (drop_count, kept) =
+            split_for_compaction(&session.messages, self.kept_messages(window), keep_tokens);
         if drop_count == 0 {
             return summarizing;
         }
@@ -2458,7 +2468,7 @@ impl Agent {
         // request per iteration proving it. By here the tail's older tool
         // output has already been shortened, so what is left is the latest
         // exchange itself, or messages that are not tool output at all.
-        let tail = self.tail_tokens(session, keep_tokens);
+        let tail = self.tail_tokens(session, window, keep_tokens);
         if tail.saturating_add(overhead) >= budget {
             warn!(
                 tail,
@@ -2595,6 +2605,7 @@ impl Agent {
         ui: &mpsc::Sender<UiEvent>,
         relay: &mut crate::relay::Relay,
         spent: &mut TokenUsage,
+        budget: u32,
     ) {
         let messages = session.messages.clone();
         // The leg this starts. The turn's first leg is leg 1.
@@ -2608,15 +2619,12 @@ impl Agent {
         // due exactly when the history no longer fits one request, and the
         // notes were asked over all of it. Failing, they cost two requests
         // and the leg went out without them.
-        let room = match self.provider.capabilities(&session.model).await {
-            Ok(caps) => {
-                let window = self.working_window(caps.context_length);
-                window
-                    .saturating_sub(self.reply_reserve(window))
-                    .saturating_sub(self.request_overhead())
-            }
-            Err(_) => u32::MAX,
-        };
+        //
+        // `budget` is the one compaction just measured against, so after a
+        // request that overflowed it is already cut by how far the estimate
+        // was out. Sized from the whole window instead, the notes were asked
+        // over the history that had just failed to fit, and overflowed too.
+        let room = budget.saturating_sub(self.request_overhead());
         let asked_over = fits_to_summarize(session, &messages, room);
         let mut asked = TokenUsage::default();
         let notes = self
