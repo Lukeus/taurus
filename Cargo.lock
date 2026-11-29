@@ -7749,6 +7749,7 @@ dependencies = [
  "schemars 1.2.2",
  "serde",
  "serde_json",
+ "taurus-process",
  "taurus-provider",
  "taurus-tools",
  "tempfile",
