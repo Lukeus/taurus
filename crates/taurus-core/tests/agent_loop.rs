@@ -1311,6 +1311,54 @@ async fn history_is_compacted_when_it_outgrows_the_context_window() {
 }
 
 #[tokio::test]
+async fn a_large_window_keeps_more_than_eight_messages_when_it_summarizes() {
+    // 64 messages of about 4,000 tokens each, on a 262,144-token window: well
+    // over the budget, and nothing in it is tool output trimming could shrink.
+    // Half the budget is about 115,000 tokens, room for some 28 of them; the
+    // old fixed ceiling of eight kept 32,000.
+    let h = harness_with(
+        vec![
+            ScriptedTurn::text("SUMMARY OF EARLIER WORK"),
+            ScriptedTurn::text("Carrying on."),
+        ],
+        Box::new(AllowAll),
+        AgentConfig::default(),
+        262_144,
+    );
+    let mut session = Session::new("fake");
+    for i in 0..64 {
+        let role = if i % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        session.push(Message::new(
+            role,
+            vec![ContentBlock::text(format!(
+                "message {i} {}",
+                "x".repeat(16_000)
+            ))],
+        ));
+    }
+
+    let (outcome, events) = run(&h, &mut session, "continue").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let kept = events
+        .iter()
+        .find_map(|e| match e {
+            UiEvent::Compacted {
+                messages_removed, ..
+            } => Some(65 - *messages_removed),
+            _ => None,
+        })
+        .expect("summarized");
+    assert!(
+        (20..=32).contains(&kept),
+        "kept {kept} messages verbatim; half the budget holds about 28"
+    );
+}
+
+#[tokio::test]
 async fn the_system_prompt_and_tool_definitions_reach_the_provider() {
     let config = AgentConfig {
         system_prompt: "You are Taurus.".into(),
@@ -3693,9 +3741,7 @@ async fn a_relay_after_an_overflow_asks_for_its_notes_over_what_now_fits() {
     let h = harness_with(
         vec![
             too_long,
-            ScriptedTurn::text(
-                r#"{"goal":"Finish the report","learned":[],"next":"Carry on"}"#,
-            ),
+            ScriptedTurn::text(r#"{"goal":"Finish the report","learned":[],"next":"Carry on"}"#),
             ScriptedTurn::text("Done."),
         ],
         Box::new(AllowAll),
