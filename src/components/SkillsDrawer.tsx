@@ -10,6 +10,7 @@ import { Problem, Problems } from "./Problem";
 import { SkillEditor } from "./SkillEditor";
 import { useLoad } from "../lib/load";
 import { Menu } from "./Menu";
+import { Chips } from "./Tabs";
 
 type Filter = "all" | "project" | "attention";
 
@@ -143,27 +144,16 @@ export function SkillsDrawer({
         // stating a number that was not an answer yet.
         !catalog.error && <p className="drawer-loading">Reading…</p>
       ) : (
-      <div className="pill-row">
-        <button
-          className={`pill${filter === "all" ? " on" : ""}`}
-          onClick={() => setFilter("all")}
-        >
-          All {all.length}
-        </button>
-        <button
-          className={`pill${filter === "project" ? " on" : ""}`}
-          onClick={() => setFilter("project")}
-        >
-          This project {project.length}
-        </button>
-        <button
-          className={`pill${filter === "attention" ? " on" : ""}`}
-          onClick={() => setFilter("attention")}
-          disabled={attention.length === 0}
-        >
-          Needs attention {attention.length}
-        </button>
-      </div>
+      <Chips
+        label="Which skills"
+        value={filter}
+        onChange={setFilter}
+        options={[
+          { value: "all", label: "All", count: all.length },
+          { value: "project", label: "This project", count: project.length },
+          { value: "attention", label: "Needs attention", count: attention.length, disabled: attention.length === 0 },
+        ]}
+      />
       )}
 
       {skills !== null && shown.length === 0 && (

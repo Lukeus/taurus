@@ -7,6 +7,7 @@ import type { TraceExport } from "../../lib/api";
 import { useStore } from "../../state/store";
 import { Problem } from "../Problem";
 import { Field, FromProject } from "./Field";
+import { Intro } from "../Drawer";
 
 /**
  * Sending traces to a collector.
@@ -52,13 +53,13 @@ export function TracingTab() {
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Sends each turn's spans to an OpenTelemetry collector over OTLP/HTTP:
         which model, how many tokens, how long, which tools ran and what
         failed. Langfuse, Phoenix, Honeycomb and a local collector all take
         it. The Traces panel shows the same spans for this run without any of
         this.
-      </p>
+      </Intro>
 
       <Field
         label="Endpoint"

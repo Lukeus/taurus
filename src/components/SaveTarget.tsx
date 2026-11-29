@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 
 import * as api from "../lib/api";
+import { Chips } from "./Tabs";
 
 /**
  * Where an editor saves: this project, all projects, or a plugin you made.
  *
  * `plugin:<name>` rather than a third enum member, because the backend takes
  * a plugin as its own argument beside the two-way target, and one string is
- * what the pills toggle between.
+ * what the choice is between.
  */
 export type SaveTo = "project" | "user" | `plugin:${string}`;
 
@@ -49,8 +50,8 @@ export function usePluginTargets(offer: boolean): string[] {
   return names;
 }
 
-/** The pills themselves, for an editor's footer. */
-export function SaveTargetPills({
+/** The choice itself, for an editor's footer. */
+export function SaveTargetChoice({
   value,
   onChange,
   plugins,
@@ -63,15 +64,15 @@ export function SaveTargetPills({
   return (
     <>
       <span className="micro">Save to</span>
-      {options.map((to) => (
-        <button
-          key={to}
-          className={`pill${value === to ? " on" : ""}`}
-          onClick={() => onChange(to)}
-        >
-          {to === "project" ? "this project" : label(to)}
-        </button>
-      ))}
+      <Chips
+        label="Save to"
+        value={value}
+        onChange={onChange}
+        options={options.map((to) => ({
+          value: to,
+          label: to === "project" ? "this project" : label(to),
+        }))}
+      />
     </>
   );
 }

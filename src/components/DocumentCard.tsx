@@ -55,7 +55,7 @@ export function DocumentCard({
       <div className="spacer" />
       {onOpen && (
         <button
-          className="pill"
+          className="compact"
           onClick={() => onOpen(view.path, view.lines ?? null)}
         >
           Open

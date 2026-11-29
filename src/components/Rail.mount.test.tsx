@@ -189,28 +189,31 @@ describe("deleting a conversation", () => {
 });
 
 describe("the theme row", () => {
-  const nextFrom = (theme: Theme) => {
-    const onTheme = vi.fn();
+  const radios = (theme: Theme, onTheme = vi.fn()) => {
     const host = mount({ theme, onTheme });
-    // Found by the word on it rather than by its index in the foot: this was
-    // `.rail-link` number 2, and adding one link above it moved the assertion
-    // onto a different button without failing until it did.
-    const buttons = [
-      ...host.querySelectorAll<HTMLButtonElement>(".rail-foot .rail-link"),
-    ];
-    const button = buttons.find((b) =>
-      b.textContent?.includes(THEME_LABEL[theme]),
-    );
-    if (!button) throw new Error(`no theme button in: ${host.innerHTML}`);
-    act(() => button.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    return onTheme.mock.calls[0]?.[0];
+    // Found by name rather than by position in the foot: this was `.rail-link`
+    // number 2 once, and a link added above it moved the assertion onto a
+    // different button without failing until it did.
+    return [...host.querySelectorAll<HTMLButtonElement>('.rail-foot [role="radio"]')];
   };
 
-  it("cycles all three preferences rather than toggling two", () => {
+  it("offers all three preferences at once rather than toggling two", () => {
     // A light/dark switch here would quietly discard "follow the system",
     // which is both the default and the only one that can change on its own.
-    expect(nextFrom("system")).toBe("light");
-    expect(nextFrom("light")).toBe("dark");
-    expect(nextFrom("dark")).toBe("system");
+    expect(radios("dark").map((b) => b.getAttribute("aria-label"))).toEqual([
+      THEME_LABEL.system,
+      THEME_LABEL.light,
+      THEME_LABEL.dark,
+    ]);
+  });
+
+  it("marks the one that is set, and sets the one that is pressed", () => {
+    const onTheme = vi.fn();
+    const shown = radios("light", onTheme);
+    const checked = shown.filter((b) => b.getAttribute("aria-checked") === "true");
+    expect(checked.map((b) => b.getAttribute("aria-label"))).toEqual([THEME_LABEL.light]);
+    const system = shown.find((b) => b.getAttribute("aria-label") === THEME_LABEL.system)!;
+    act(() => system.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(onTheme).toHaveBeenCalledWith("system");
   });
 });

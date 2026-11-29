@@ -541,7 +541,7 @@ export function TerminalDock({
         <div className="spacer" />
         {onShell && ended !== null && (
           <button
-            className="pill"
+            className="compact"
             onClick={() => {
               setEnded(null);
               setProblem(null);
@@ -587,7 +587,7 @@ export function TerminalDock({
                   .join(" · ")}
           </span>
           <button
-            className="pill"
+            className="compact"
             onMouseDown={(e) => e.stopPropagation()}
             onClick={() => ask(current)}
             aria-label={`Ask about ${describeBlock(current)}`}

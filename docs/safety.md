@@ -391,8 +391,8 @@ reviewed.
 **In the desktop app**, the same problem arrives a different way: a turn can
 run for hours, and the person who started it can be asleep. A prompt waits for
 you, which is the right default — the turn keeps its place, and answering in
-the morning carries on from where it stopped. The pill beside Stop is how you
-say you won't be there. Set a conversation to **unattended** and anything that
+the morning carries on from where it stopped. The **Unattended** switch under
+the message box is how you say you won't be there. Turn it on and anything that
 would have prompted is refused instead, with the reason in the transcript, and
 a question card is skipped rather than parked. The switch leaves a line in the
 transcript too, and so does switching back, so a conversation read later says

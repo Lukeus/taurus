@@ -462,7 +462,10 @@ button:where(:not(.excalidraw *)) {
   padding: 6px 12px;
   font-size: 13px;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  transition:
+    background var(--hover) var(--ease),
+    color var(--hover) var(--ease),
+    border-color var(--hover) var(--ease);
 }
 button:where(:not(.excalidraw *)):hover:not(:disabled) {
   background: var(--bg-hover);
@@ -871,28 +874,246 @@ code:where(:not(.excalidraw *)) {
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
 }
 
-/* A pill is a toggle that reads as a filter, not a command. */
-.pill {
-  border-radius: 999px;
+/*
+ * ------------------------------------------------------ choosing, and doing
+ *
+ * Three controls for picking one of several things, and one for doing
+ * something. The grammar, and why there are only these, is at the top of
+ * `components/Tabs.tsx`; the short version is that the shape says which:
+ *
+ *   a tab        sits on a strip and opens into the pane under it
+ *   a segment    sits in a sunken track, two to four of them
+ *   a chip       is fully round, and is a filter or a pick from a list
+ *   a command    is a rectangle — `button`, or `button.compact` in a toolbar
+ *
+ * The accent marks the selected *place* (a tab's top edge) and the one primary
+ * command on screen. It never fills a choice: a dataset picked in a row of
+ * chips used to be as loud as Approve.
+ */
+
+/* A command in a toolbar, a card's foot or a header: the default button a size
+   down. Rectangular on purpose — round is what a choice looks like. */
+button.compact:where(:not(.excalidraw *)) {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: var(--r-sm);
+}
+/* A two-press destructive command, between its presses. */
+button.compact.armed:where(:not(.excalidraw *)) {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+/*
+ * Tabs: a strip on one ground, and the selected tab on its pane's.
+ *
+ * `--tab-ground` is whatever the pane under the strip is painted with, so the
+ * selected tab reads as the top of that pane rather than a button above it —
+ * which is the whole grammar a tab has. The strip's own rule is an inset
+ * shadow rather than a border, because a child's background paints over its
+ * parent's shadow: the selected tab erases the line under itself with no
+ * negative margin for a scrolling strip to clip.
+ */
+.tabs {
+  --tab-ground: var(--bg);
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  box-shadow: inset 0 -1px 0 var(--rule);
+}
+.tab {
+  flex: none;
+  /* For the pulse a tab can carry, and to stack under the glide. */
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 6px 12px 8px;
+  font-family: var(--sans);
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-faint);
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+}
+.tab:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.tab.on,
+.tab.on:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--tab-ground);
+  border-color: var(--rule);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.tab .count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+.tab.on .count {
+  color: var(--accent);
+}
+/* The button inside a tab that is a box of two controls (see `Tab`'s
+   `trailing`). The box wears the look; this only carries the name. */
+.tab-label {
+  min-width: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-label:hover:not(:disabled) {
+  color: inherit;
+  background: transparent;
+}
+
+/* The same semantics as a column of sections, where there is no strip to sit
+   on: Settings. Selected is a filled row with the accent down its edge, the
+   way the rail marks the open conversation. */
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-list .tab {
+  display: flex;
+  max-width: none;
+  padding: 6px 10px;
+  font-size: 13px;
+  text-align: left;
+  color: var(--text-dim);
+  border: 0;
+  border-radius: var(--r-sm);
+}
+.nav-list .tab.on,
+.nav-list .tab.on:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-active);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* A heading over a run of related sections in the column. */
+.nav-group {
+  padding: 12px 10px 4px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.nav-group:first-child {
+  padding-top: 0;
+}
+
+/*
+ * Segmented: a sunken track and a raised thumb that slides to the mode chosen.
+ * Until `useGlide` has measured, the chosen segment draws its own thumb.
+ */
+.segmented {
+  position: relative;
+  flex: none;
+  /* As wide as its segments, wherever it is put: in a column (a drawer, a
+     Settings section) a flex child stretches to the full width otherwise, and
+     a track the width of the window reads as a progress bar. */
+  width: fit-content;
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-md);
+}
+.seg {
+  /* Over the thumb, which is laid after the segments. */
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-family: var(--sans);
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-faint);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+}
+.seg:hover:not(:disabled) {
+  color: var(--text);
+  background: transparent;
+}
+.seg.on {
+  color: var(--text);
+  background: var(--bg-raised);
+  border-color: var(--border);
+}
+.segmented[data-glide] .seg.on {
+  background: transparent;
+  border-color: transparent;
+}
+.seg .count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+.seg.on .count {
+  color: var(--accent);
+}
+
+/* Icons rather than words, in the rail's foot: narrower segments. */
+.rail-theme .seg {
+  padding: 4px 6px;
+}
+
+/* Chips: round, wrapping, any number of them. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.chip-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 4px 12px;
   font-size: 12px;
-  color: var(--text-faint);
-  border: 1px solid var(--border);
-  background: transparent;
-}
-.pill:hover:not(:disabled) {
-  background: transparent;
+  white-space: nowrap;
   color: var(--text-dim);
-  border-color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
 }
-.pill.on {
-  background: var(--bg-active);
+.chip-option:hover:not(:disabled) {
   color: var(--text);
+  background: var(--bg-hover);
 }
-.pill-row {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+.chip-option.on,
+.chip-option.on:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-active);
+  border-color: var(--text-faint);
+}
+.chip-option .count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
 }
 
 /*
@@ -950,7 +1171,7 @@ code:where(:not(.excalidraw *)) {
   border-radius: 0;
   background: transparent;
   cursor: col-resize;
-  transition: background 0.12s;
+  transition: background var(--hover) var(--ease);
 }
 .rail-handle::after {
   content: "";
@@ -2465,7 +2686,7 @@ body.resizing-y iframe {
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transition: width 180ms ease;
+  transition: width var(--hover) var(--ease);
 }
 
 .plan-list {
@@ -2996,7 +3217,7 @@ body.resizing-y iframe {
   max-width: 34px;
   border-radius: var(--r-sm) var(--r-sm) 0 0;
   background: color-mix(in srgb, var(--accent) 32%, transparent);
-  transition: background 0.12s;
+  transition: background var(--hover) var(--ease);
 }
 .chart-bar.on .chart-fill {
   background: var(--accent);
@@ -3468,7 +3689,7 @@ body.resizing-y iframe {
   color: var(--bg);
   background: color-mix(in srgb, var(--text) 78%, transparent);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--hover) var(--ease);
 }
 .attachment:hover .attachment-remove,
 .attachment-remove:focus-visible {
@@ -3581,26 +3802,78 @@ body.resizing-y iframe {
 /*
  * What gives way when the row is short, in order: the hint, which repeats what
  * the keys already do; then the workspace's name, which the rail shows too.
- * Never the unattended switch — half a word there is a control nobody can
- * read the state of.
+ * Never a switch — half a word there is a control nobody can read the state
+ * of.
  *
  * A block rather than `inline-flex`: an ellipsis is drawn on a block's own
  * text and never on a flex container's, so a long name was cut mid-letter.
  */
-.composer-foot .pill {
-  flex: none;
-  font-family: var(--sans);
-  font-size: 12px;
+.composer-workspace {
+  flex: 0 1 auto;
   display: block;
-  color: var(--text-dim);
+  min-width: 6ch;
   max-width: 26ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.composer-foot .composer-workspace {
-  flex: 0 1 auto;
-  min-width: 6ch;
+
+/*
+ * An on/off setting for the turns ahead: Unattended, Plan first.
+ *
+ * These were pills whose word changed with their state — "Asks you" became
+ * "Unattended", "Does the work" became "Plans first" — so neither resting
+ * state looked like a switch, and nothing on screen said what the other
+ * setting was. The name stays put now and the track says which way it is set,
+ * which is the one convention for this that needs no reading.
+ */
+button.switch:where(:not(.excalidraw *)) {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-dim);
+  border-color: transparent;
+  border-radius: 999px;
+}
+button.switch[aria-checked="true"]:where(:not(.excalidraw *)) {
+  color: var(--text);
+}
+.switch-track {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-active);
+  transition:
+    background var(--hover) var(--ease),
+    border-color var(--hover) var(--ease);
+}
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  transition:
+    transform var(--hover) var(--ease),
+    background var(--hover) var(--ease);
+}
+.switch[aria-checked="true"] .switch-track {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.switch[aria-checked="true"] .switch-track::after {
+  transform: translateX(10px);
+  background: var(--accent);
 }
 .composer-hint {
   min-width: 0;
@@ -3945,7 +4218,7 @@ body.resizing-y iframe {
   flex-wrap: wrap;
   margin-bottom: 16px;
 }
-.proposal-disclosures .pill {
+.proposal-disclosures button.compact {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-dim);
@@ -4028,6 +4301,23 @@ body.resizing-y iframe {
   margin: 0;
   font-size: 13px;
   color: var(--text-dim);
+}
+/* See `Intro`. `flex: none` for the reason every strip in a drawer has it: the
+   drawer is a column, and a box that can shrink does as soon as what is under
+   it overflows. */
+.drawer-intro-box {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.drawer-intro.clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
 }
 /*
  * A drawer with nothing in it. Eight places say this, and they say it well —
@@ -4304,20 +4594,6 @@ body.resizing-y iframe {
  */
 .usage {
   --usage-gap: 16px;
-}
-
-/* Which of the two accounts is on screen. The buttons are `.seg`, the same
-   segmented control the pane switch and the Data pane are drawn with, because
-   this is the same gesture — choose one of these views — and a second look for
-   it would read as an unrelated control.
-
-   `flex: none` for the reason `.pane-switch` and `.data-switch` have it: the
-   drawer is a column flex container, and a strip that can shrink does, all the
-   way to a hairline, as soon as what is under it overflows. */
-.usage-scope {
-  flex: none;
-  display: flex;
-  gap: 4px;
 }
 
 .usage-totals,
@@ -5002,6 +5278,12 @@ button.link:where(:not(.excalidraw *)):hover {
   opacity: 0;
 }
 
+/* The palette switch, and the count beside it. */
+.theme-palette-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 /* How many of the fourteen this palette states, at the far end of the row that
    switches between them. The number is the answer to "have I done the light
    one yet", which is the question this editor is easiest to get wrong on. */
@@ -5632,7 +5914,7 @@ button.link:where(:not(.excalidraw *)):hover {
   border-radius: 0;
   background: transparent;
   cursor: row-resize;
-  transition: background 0.12s;
+  transition: background var(--hover) var(--ease);
 }
 .dock-handle::after {
   content: "";
@@ -5838,7 +6120,7 @@ button.link:where(:not(.excalidraw *)):hover {
 .dock-block[data-state="failed"] .dock-block-meta {
   color: var(--danger);
 }
-.dock-block .pill {
+.dock-block button.compact {
   flex: none;
   margin-left: auto;
 }
@@ -5863,39 +6145,22 @@ button.link:where(:not(.excalidraw *)):hover {
  * with what is under it, which is the whole grammar a tab has.
  */
 .dock-tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  overflow-x: auto;
+  /* The dock's own ground, which the selected tab drops to. */
+  --tab-ground: var(--bg-sunken);
+  /* The full height of the bar, and one pixel over its rule so the selected
+     tab can erase it: the bar draws the line, so the strip does not. */
+  align-self: stretch;
+  margin-bottom: -1px;
+  padding-top: 4px;
+  box-shadow: none;
   /* Nine at most — see MAX_JOBS — so this is a squeeze, not a list. A bar is
      too short to give a scrollbar a row of its own. */
-  scrollbar-width: none;
 }
 .dock-tab {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   max-width: 200px;
-  padding: 4px 8px;
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-faint);
+  padding: 3px 10px 4px;
   font-family: var(--mono);
   font-size: 11px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.dock-tab:hover {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-.dock-tab.on {
-  color: var(--text);
-  background: var(--bg-sunken);
-  border-color: var(--rule);
 }
 .dock-tab-num {
   font-size: 10px;
@@ -5993,66 +6258,14 @@ button.link:where(:not(.excalidraw *)):hover {
  * it. The selected tab drops to the pane's ground and through the strip's rule,
  * so it reads as continuous with what is under it, and carries the accent on
  * its top edge so which view this is can be told from across the room.
- * Scoped here rather than on `.seg`, which is also Columns/Rows inside the
- * Data pane and stays the small inline control it is.
+ *
+ * The look is `.tabs`, shared with the open files and the terminal; this is
+ * only the strip's ground and its inset from the window's edge.
  */
 .pane-switch {
-  flex: none;
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
+  --tab-ground: var(--bg);
   padding: 6px var(--gutter) 0;
   background: var(--bg-raised);
-  border-bottom: 1px solid var(--rule);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.pane-switch .seg {
-  flex: none;
-  margin-bottom: -1px;
-  padding: 6px 12px 8px;
-  border-radius: var(--r-sm) var(--r-sm) 0 0;
-}
-.pane-switch .seg:hover:not(:disabled) {
-  background: var(--bg-hover);
-}
-.pane-switch .seg.on {
-  background: var(--bg);
-  border-color: var(--rule);
-  border-bottom-color: var(--bg);
-  box-shadow: inset 0 2px 0 var(--accent);
-}
-
-/* A segmented control. Shared by the pane switch and by Columns/Rows inside
-   the pane, because they are the same gesture at two scales — and a second
-   look for the inner one would read as two unrelated controls. */
-.seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--sans);
-  font-size: 12px;
-  color: var(--text-faint);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
-  padding: 6px 12px;
-}
-.seg:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-.seg.on {
-  color: var(--text);
-  background: var(--bg-raised);
-  border-color: var(--rule);
-}
-.seg .count {
-  font-size: 10px;
-  color: var(--text-faint);
-}
-.seg.on .count {
-  color: var(--accent);
 }
 
 /* -------------------------------------------------------------- the notes pane
@@ -6255,7 +6468,7 @@ button.link:where(:not(.excalidraw *)):hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.notes-head .pill,
+.notes-head button.compact,
 .notes-modes,
 .notes-state {
   flex: none;
@@ -6274,10 +6487,6 @@ button.link:where(:not(.excalidraw *)):hover {
 }
 .notes-state.failed {
   color: var(--danger);
-}
-.notes-modes {
-  display: flex;
-  gap: 4px;
 }
 
 /* Above the editor rather than over it, so what is being decided about stays
@@ -6353,11 +6562,6 @@ button.link:where(:not(.excalidraw *)):hover {
 
 /* Armed, so a note is never deleted by one stray click. The second press is the
    one that does it, and the button says which press it is on. */
-.pill.armed {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-}
 
 .data-pane {
   flex: 1;
@@ -6380,32 +6584,11 @@ button.link:where(:not(.excalidraw *)):hover {
   align-items: center;
   gap: 10px;
 }
-.data-tabs {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
 /* The datasets, as chips rather than a second sidebar — the rail is already
    one, and a workspace with three datasets does not need a column to hold
-   three names. */
-.data-chip {
+   three names. Mono, because a dataset's name is what a query calls it. */
+.data-tabs .chip-option {
   font-family: var(--mono);
-  font-size: 12px;
-  color: var(--text-dim);
-  background: transparent;
-  border: 1px solid var(--rule);
-  border-radius: var(--r-md);
-  padding: 6px 12px;
-}
-.data-chip:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-.data-chip.on {
-  color: var(--on-accent);
-  background: var(--accent);
-  border-color: var(--accent);
 }
 .data-source {
   overflow: hidden;
@@ -6414,12 +6597,16 @@ button.link:where(:not(.excalidraw *)):hover {
   max-width: 40ch;
 }
 
-.data-switch {
-  flex: none;
-  display: flex;
-  gap: 4px;
-}
 
+
+/* The panel the two rows of tabs swap. A column like the pane, so the body
+   inside it still takes the height that is left. */
+.data-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .data-body {
   flex: 1;
   min-height: 0;
@@ -6457,7 +6644,7 @@ button.link:where(:not(.excalidraw *)):hover {
    it is about. Nudged onto the baseline of the text rather than laid out as a
    block: it is a footnote to the message, and a row of its own would give it
    the weight of a decision. */
-.data-problem .pill {
+.data-problem button.compact {
   margin-left: 10px;
   vertical-align: middle;
 }
@@ -7454,7 +7641,7 @@ button.link:where(:not(.excalidraw *)):hover {
   display: block;
   height: 100%;
   background: var(--text-faint);
-  transition: width 240ms var(--ease);
+  transition: width var(--reveal) var(--ease);
 }
 /* Past the point where the harness starts summarizing on its own, which is
    the one state here somebody might want to act on. */
@@ -7677,11 +7864,9 @@ button.link:where(:not(.excalidraw *)):hover {
 
    One marker per tab row that moves to the selected tab, rather than each
    tab drawing its own and the line jumping. Placed by `useGlide`, which writes
-   the tab's box to the row; until it has, the tabs draw their own as before. */
-.pane-switch,
-.canvas-tabs {
-  position: relative;
-}
+   the tab's box to the row; until it has, the tabs draw their own as before.
+   The same hook slides a segmented control's thumb, which is this marker
+   made the height of the track. */
 .glide {
   position: absolute;
   left: 0;
@@ -7700,26 +7885,32 @@ button.link:where(:not(.excalidraw *)):hover {
     transform var(--hover) var(--ease),
     width var(--hover) var(--ease);
 }
-/* Inside the selected tab's border, where its own inset line was. */
-.pane-switch > .glide {
+/* Inside the selected tab's border, where its own inset line was. Every strip
+   of tabs, so the accent is on the same edge wherever a tab is. */
+.tabs > .glide {
   top: calc(var(--glide-top, 0px) + 1px);
   margin-left: 1px;
   width: calc(var(--glide-w, 0px) - 2px);
   border-radius: var(--r-sm) var(--r-sm) 0 0;
 }
-.pane-switch[data-glide] .seg.on {
+.tabs[data-glide] .tab.on {
   box-shadow: none;
 }
-.canvas-tabs > .glide {
-  bottom: 0;
-}
-.canvas-tabs[data-glide] .canvas-tab.on {
-  box-shadow: none;
+/* The segmented thumb: the marker, as tall as the track and raised off it. */
+.segmented > .glide {
+  top: 2px;
+  bottom: 2px;
+  height: auto;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
 }
 @media (prefers-reduced-motion: reduce) {
   .side-slot.easing,
   [data-glide="on"] > .glide,
-  .rail-caret {
+  .rail-caret,
+  .switch-track,
+  .switch-track::after {
     transition: none;
   }
   .rail-fold-body.unfolding,
@@ -7779,38 +7970,16 @@ button.link:where(:not(.excalidraw *)):hover {
   display: flex;
 }
 .canvas-tabs {
-  flex: none;
-  display: flex;
-  overflow-x: auto;
-  scrollbar-width: none;
-  background: var(--bg-raised);
+  /* The editor under it is on the raised ground, so the strip takes the
+     window's and the selected tab steps up to meet the file it names. */
+  --tab-ground: var(--bg-raised);
+  padding: 6px 8px 0;
+  background: var(--bg);
   border-left: 1px solid var(--rule);
-  border-bottom: 1px solid var(--rule);
 }
 .canvas-tab {
-  flex: none;
-  /* For the pulse laid over it. */
-  position: relative;
   max-width: 200px;
-  display: flex;
-  align-items: center;
-  border-right: 1px solid var(--rule);
-  color: var(--text-faint);
-}
-.canvas-tab.on {
-  color: var(--text);
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
-.canvas-tab-name {
-  min-width: 0;
-  padding: 8px 2px 8px 10px;
-  font-size: 12px;
-  color: inherit;
-  background: transparent;
-  border: none;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding: 4px 2px 6px 10px;
 }
 .canvas-tab-mark {
   margin-right: 4px;
@@ -7825,6 +7994,7 @@ button.link:where(:not(.excalidraw *)):hover {
 .canvas-tab-pulse {
   position: absolute;
   inset: 0;
+  border-radius: inherit;
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   pointer-events: none;
   animation: tab-pulse 1.8s var(--ease) both;
@@ -7852,6 +8022,13 @@ button.link:where(:not(.excalidraw *)):hover {
 .canvas-tab-close:hover {
   color: var(--text);
   background: var(--bg-hover);
+}
+/* A row of six files was a row of six ✕s, each as loud as the name beside it.
+   The open one keeps its close in view; the rest show it under the pointer.
+   Its place is held either way, so a name does not shift as the ✕ arrives —
+   and Delete on a focused tab, or a middle click, closes any of them. */
+.canvas-tab:not(.on):not(:hover) .canvas-tab-close {
+  opacity: 0;
 }
 
 .canvas {
@@ -7926,10 +8103,6 @@ button.link:where(:not(.excalidraw *)):hover {
   font-size: 12px;
   color: var(--text-faint);
   white-space: nowrap;
-}
-.canvas-modes {
-  display: flex;
-  gap: 2px;
 }
 .canvas-close {
   font-size: 12px;
@@ -8280,11 +8453,6 @@ button.link:where(:not(.excalidraw *)):hover {
   height: 100%;
 }
 
-/* Which of the two a new name is for, above the box that takes it. */
-.notes-kind {
-  display: flex;
-  gap: 4px;
-}
 
 /* A sketch drawn into a note being read. Spans all the way down, because
    Markdown puts an image inside a paragraph — so these are made blocks here
@@ -9005,7 +9173,8 @@ button.link:where(:not(.excalidraw *)):hover {
   .palette-row.on,
   .palette-row[aria-selected="true"],
   .seg.on,
-  .pill.on,
+  .chip-option.on,
+  .tab.on,
   .rail-link.on,
   [role="tab"][aria-selected="true"],
   [role="option"][aria-selected="true"] {

@@ -633,7 +633,7 @@ export function Composer({
           {pickers}
           {showWorkspace && (
           <button
-            className="pill composer-workspace"
+            className="compact composer-workspace"
             // The same rule the rail's workspace row follows: a switch closes
             // the conversation and restarts the MCP servers it changes.
             disabled={busy}
@@ -651,18 +651,17 @@ export function Composer({
               something it needs a person for. Here rather than in Settings
               because it is not a preference: it is about this conversation and
               the next few hours, and it is decided while looking at a turn. */}
-          <button
-            className={`pill${unattended ? " on" : ""}`}
-            aria-pressed={unattended}
-            onClick={() => onUnattended(!unattended)}
-            data-tip={
+          <Switch
+            on={unattended}
+            onChange={onUnattended}
+            tip={
               unattended
-                ? "Running unattended: anything that needs a decision is refused rather than left waiting, and questions are skipped. Nothing extra is allowed."
-                : "You are asked before anything that needs a decision, and the turn waits. Switch to unattended to leave a long one running."
+                ? "On: anything that needs a decision is refused rather than left waiting, and questions are skipped. Nothing extra is allowed. Turn off to be asked again."
+                : "Off: you are asked before anything that needs a decision, and the turn waits. Turn on to leave a long one running."
             }
           >
-            {unattended ? "Unattended" : "Asks you"}
-          </button>
+            Unattended
+          </Switch>
           <PlanFirst busy={busy} />
           <div className="spacer" />
           {/* The hint is the only place the slash namespace announces itself,
@@ -721,7 +720,7 @@ export function Composer({
 /**
  * Whether the next turn plans instead of doing.
  *
- * A pill beside "asks you", for the same reason it is not in Settings: it is
+ * A switch beside Unattended, for the same reason it is not in Settings: it is
  * about this conversation and the task at hand. Switchable during a turn, and
  * that is safe to allow — it applies from the next one, and the turn running
  * keeps the tools it was built with.
@@ -732,18 +731,17 @@ function PlanFirst({ busy }: { busy: boolean }) {
   const setPlanning = useStore((s) => s.setPlanning);
   if (!session) return null;
   return (
-    <button
-      className={`pill${planning ? " on" : ""}`}
-      aria-pressed={planning}
-      onClick={() => void setPlanning(session, !planning)}
-      data-tip={
+    <Switch
+      on={planning}
+      onChange={(on) => void setPlanning(session, on)}
+      tip={
         planning
-          ? `Planning: ${busy ? "after this turn, " : ""}Taurus reads and writes a plan, with nothing that changes anything offered to it, and waits for you to approve it.`
-          : "Plan first: the next turn writes a plan for you to approve or comment on, and changes nothing until you do."
+          ? `On: ${busy ? "after this turn, " : ""}Taurus reads and writes a plan, with nothing that changes anything offered to it, and waits for you to approve it.`
+          : "Off: the next turn does the work. Turn on to have it write a plan for you to approve or comment on first, changing nothing until you do."
       }
     >
-      {planning ? "Plans first" : "Does the work"}
-    </button>
+      Plan first
+    </Switch>
   );
 }
 
@@ -809,4 +807,30 @@ export function interruptedText(interrupted: InterruptedTurn): string {
       ? "This turn used every tool round trip one turn gets."
       : "This turn stopped when Taurus did.";
   return `${what}${calls}${rest}`;
+}
+
+/**
+ * An on/off setting for the turns ahead, under the message box.
+ *
+ * The label is the setting's name and never changes; the track says which way
+ * it is set. See `button.switch` for why that replaced a pill whose word
+ * flipped with its state.
+ */
+function Switch({
+  on,
+  onChange,
+  tip,
+  children,
+}: {
+  on: boolean;
+  onChange: (on: boolean) => void;
+  tip: string;
+  children: ReactNode;
+}) {
+  return (
+    <button className="switch" role="switch" aria-checked={on} onClick={() => onChange(!on)} data-tip={tip}>
+      <span className="switch-track" aria-hidden="true" />
+      {children}
+    </button>
+  );
 }

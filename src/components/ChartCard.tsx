@@ -3,6 +3,7 @@ import { useState } from "react";
 import { CopyButton } from "./CopyButton";
 import type { TranscriptView } from "../lib/api";
 import { csvOf } from "../lib/format";
+import { Segmented } from "./Tabs";
 
 type ChartView = Extract<TranscriptView, { type: "chart" }>;
 
@@ -42,17 +43,14 @@ export function ChartCard({ view }: { view: ChartView }) {
         </div>
         <div className="spacer" />
         {series.length > 1 && (
-          <div className="pill-row chart-tabs">
-            {series.map((s, i) => (
-              <button
-                key={s.name}
-                className={`pill${i === shown ? " on" : ""}`}
-                onClick={() => setShown(i)}
-              >
-                {s.name}
-              </button>
-            ))}
-          </div>
+          <Segmented
+            label="Which measure"
+            className="chart-tabs"
+            tabs
+            value={shown}
+            options={series.map((s, i) => ({ value: i, label: s.name }))}
+            onChange={setShown}
+          />
         )}
       </div>
 
@@ -99,7 +97,7 @@ export function ChartCard({ view }: { view: ChartView }) {
           {active.unit} total · peak {labels[peak] ?? "—"}
         </span>
         <div className="spacer" />
-        <CopyButton className="pill" label="copy as CSV" text={() => csv(view)} />
+        <CopyButton className="compact" label="Copy as CSV" text={() => csv(view)} />
       </div>
     </div>
   );

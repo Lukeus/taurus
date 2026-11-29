@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 import * as api from "../lib/api";
 import type { TraceReport, TraceStep, TurnTrace } from "../lib/api";
-import { onTabKeys } from "../lib/tabs";
-import { Drawer } from "./Drawer";
+import { Segmented } from "./Tabs";
+import { Drawer, Intro } from "./Drawer";
 import { Problem } from "./Problem";
 import { useArmed } from "../lib/armed";
 
@@ -30,11 +30,20 @@ import { useArmed } from "../lib/armed";
 export function TracePanel({
   sessionId,
   onClose,
+  docked,
+  revision,
   onOpenTracing,
 }: {
   /** The open conversation, or null if there is none to ask about. */
   sessionId: string | null;
   onClose: () => void;
+  /** Beside the conversation rather than over it. See `Drawer`. */
+  docked?: boolean;
+  /**
+   * Bumped when a turn ends, so a panel left open beside the conversation
+   * reads again rather than going on reporting the turn before last.
+   */
+  revision?: number;
   /** Opens Settings › Tracing, where an endpoint is set. */
   onOpenTracing?: () => void;
 }) {
@@ -86,7 +95,7 @@ export function TracePanel({
     return () => {
       current = false;
     };
-  }, [scope, sessionId, asked]);
+  }, [scope, sessionId, asked, revision]);
 
   const clear = async () => {
     try {
@@ -102,8 +111,8 @@ export function TracePanel({
   };
 
   return (
-    <Drawer title="Traces" onClose={onClose} panel="traces">
-      <p className="drawer-intro">
+    <Drawer title="Traces" onClose={onClose} panel="traces" docked={docked}>
+      <Intro>
         What each turn spent its wall time on, from the spans the harness
         emits. Kept in memory for this run of the app only. To send the same
         spans somewhere that keeps them, set an endpoint in{" "}
@@ -115,32 +124,23 @@ export function TracePanel({
           "Settings › Tracing"
         )}
         , or <code className="md-inline-code">OTEL_EXPORTER_OTLP_ENDPOINT</code>.
-      </p>
+      </Intro>
 
-      <div className="usage-scope" role="tablist" aria-label="Which turns" onKeyDown={onTabKeys}>
-        <button
-          role="tab"
-          aria-selected={scope === "session"}
-          tabIndex={scope === "session" ? 0 : -1}
-          className={`seg${scope === "session" ? " on" : ""}`}
-          disabled={!sessionId}
-          data-tip={
-            sessionId ? undefined : "There is no conversation open to time"
-          }
-          onClick={() => setScope("session")}
-        >
-          This conversation
-        </button>
-        <button
-          role="tab"
-          aria-selected={scope === "window"}
-          tabIndex={scope === "window" ? 0 : -1}
-          className={`seg${scope === "window" ? " on" : ""}`}
-          onClick={() => setScope("window")}
-        >
-          Everything since launch
-        </button>
-      </div>
+      <Segmented
+        label="Which turns"
+        tabs
+        value={scope}
+        onChange={setScope}
+        options={[
+          {
+            value: "session",
+            label: "This conversation",
+            disabled: !sessionId,
+            tip: sessionId ? undefined : "There is no conversation open to time",
+          },
+          { value: "window", label: "Everything since launch" },
+        ]}
+      />
 
       {failed && <Problem>{failed}</Problem>}
 

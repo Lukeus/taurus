@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { Modal } from "./Modal";
 
@@ -31,6 +31,7 @@ export function Drawer({
   panel,
   actions,
   overlay,
+  docked,
   children,
 }: {
   title: string;
@@ -57,8 +58,29 @@ export function Drawer({
    * one position that works, and it is not a position anybody would guess.
    */
   overlay?: ReactNode;
+  /**
+   * Beside the conversation rather than over it: no scrim, nothing dimmed,
+   * and the transcript still answers the pointer.
+   *
+   * For the reports a person wants open *while* a turn runs — what the
+   * context holds, where the time went — which as modal drawers could only be
+   * read by blocking the thing they were reporting on. The caller puts it in
+   * the side slot the changes pane uses; this only drops the modal half.
+   */
+  docked?: boolean;
   children: ReactNode;
 }) {
+  if (docked) {
+    return (
+      <aside className={panel ? `drawer ${panel}` : "drawer"} aria-label={title}>
+        <DrawerHead title={title} onClose={onClose}>
+          {actions}
+        </DrawerHead>
+        {children}
+        {overlay}
+      </aside>
+    );
+  }
   return (
     <Modal onClose={onClose}>
       <aside
@@ -109,5 +131,44 @@ export function DrawerHead({
         ✕
       </button>
     </header>
+  );
+}
+
+/**
+ * What a panel is for, above what it holds — two lines of it, and the rest a
+ * press away.
+ *
+ * Every panel opened on three to five lines of careful explanation before the
+ * first number or the first row, and opened that way every time. It is the
+ * right text for the first visit and the wrong height for the fortieth, so it
+ * stays whole in the page (find, a screen reader and a test all still read
+ * every word) and is drawn clamped. "More" appears only when there is more:
+ * a one-line intro gets no control at all.
+ */
+export function Intro({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const text = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    const el = text.current;
+    if (!el || open) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [open]);
+  return (
+    <div className="drawer-intro-box">
+      <p ref={text} className={open ? "drawer-intro" : "drawer-intro clamped"}>
+        {children}
+      </p>
+      {(clipped || open) && (
+        <button className="link drawer-intro-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Less" : "More"}
+        </button>
+      )}
+    </div>
   );
 }

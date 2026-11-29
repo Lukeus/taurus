@@ -218,6 +218,42 @@ box-sizing, margins, the button and input primitives, the scrollbars. A second
 reset under it would move pixels in twenty-one baselines just to land where
 the app already is.
 
+### Choosing and doing
+
+Picking one of several things has three controls, and doing something has
+one. They live in `src/components/Tabs.tsx`, and the shape tells you which
+one you're looking at:
+
+| Control | Use it for | Looks like |
+|---|---|---|
+| `TabList` + `Tab` | A place, with a pane under it that changes: the centre column's views, open files, terminal jobs, Settings' sections (`variant="nav"`) | A strip on one ground. The selected tab takes its pane's ground (`--tab-ground`) and carries the accent on its top edge |
+| `Segmented` | Two to four modes of one thing: Preview/Source, Columns/Rows, which turns to count, the theme | A sunken track with a raised thumb that slides |
+| `Chips` | A filter, or a pick from a list that can grow: datasets, a drawer's "needs attention", where a file is saved | Fully round. A faint fill when on, never the accent |
+| `button` / `button.compact` | A command | A rectangle. `compact` is the toolbar and card-foot size |
+
+An on/off setting for the turns ahead (Unattended, Plan first) is a
+`role="switch"` with a fixed label. It's never a pill whose word flips with
+its state.
+
+Pass `tabs` to `Segmented` or `Chips` when picking one swaps the panel under
+it. That changes what assistive technology is told (`tablist`/`tab` instead of
+`radiogroup`/`radio`), not the look. The look depends on how many options
+there are and how they relate.
+
+The accent marks two things: the selected place (a tab's top edge) and the
+one primary command on screen. It never fills a choice.
+
+`Tabs.test.ts` keeps this the only place that spells `role="tab"` or
+`role="radio"`, and fails on any `pill` class. Seven tab rows drifted into
+seven looks because each wrote its own roles, arrow keys and idea of
+"selected". The primitives own all three, plus the gliding marker and
+scrolling the selected tab into view.
+
+Reports a person reads while a turn runs (Changes, Context, Traces, agent
+activity) dock in the side slot beside the conversation; see
+`Drawer`'s `docked`. Lists and editors that are opened, used and closed stay
+modal drawers.
+
 ## Drawing a token
 
 ```bash

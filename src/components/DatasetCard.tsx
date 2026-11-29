@@ -71,7 +71,7 @@ export function DatasetCard({
       </div>
       <div className="spacer" />
       {onOpen && (
-        <button className="pill" onClick={() => onOpen(dataset.name)}>
+        <button className="compact" onClick={() => onOpen(dataset.name)}>
           Open in Data
         </button>
       )}

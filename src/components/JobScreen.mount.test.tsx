@@ -123,7 +123,7 @@ describe("a command's pane", () => {
   it("offers a stop while it is running, and not after", () => {
     const stop = vi.fn();
     const host = into(<JobScreen job={job()} text="" problem={null} onStop={stop} />);
-    const button = host.querySelector(".pill") as HTMLButtonElement;
+    const button = host.querySelector("button.compact") as HTMLButtonElement;
     act(() => button.click());
     expect(stop).toHaveBeenCalledOnce();
 
@@ -135,7 +135,7 @@ describe("a command's pane", () => {
         onStop={() => {}}
       />,
     );
-    expect(done.querySelector(".pill")).toBeNull();
+    expect(done.querySelector("button.compact")).toBeNull();
   });
 
   it("tells a silent command apart from one that has not started printing", () => {

@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import type { AgentProposal } from "../lib/api";
 import { AgentEditor } from "./AgentEditor";
+import { Chips } from "./Tabs";
 
 /**
  * The approval gate for a generated sub-agent.
@@ -66,7 +67,7 @@ export function AgentProposalCard({
       </dl>
 
       <div className="proposal-disclosures">
-        <button className="pill" onClick={() => setShowPrompt(!showPrompt)}>
+        <button className="compact" onClick={() => setShowPrompt(!showPrompt)}>
           {showPrompt ? "▾" : "▸"} system prompt
         </button>
       </div>
@@ -75,18 +76,15 @@ export function AgentProposalCard({
 
       <div className="proposal-actions">
         <span className="micro">Save to</span>
-        <button
-          className={`pill${target === "project" ? " on" : ""}`}
-          onClick={() => setTarget("project")}
-        >
-          this project
-        </button>
-        <button
-          className={`pill${target === "user" ? " on" : ""}`}
-          onClick={() => setTarget("user")}
-        >
-          all projects
-        </button>
+        <Chips
+          label="Save to"
+          value={target}
+          onChange={setTarget}
+          options={[
+            { value: "project", label: "this project" },
+            { value: "user", label: "all projects" },
+          ]}
+        />
         <div className="spacer" />
         <button className="quiet" onClick={() => onResolve(false, target)}>
           Discard

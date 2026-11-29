@@ -11,9 +11,9 @@ import {
   slug,
   type ResolvedTheme,
 } from "../lib/theme";
-import { Drawer } from "./Drawer";
+import { Drawer, Intro } from "./Drawer";
 import { Problem } from "./Problem";
-import { onTabKeys } from "../lib/tabs";
+import { Segmented } from "./Tabs";
 
 /**
  * The editor behind "Customize" in Settings › Appearance.
@@ -176,13 +176,13 @@ export function ThemeEditor({
       onClose={onClose}
       panel="theme-editor"
     >
-      <p className="drawer-intro">
+      <Intro>
         Saved as{" "}
         <code>
           {editing?.path ?? `~/.taurus/themes/${slug(draft.name) || "…"}.json`}
         </code>
         . The window is showing this draft; closing without saving puts it back.
-      </p>
+      </Intro>
       {replacing && (
         <p className="hint warn" role="status">
           A theme called {replacing.name} is already saved there. Saving this
@@ -202,24 +202,16 @@ export function ThemeEditor({
       {/* Which palette the fields below edit. It repaints the window with
           them, because a light palette edited while the window is dark is a
           light palette nobody has looked at. */}
-      <div
-        className="pill-row"
-        role="radiogroup"
-        aria-label="Palette being edited"
-        onKeyDown={onTabKeys}
-      >
-        {(["dark", "light"] as const).map((which) => (
-          <button
-            key={which}
-            role="radio"
-            aria-checked={painting === which}
-            tabIndex={painting === which ? 0 : -1}
-            className={`pill${painting === which ? " on" : ""}`}
-            onClick={() => setPainting(which)}
-          >
-            {which === "dark" ? "Dark palette" : "Light palette"}
-          </button>
-        ))}
+      <div className="theme-palette-row">
+        <Segmented
+          label="Palette being edited"
+          value={painting}
+          onChange={setPainting}
+          options={[
+            { value: "dark", label: "Dark palette" },
+            { value: "light", label: "Light palette" },
+          ]}
+        />
         <span className="theme-count">
           {Object.keys(draft[painting]).length} of 14 set
         </span>

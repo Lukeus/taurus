@@ -11,7 +11,7 @@ import type {
 import { plural, short, when } from "../lib/format";
 import { stateOf } from "../lib/mcp";
 import { McpCatalog } from "./McpCatalog";
-import { DrawerHead } from "./Drawer";
+import { DrawerHead, Intro } from "./Drawer";
 import { McpServerEditor } from "./McpServerEditor";
 import { McpSetup } from "./McpSetup";
 import { useStore } from "../state/store";
@@ -175,10 +175,10 @@ export function McpDrawer({ onClose }: { onClose: () => void }) {
           </button>
         </DrawerHead>
 
-        <p className="drawer-intro">
+        <Intro>
           External tool servers. Everything they offer becomes a tool Taurus can
           call, under the same permission prompt as a built-in.
-        </p>
+        </Intro>
 
         {/* Between reading and having read nothing: this drawer showed the
             same blank for both, so a slow read looked like an empty file.

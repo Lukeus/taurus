@@ -15,6 +15,7 @@ import { ApiKeyField } from "./ApiKeyField";
 import { Field, FromProject, blank } from "./Field";
 import { useArmed } from "../../lib/armed";
 import { Select } from "../Select";
+import { Intro } from "../Drawer";
 
 /**
  * The settings a save came back with, keeping anything typed since it was sent.
@@ -106,10 +107,10 @@ export function SearchTab() {
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Lets Taurus look things up on the web. Your prompt goes to whichever
         service you pick, so it stays off until you choose one.
-      </p>
+      </Intro>
 
       {error && <Problem>{error}</Problem>}
 

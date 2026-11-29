@@ -7,6 +7,7 @@ import { hooksFileIn } from "../../lib/hooksFile";
 import type { HookEvent, HookLayer, HookView, Scope } from "../../lib/api";
 import { useStore } from "../../state/store";
 import { Problem } from "../Problem";
+import { Intro } from "../Drawer";
 
 const WHEN: Record<HookEvent, string> = {
   pre_tool_use: "before a tool call",
@@ -73,12 +74,12 @@ export function HooksTab({ onOpenFile }: { onOpenFile?: (path: string) => void }
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Programs Taurus runs at fixed points in a turn, from your{" "}
         <code>hooks.json</code>, this project's, and plugins. A hook can refuse
         a call you allowed but can't allow one you refused. Switching one off
         here edits <code>hooks.json</code>; writing one is done in the file.
-      </p>
+      </Intro>
 
       {/* A broken file refuses every prompt, so the model can't fix it for you.
           The way to the file is beside what's wrong with it. */}

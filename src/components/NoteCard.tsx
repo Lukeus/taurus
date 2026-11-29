@@ -38,7 +38,7 @@ export function NoteCard({
       </div>
       <div className="spacer" />
       {onOpen && (
-        <button className="pill" onClick={() => onOpen(view.scope, view.name)}>
+        <button className="compact" onClick={() => onOpen(view.scope, view.name)}>
           Open
         </button>
       )}

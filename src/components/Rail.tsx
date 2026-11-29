@@ -25,6 +25,7 @@ import {
 } from "./icons";
 import { useArmed } from "../lib/armed";
 import { useMoreBelow } from "../lib/moreBelow";
+import { Segmented } from "./Tabs";
 
 /*
  * The class lists more than one element wears.
@@ -54,6 +55,7 @@ const DELETE =
   "rail-delete flex-none inline-flex items-center justify-center border-0 rounded-sm bg-transparent min-w-7 min-h-7 hover:not-disabled:text-danger hover:not-disabled:bg-danger/12";
 const DELETE_ICON = `${DELETE} p-1.5 text-faint`;
 const DELETE_CONFIRM = `${DELETE} py-1 px-2 text-12 text-danger`;
+const UNTIL_HOVER = "opacity-0 group-hover:opacity-100 focus-visible:opacity-100";
 
 /** How the provider behind the current session is actually doing. */
 export type ProviderHealth =
@@ -315,7 +317,12 @@ export const Rail = memo(function Rail({
               floor back out of this class list.
           */
           <button
-            className={DELETE_ICON}
+            // Shown on the open conversation, and on any other only under the
+            // pointer or the keyboard's focus: a column of trash cans down
+            // every row was the loudest pattern in the rail for the action
+            // taken least. Still in the tab order on every row, so the
+            // keyboard reaches it exactly as before.
+            className={current ? DELETE_ICON : `${DELETE_ICON} ${UNTIL_HOVER}`}
             // The backend refuses this outright for the conversation a turn is
             // running in; the other rows stay live, because deleting one of
             // them costs the running turn nothing.
@@ -697,10 +704,9 @@ export const Rail = memo(function Rail({
       </div>
 
       {/* Never scrolls and never shrinks: see `rail-folds`. Settings and the
-          theme share a row, which is what pays for keeping them on screen.
-          Settings keeps its natural width so the theme's longer label fits. */}
+          theme share a row, which is what pays for keeping them on screen. */}
       <div className="rail-foot flex-none border-t border-rule p-2 flex flex-col gap-px">
-        <div className="flex gap-px">
+        <div className="flex items-center gap-px">
           <button
             className={`${LINK} flex-none`}
             onClick={onSettings}
@@ -711,18 +717,22 @@ export const Rail = memo(function Rail({
             </span>
             <b className="font-normal">Settings</b>
           </button>
-          {/* Three preferences on one row, so it cycles rather than toggles.
-              A light/dark switch here would quietly throw away "follow the
-              system", which is both the default and the only one of the three
-              that can change on its own. */}
-          <button
-            className={`${LINK} flex-1 min-w-0`}
-            data-tip={THEME_HINT[theme]}
-            onClick={() => onTheme(NEXT_THEME[theme])}
-          >
-            <span className={`${GLYPH} text-faint`}>{themeIcon(theme)}</span>
-            <b className="flex-1 min-w-0 truncate font-normal">{THEME_LABEL[theme]}</b>
-          </button>
+          {/* Three preferences, all in view. It was one button that cycled
+              and showed only the one set — so "Dark theme" read as either the
+              state or the action, and "follow the system" was two clicks away
+              behind a word that did not mention it. */}
+          <Segmented
+            label="Theme"
+            className="rail-theme ml-auto"
+            value={theme}
+            onChange={onTheme}
+            options={(["system", "light", "dark"] as const).map((t) => ({
+              value: t,
+              label: themeIcon(t),
+              name: THEME_LABEL[t],
+              tip: THEME_HINT[t],
+            }))}
+          />
         </div>
         <div className="rail-status flex items-center gap-2 py-2 px-3" data-tip={healthTitle(health)}>
           <span className={`dot ml-1 ${healthDot(health)}`} />
@@ -938,12 +948,6 @@ function connectionsHint(
 const SKILLS_HINT = "Reusable instructions Taurus can load into a turn";
 const AGENTS_HINT = "Scoped helpers a turn can delegate work to";
 
-const NEXT_THEME: Record<Theme, Theme> = {
-  system: "light",
-  light: "dark",
-  dark: "system",
-};
-
 /** Exported so a test can find the theme control the way a reader does:
  *  by the word on it, not by its position in a row that grows. */
 export const THEME_LABEL: Record<Theme, string> = {
@@ -953,9 +957,9 @@ export const THEME_LABEL: Record<Theme, string> = {
 };
 
 const THEME_HINT: Record<Theme, string> = {
-  system: "Following your system setting. Click for light.",
-  light: "Light in every workspace. Click for dark.",
-  dark: "Dark in every workspace. Click to follow the system.",
+  system: "Follow the system setting, including when it changes at sunset",
+  light: "Light in every workspace",
+  dark: "Dark in every workspace",
 };
 
 function themeIcon(theme: Theme) {
