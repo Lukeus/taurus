@@ -103,6 +103,10 @@ async fn open_session(
     resume: Option<&Option<String>>,
     args: &SessionArgs,
 ) -> Result<(Session, SessionLog, String, String), String> {
+    runtime
+        .host
+        .require_provider(args.provider.as_deref())
+        .await?;
     let opening = resumed(runtime, resume).await?;
     let (provider, model) = opening.choice(args);
     let (provider_id, model) = runtime.host.resolve_model(provider, model).await?;

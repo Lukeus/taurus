@@ -607,6 +607,10 @@ impl Server {
         // In the folder it's for, so the model is resolved against that
         // folder's config.
         let _here = self.enter(&cwd).await?;
+        self.host
+            .require_provider(self.args.provider.as_deref())
+            .await
+            .map_err(|e| (INVALID_PARAMS, e))?;
         let (provider, model) = self
             .host
             .resolve_model(self.args.provider.as_deref(), self.args.model.as_deref())

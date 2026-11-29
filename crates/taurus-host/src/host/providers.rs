@@ -268,6 +268,30 @@ impl Host {
         secrets::available()
     }
 
+    /// Refuses a provider somebody named that isn't configured.
+    ///
+    /// [`Self::resolve_model`] falls back past an unknown id on purpose: the
+    /// app reopens conversations whose backend has since been removed, and
+    /// those should open on what is configured now. A provider a person typed
+    /// is different. Swapped silently for the first one configured, a typo in
+    /// `-p` sent the work, and its bill, to a backend nobody chose.
+    pub async fn require_provider(&self, id: Option<&str>) -> Result<(), String> {
+        let Some(id) = id else { return Ok(()) };
+        let providers = self.providers().await;
+        if providers.iter().any(|p| p.id == id) {
+            return Ok(());
+        }
+        let known: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        Err(if known.is_empty() {
+            format!("provider '{id}' isn't configured, and no providers are")
+        } else {
+            format!(
+                "provider '{id}' isn't configured. Configured: {}",
+                known.join(", ")
+            )
+        })
+    }
+
     /// Picks a provider and model, preferring the caller's choice, then what
     /// was used last, then whatever the backend offers first.
     pub async fn resolve_model(

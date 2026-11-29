@@ -3826,6 +3826,17 @@ async fn resolve_model_reports_a_missing_provider_clearly() {
 }
 
 #[tokio::test]
+async fn a_provider_somebody_named_must_be_configured() {
+    let dir = TempDir::new().unwrap();
+    let (host, _home) = host(&dir.path().canonicalize().unwrap());
+    assert!(host.require_provider(None).await.is_ok());
+    let first = host.providers().await[0].id.clone();
+    assert!(host.require_provider(Some(&first)).await.is_ok());
+    let err = host.require_provider(Some("nope")).await.unwrap_err();
+    assert!(err.contains("'nope'") && err.contains(&first), "{err}");
+}
+
+#[tokio::test]
 async fn changing_the_workspace_does_not_write_the_real_user_config() {
     // Regression: settings are persisted as a side effect of picking a
     // workspace, so tests must be pointed somewhere harmless first.
