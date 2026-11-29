@@ -92,6 +92,13 @@ pub struct OllamaProvider {
     /// `/api/show` costs a round trip and the answer never changes for a given
     /// model tag, so resolve it once per process.
     caps: Arc<Mutex<HashMap<String, Capabilities>>>,
+    /// Sent as `Authorization: Bearer` when set: an Ollama behind an
+    /// authenticating proxy, or ollama.com's own API. A local server needs
+    /// none and is sent none.
+    api_key: Option<String>,
+    /// Declared models. Non-empty means `/api/tags` is never asked, and the
+    /// menu is this list, as it is for the other adapters.
+    models: Vec<ModelInfo>,
 }
 
 impl OllamaProvider {
@@ -103,6 +110,31 @@ impl OllamaProvider {
             client: new_client(),
             context_limit: DEFAULT_CONTEXT_LIMIT,
             caps: Arc::new(Mutex::new(HashMap::new())),
+            api_key: None,
+            models: Vec::new(),
+        }
+    }
+
+    /// Sends `key` as a bearer token on every request. Blank is no key.
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key.filter(|k| !k.trim().is_empty());
+        self
+    }
+
+    /// Declares the models this server offers, instead of asking it.
+    ///
+    /// Capabilities are still probed per model, from `/api/show`: what a
+    /// model can do is something the server knows and a config can only get
+    /// wrong.
+    pub fn with_models(mut self, models: Vec<ModelInfo>) -> Self {
+        self.models = models;
+        self
+    }
+
+    fn authorize(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.api_key {
+            Some(key) => builder.bearer_auth(key),
+            None => builder,
         }
     }
 
@@ -157,9 +189,7 @@ impl OllamaProvider {
         body: &B,
     ) -> Result<reqwest::Response> {
         let response = self
-            .client
-            .post(self.url(path))
-            .json(body)
+            .authorize(self.client.post(self.url(path)).json(body))
             .send()
             .await
             .map_err(|e| self.unreachable(e))?;
@@ -198,9 +228,11 @@ impl Provider for OllamaProvider {
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>> {
+        if !self.models.is_empty() {
+            return Ok(self.models.clone());
+        }
         let response = self
-            .client
-            .get(self.url("/api/tags"))
+            .authorize(self.client.get(self.url("/api/tags")))
             .send()
             .await
             .map_err(|e| self.unreachable(e))?;
@@ -634,6 +666,42 @@ mod tests {
         let provider = OllamaProvider::new(server.uri()).with_context_limit(Some(262_144));
         let caps = provider.capabilities("qwen3-coder").await.unwrap();
         assert_eq!(caps.context_length, 262_144);
+    }
+
+    #[tokio::test]
+    async fn a_configured_key_is_sent_as_a_bearer_token() {
+        use wiremock::matchers::{header, method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .and(header("authorization", "Bearer sekrit"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "models": [{ "name": "remote:1b" }]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let keyed = OllamaProvider::new(server.uri()).with_api_key(Some("sekrit".into()));
+        assert_eq!(keyed.models().await.unwrap()[0].id, "remote:1b");
+
+        // And none without one, which the mock above refuses.
+        let bare = OllamaProvider::new(server.uri()).with_api_key(Some("  ".into()));
+        assert!(bare.models().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn declared_models_are_the_menu_and_cost_no_request() {
+        // Nothing mounted: a request would be a 404.
+        let server = wiremock::MockServer::start().await;
+        let provider = OllamaProvider::new(server.uri()).with_models(vec![ModelInfo {
+            id: "qwen3:8b".into(),
+            display_name: "Qwen 3 8B".into(),
+            context_length: None,
+        }]);
+        let models = provider.models().await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].display_name, "Qwen 3 8B");
     }
 
     #[test]

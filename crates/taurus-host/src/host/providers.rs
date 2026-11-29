@@ -84,7 +84,22 @@ impl Host {
             ProviderKind::Ollama => Arc::new(
                 OllamaProvider::new(config.base_url)
                     .with_id(config.id)
-                    .with_context_limit(config.context_length),
+                    .with_context_limit(config.context_length)
+                    .with_api_key(key)
+                    .with_models(
+                        config
+                            .models
+                            .iter()
+                            .map(|m| taurus_provider::ModelInfo {
+                                id: m.id.clone(),
+                                display_name: m
+                                    .display_name
+                                    .clone()
+                                    .unwrap_or_else(|| m.id.clone()),
+                                context_length: None,
+                            })
+                            .collect(),
+                    ),
             ),
             ProviderKind::OpenAiCompatible => {
                 let defaults = OpenAiCapabilities::default();

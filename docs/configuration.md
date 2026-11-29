@@ -1389,6 +1389,13 @@ Ollama needs nothing but a `base_url`. Its models are probed: tool support,
 vision, thinking, and the context window all come back from `/api/show`, per
 model tag, remembered for the life of the provider.
 
+Two optional fields are for an Ollama that isn't on your own machine. A key,
+from `api_key_env` or `taurus key set <id>`, goes out as
+`Authorization: Bearer` on every request, for a server behind an
+authenticating proxy or ollama.com's API. A `models` list replaces
+`/api/tags` as the menu, for a server that lists more than you want to pick
+from. Capabilities are still probed per model either way.
+
 The context window it reports is the wrong number for Taurus. A model reports
 the window it was **trained** for. What your machine can serve at a speed
 anyone will wait for is a different number, and nothing on the wire reports
