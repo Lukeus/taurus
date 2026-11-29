@@ -18,16 +18,18 @@ pub fn tools_to_wire(tools: &[ToolDef]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Flattens block-structured history into OpenAI's message list.
-///
-/// Tool results become standalone `role: "tool"` messages keyed by
-/// `tool_call_id`, and images ride along inside a multi-part user message.
+/// [`messages_with_reasoning`] with no reasoning handed back, for the tests
+/// that are about the shape of everything else.
+#[cfg(test)]
 pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
     messages_with_reasoning(request, false)
 }
 
-/// [`messages_to_wire`], optionally handing the current turn's reasoning back
-/// as `reasoning_content`.
+/// Flattens block-structured history into OpenAI's message list, optionally
+/// handing the current turn's reasoning back as `reasoning_content`.
+///
+/// Tool results become standalone `role: "tool"` messages keyed by
+/// `tool_call_id`, and images ride along inside a multi-part user message.
 ///
 /// DeepSeek in thinking mode and Kimi K2 Thinking refuse a tool loop whose
 /// earlier assistant calls come back without the reasoning that produced
