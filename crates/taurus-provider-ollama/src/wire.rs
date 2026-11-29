@@ -108,6 +108,11 @@ pub struct ChatChunk {
     pub done_reason: Option<String>,
     #[serde(default)]
     pub prompt_eval_count: Option<u32>,
+    /// How much of `prompt_eval_count` was reused from the cache of the
+    /// previous request rather than evaluated again. Part of the count, not
+    /// beside it. Sent by Ollama 0.40 on; absent on older servers.
+    #[serde(default)]
+    pub prompt_eval_cached_count: Option<u32>,
     #[serde(default)]
     pub eval_count: Option<u32>,
     /// Present instead of `message` when the server rejects the request

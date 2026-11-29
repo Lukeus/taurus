@@ -481,9 +481,12 @@ impl Provider for OllamaProvider {
                 usage = TokenUsage {
                     input_tokens: chunk.prompt_eval_count.unwrap_or(0),
                     output_tokens: chunk.eval_count.unwrap_or(0),
-                    // Ollama has no prompt cache to report and folds any
-                    // reasoning into `eval_count`. Absent rather than zero:
-                    // see `TokenUsage::cache_read_input_tokens`.
+                    // Within `input_tokens`, as every other adapter counts
+                    // it. Absent from an older server, and recorded as
+                    // absent rather than zero: see
+                    // `TokenUsage::cache_read_input_tokens`. Reasoning is
+                    // folded into `eval_count` and not reported apart.
+                    cache_read_input_tokens: chunk.prompt_eval_cached_count,
                     ..Default::default()
                 };
                 done_reason = chunk.done_reason;
@@ -586,6 +589,49 @@ mod tests {
         provider
             .stream(request, tx, tokio_util::sync::CancellationToken::new())
             .await
+    }
+
+    /// The usage a stream ending in `last` reports.
+    async fn usage_of(last: &str) -> TokenUsage {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/show"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(format!("{last}\n")))
+            .mount(&server)
+            .await;
+        let provider = OllamaProvider::new(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let request = ChatRequest::new("m", vec![taurus_provider::Message::user("hi")]);
+        provider
+            .stream(request, tx, tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        let mut usage = TokenUsage::default();
+        while let Some(event) = rx.recv().await {
+            if let StreamEvent::Usage { usage: u } = event {
+                usage = u;
+            }
+        }
+        usage
+    }
+
+    #[tokio::test]
+    async fn a_prompt_served_from_the_cache_is_counted_as_cached() {
+        // Measured against Ollama 0.40: the same prompt twice reports the
+        // whole prompt, and the part of it reused, as part of that count.
+        let warm = usage_of(
+            r#"{"done":true,"prompt_eval_count":44,"prompt_eval_cached_count":39,"eval_count":2}"#,
+        )
+        .await;
+        assert_eq!(warm.input_tokens, 44);
+        assert_eq!(warm.cache_read_input_tokens, Some(39));
+
+        // An older server says nothing, which is recorded as nothing.
+        let old = usage_of(r#"{"done":true,"prompt_eval_count":44,"eval_count":2}"#).await;
+        assert_eq!(old.cache_read_input_tokens, None);
     }
 
     #[tokio::test]

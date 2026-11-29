@@ -1076,8 +1076,9 @@ the backlog, and they're the minority.
 - **Cache and reasoning tokens are only as good as the backend's report.**
   Anthropic reports cache reads and writes. OpenAI-compatible servers report
   cached prompt tokens and reasoning tokens when they have them. Gemini
-  reports cached content and thoughts. Ollama reports none of it, and a
-  compatible gateway may report a subset or nothing. Absent is recorded as
+  reports cached content and thoughts. Ollama reports prompt-cache reuse
+  from 0.40 on and nothing for reasoning, and a compatible gateway may
+  report a subset or nothing. Absent is recorded as
   absent, not zero. But that means a dashboard comparing two backends is
   comparing what each chose to say.
 - **Reasoning tokens are inside the output count, not beside it.** Every
