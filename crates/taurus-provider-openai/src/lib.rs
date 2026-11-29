@@ -548,7 +548,9 @@ impl OpenAiProvider {
             PromptedTools::rewrite(&mut request);
         }
 
-        let mut body = ChatBody::from_request(&request);
+        // Not to OpenAI itself, which shows no reasoning on this route and
+        // validates the messages it is sent.
+        let mut body = ChatBody::from_request(&request, !is_openai_itself(&self.base_url));
         if is_openai_itself(&self.base_url) {
             body = body.for_openai_itself();
         }

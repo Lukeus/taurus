@@ -1392,6 +1392,13 @@ Ollama needs nothing but a `base_url`. Its models are probed: tool support,
 vision, thinking, and the context window all come back from `/api/show`, per
 model tag, remembered for the life of the provider.
 
+Two optional fields are for an Ollama that isn't on your own machine. A key,
+from `api_key_env` or `taurus key set <id>`, goes out as
+`Authorization: Bearer` on every request, for a server behind an
+authenticating proxy or ollama.com's API. A `models` list replaces
+`/api/tags` as the menu, for a server that lists more than you want to pick
+from. Capabilities are still probed per model either way.
+
 The context window it reports is the wrong number for Taurus. A model reports
 the window it was **trained** for. What your machine can serve at a speed
 anyone will wait for is a different number, and nothing on the wire reports
@@ -1499,11 +1506,16 @@ schemas are exactly the fixed overhead [`taurus usage`](working-with-it.md#the-c
 exists to report, re-sent on every iteration of every turn. Anthropic is the
 one backend here that serves them back at about a tenth of the price.
 
-Taurus uses two of the four allowed breakpoints:
+Taurus uses three of the four allowed breakpoints:
 
 - one after the system prompt, which also covers the tools rendered before it
-- one on the newest turn, so the cached prefix grows with the conversation
-  instead of resetting each iteration
+- one at the end of the stable history, so the cached prefix grows with the
+  conversation instead of resetting each iteration
+- one where the previous request put that second one, which is the entry this
+  request reads. Anthropic looks back only about twenty blocks from a
+  breakpoint for an earlier entry, and a round of many parallel tool calls is
+  more blocks than that, so without this one a wide round would write the
+  whole conversation to the cache again, at a premium
 
 Cached tokens count toward the input total, so a well-cached turn reports what
 the request carried, not only the part that missed.
