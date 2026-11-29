@@ -536,6 +536,30 @@ describe("a write that does not take", () => {
     expect(field.value).toBe(before);
   });
 
+  it("doesn't call a step limit that saved unsaved because the refresh after it failed", async () => {
+    invoke.mockImplementation(() => Promise.resolve([]));
+    refresh.mockImplementationOnce(() => Promise.reject("status unavailable"));
+    const host = await mount();
+    click(host, "Behavior");
+    const field = host.querySelector<HTMLInputElement>('[aria-label="Round trips per message"]')!;
+    const next = String(Number(field.value) === 50 ? 60 : 50);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        next,
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      field.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+
+    expect(invoke).toHaveBeenCalledWith("set_max_iterations", expect.anything());
+    expect(host.textContent).not.toContain("stayed at");
+    expect(host.textContent).toContain("Saved, but the settings couldn't be read back");
+    expect(field.value).toBe(next);
+  });
+
   it("says the permanent approvals couldn't be read, rather than that there are none", async () => {
     invoke.mockImplementation((...args: unknown[]) =>
       args[0] === "list_permission_rules"

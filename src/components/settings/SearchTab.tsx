@@ -12,7 +12,7 @@ import { useStore } from "../../state/store";
 import { Problem } from "../Problem";
 import * as api from "../../lib/api";
 import { ApiKeyField } from "./ApiKeyField";
-import { Field, blank } from "./Field";
+import { Field, FromProject, blank } from "./Field";
 import { useArmed } from "../../lib/armed";
 import { Select } from "../Select";
 
@@ -275,6 +275,11 @@ export function CodeSearch({
   onBuild: () => void;
 }) {
   const refresh = useStore((s) => s.refresh);
+  const projectSearchField = useStore((s) =>
+    ["embedding_model", "embedding_provider", "rerank_model", "rerank_provider"].find((f) =>
+      s.status?.settings?.from_project?.includes(f),
+    ),
+  );
   const [draft, setDraft] = useState(model);
   const [embedProviderDraft, setEmbedProviderDraft] = useState(provider);
   const [rerankDraft, setRerankDraft] = useState(rerankModel);
@@ -439,6 +444,9 @@ export function CodeSearch({
           <option value="server">On a model server</option>
         </Select>
       </Field>
+      {/* One note for the four: they save in pairs, and a project that sets
+          any of them is what makes a change here not show. */}
+      <FromProject field={projectSearchField ?? ""} />
 
       {engineDraft === "builtin" && catalog && (
         <>

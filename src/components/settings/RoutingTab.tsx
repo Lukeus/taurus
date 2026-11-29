@@ -35,7 +35,8 @@ function RouteRow({
   /** What each provider lists, once asked. */
   models: Record<string, string[]>;
   onWantModels: (provider: string) => void;
-  onCommit: (next: ModelRoute) => void;
+  /** Answers whether the save took. */
+  onCommit: (next: ModelRoute) => Promise<boolean>;
 }) {
   const saved = route ?? EMPTY;
   const [provider, setProvider] = useState(saved.provider);
@@ -46,7 +47,14 @@ function RouteRow({
 
   const commit = (next: ModelRoute) => {
     if (next.provider === saved.provider && next.model.trim() === saved.model) return;
-    onCommit(next);
+    // Put back by hand when refused: what is saved didn't change, so the
+    // effects above have nothing new to reset from, and the row went on
+    // showing a route that isn't the one in use.
+    void onCommit(next).then((ok) => {
+      if (ok) return;
+      setProvider(saved.provider);
+      setModel(saved.model);
+    });
   };
   const id = `route-${label.toLowerCase().replace(/\W+/g, "-")}`;
   const listed = provider ? models[provider] : undefined;
@@ -145,14 +153,17 @@ export function RoutingTab() {
       .catch(() => {});
   };
 
-  const save = async (next: ModelRoutes) => {
+  const save = async (next: ModelRoutes): Promise<boolean> => {
     setError(null);
     try {
       await api.setRoutes(next);
-      await refresh();
     } catch (e) {
       setError(String(e));
+      return false;
     }
+    // Saved either way; a refresh that fails is not the save failing.
+    await refresh().catch(() => {});
+    return true;
   };
 
   const row = (
@@ -169,7 +180,7 @@ export function RoutingTab() {
       providers={providers}
       models={models}
       onWantModels={wantModels}
-      onCommit={(next) => void save(apply(next))}
+      onCommit={(next) => save(apply(next))}
     />
   );
 

@@ -1581,6 +1581,12 @@ pub struct Settings {
     /// How large the whole interface is drawn, in percent. The webview's own
     /// zoom, so text, spacing and the terminal scale together. Clamped to
     /// [`MIN_UI_SCALE`]..=[`MAX_UI_SCALE`].
+    ///
+    /// Read from your own settings only, never a project's. The window is
+    /// zoomed from the global file, at startup and on every change, and a
+    /// project's value was resolved here anyway, so Settings highlighted a
+    /// size the window wasn't drawn at and picking the real one changed
+    /// nothing on screen.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: u32,
     /// The program the terminal dock starts, by name or path. Empty is the
@@ -2412,6 +2418,7 @@ pub fn load_settings(workspace: Option<&Path>) -> Settings {
     project.terminal_shell = None;
     project.checkpoint_clone_limit_gb = None;
     project.routes = None;
+    project.ui_scale = None;
     let from_project = project.keys();
     merged.overlay(project);
     if let Some(LastUsed { provider, model }) = remembered {
