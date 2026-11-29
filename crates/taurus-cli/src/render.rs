@@ -46,6 +46,9 @@ pub struct Renderer {
     detached: HashSet<String>,
     quiet: bool,
     verbose: bool,
+    /// Whether the turn has already said why it stopped, as an
+    /// [`UiEvent::Error`]. See [`Renderer::failed`].
+    said_error: bool,
 }
 
 /// Whether stderr can carry color.
@@ -99,10 +102,14 @@ impl Renderer {
             styler: MarkdownStyler::new(color),
             quiet,
             verbose,
+            said_error: false,
         }
     }
 
     pub fn handle(&mut self, event: &UiEvent) {
+        if matches!(event, UiEvent::Error { .. }) {
+            self.said_error = true;
+        }
         match self.format {
             Format::Json => Self::emit_json(event),
             Format::Human => self.emit_human(event),
@@ -372,7 +379,18 @@ impl Renderer {
             // a line each would be most of a transcript. The CLI reports the
             // turn's usage when it ends, which is the moment it can be read.
             UiEvent::ContextUsed { .. } => {}
-            UiEvent::IterationStarted { .. } => {}
+            // A round that ended mid-line, with no tool line to break it,
+            // would otherwise run straight on into the next round's text:
+            // "...now contains `bye`.This is". The once-per-turn check of
+            // a write is the usual case, and in quiet mode every round is.
+            // A round that ended on a newline, or after a tool line, needs
+            // nothing, so a one-round answer gains no blank line.
+            UiEvent::IterationStarted { .. } => {
+                if self.mid_text {
+                    self.break_text();
+                    println!();
+                }
+            }
             // The id is for a window that forks from the question it drew.
             UiEvent::TurnStarted { .. } => {}
 
@@ -438,6 +456,23 @@ impl Renderer {
         } else {
             writeln!(err, "{line}")
         };
+    }
+
+    /// Says a turn failed, on stdout, when the format is for a script and the
+    /// turn didn't already say so itself.
+    ///
+    /// A provider that refuses the request ends the turn with an error and no
+    /// event about it, so a `--json` stream stopped after `iteration_started`
+    /// with the reason only on stderr, as prose. A script reading stdout
+    /// could not tell that from a stream cut off half way. It now ends on an
+    /// `{"type":"error"}` line, the same shape the turn's own errors take.
+    pub fn failed(&mut self, message: &str) {
+        if self.format != Format::Json || self.said_error {
+            return;
+        }
+        self.handle(&UiEvent::Error {
+            message: message.to_string(),
+        });
     }
 
     /// Ensures the output ends on its own line.
