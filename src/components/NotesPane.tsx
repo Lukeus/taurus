@@ -25,7 +25,7 @@ import { ProseEditor } from "./ProseEditor";
 import { SketchHost } from "./SketchEmbed";
 import { useArmed } from "../lib/armed";
 import { ConflictBanner } from "./ConflictBanner";
-import { onTabKeys } from "../lib/tabs";
+import { Segmented } from "./Tabs";
 
 /**
  * The sketch editor, loaded the first time a sketch is opened.
@@ -454,28 +454,20 @@ export function NotesPane({
 
             {page.kind === "note" ? (
               <>
-                <div
+                <Segmented
+                  label="How to show it"
                   className="notes-modes"
-                  role="tablist"
-                  aria-label="How to show it"
-                  onKeyDown={onTabKeys}
-                >
-                  {(["write", "split", "read"] as const).map((m) => (
-                    <button
-                      key={m}
-                      role="tab"
-                      aria-selected={mode === m}
-                      tabIndex={mode === m ? 0 : -1}
-                      className={`seg${mode === m ? " on" : ""}`}
-                      onClick={() => switchTo(m)}
-                      data-tip={MODE_TIP[m]}
-                    >
-                      {MODE_WORD[m]}
-                    </button>
-                  ))}
-                </div>
+                  tabs
+                  value={mode}
+                  options={(["write", "split", "read"] as const).map((m) => ({
+                    value: m,
+                    label: MODE_WORD[m],
+                    tip: MODE_TIP[m],
+                  }))}
+                  onChange={switchTo}
+                />
                 <button
-                  className="pill"
+                  className="compact"
                   onClick={() => onAsk(draftFor(page.scope, page.name))}
                 >
                   Ask about this
@@ -486,11 +478,11 @@ export function NotesPane({
               // that picks a note and edits it. Which note, and where in it, is
               // the writer's call — and the line is the whole of the syntax.
               <>
-                <CopyButton className="pill" label="Copy embed" text={embedFor(page.name)} />
+                <CopyButton className="compact" label="Copy embed" text={embedFor(page.name)} />
                 {/* As a note has. The model reads the words written on the
                     drawing, which is most of what a question about one needs. */}
                 <button
-                  className="pill"
+                  className="compact"
                   onClick={() => onAsk(draftFor(page.scope, page.name, "sketch"))}
                 >
                   Ask about this
@@ -498,12 +490,12 @@ export function NotesPane({
               </>
             )}
             {renaming === null && (
-              <button className="pill" onClick={() => setRenaming(page.name)}>
+              <button className="compact" onClick={() => setRenaming(page.name)}>
                 Rename
               </button>
             )}
             <button
-              className={`pill${arming ? " armed" : ""}`}
+              className={`compact${arming ? " armed" : ""}`}
               onClick={() => {
                 if (!arming) {
                   arm(true);
@@ -754,25 +746,16 @@ function Group({
         <>
           {making !== null && (
             <div className="notes-make">
-              <div
+              <Segmented
+                label="What to make"
                 className="notes-kind"
-                role="radiogroup"
-                aria-label="What to make"
-                onKeyDown={onTabKeys}
-              >
-                {(["note", "sketch"] as const).map((kind) => (
-                  <button
-                    key={kind}
-                    role="radio"
-                    aria-checked={making.kind === kind}
-                    tabIndex={making.kind === kind ? 0 : -1}
-                    className={`seg${making.kind === kind ? " on" : ""}`}
-                    onClick={() => onChange({ kind, name: making.name })}
-                  >
-                    {kind === "note" ? "Note" : "Sketch"}
-                  </button>
-                ))}
-              </div>
+                value={making.kind}
+                options={[
+                  { value: "note", label: "Note" },
+                  { value: "sketch", label: "Sketch" },
+                ]}
+                onChange={(kind) => onChange({ kind, name: making.name })}
+              />
               <input
                 className="notes-make-name"
                 autoFocus

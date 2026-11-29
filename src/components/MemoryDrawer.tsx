@@ -4,7 +4,7 @@ import * as api from "../lib/api";
 import type { Note } from "../lib/api";
 import { useArmed } from "../lib/armed";
 import { when } from "../lib/format";
-import { Drawer } from "./Drawer";
+import { Drawer, Intro } from "./Drawer";
 import { Problem } from "./Problem";
 
 /**
@@ -85,12 +85,12 @@ export function MemoryDrawer({
 
   return (
     <Drawer title="Memory" onClose={onClose}>
-      <p className="drawer-intro">
+      <Intro>
         Written by the agent when it learns something worth carrying past the
         end of a conversation. Each of these is read into the prompt of the
         next conversation in this workspace, so what is here is what it starts
         out believing.
-      </p>
+      </Intro>
 
       <section className="section memory-add">
         <label className="micro" htmlFor="memory-new">

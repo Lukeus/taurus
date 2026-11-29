@@ -17,7 +17,6 @@ import { openLink } from "./state/openLink";
 import { modalOpen } from "./components/Modal";
 import { isAsking } from "./lib/asking";
 import { ListPaneIcon } from "./components/icons";
-import { useGlide } from "./lib/motion";
 import { FileLinks } from "./lib/links";
 import type { Action } from "./lib/palette";
 // Type only, so it's erased and Settings stays a lazily loaded chunk.
@@ -89,7 +88,7 @@ import { branchesOf } from "./lib/branches";
 import { withFinding } from "./lib/findings";
 import { extend, sameJobs } from "./lib/jobs";
 import { useStable } from "./lib/stable";
-import { onTabKeys } from "./lib/tabs";
+import { Count, Tab, TabList } from "./components/Tabs";
 import { applyTheme, currentToken, watchSystemTheme } from "./lib/theme";
 import type { Entry } from "./state/store";
 import { NO_REMARKS, pinnedPlan, useStore, yourSteps } from "./state/store";
@@ -510,13 +509,48 @@ export default function App() {
   );
   const openChanges = () => {
     useAgentsView.getState().close();
+    setUsageOpen(false);
+    setTracesOpen(false);
     setChangesOpen(true);
   };
+  /*
+   * Context and Traces dock in the same column, for the same reason: they are
+   * read while a turn runs, and as modal drawers they could only be read by
+   * dimming the turn they were reporting on. One panel at a time, whichever
+   * was opened last, so none is left open underneath with nothing saying so.
+   */
+  const openUsage = useCallback(() => {
+    useAgentsView.getState().close();
+    setChangesOpen(false);
+    setTracesOpen(false);
+    setUsageOpen(true);
+  }, []);
+  const openTraces = useCallback(() => {
+    useAgentsView.getState().close();
+    setChangesOpen(false);
+    setUsageOpen(false);
+    setTracesOpen(true);
+  }, []);
   useEffect(() => {
-    if (agentsView.open) setChangesOpen(false);
+    if (agentsView.open) {
+      setChangesOpen(false);
+      setUsageOpen(false);
+      setTracesOpen(false);
+    }
   }, [agentsView.open, agentsView.focus]);
   const activityPane = useResizableWidth({
     storageKey: "taurus.activityWidth",
+    grow: -1,
+    ...CHANGES_WIDTH,
+  });
+  /* Context and Traces share one width: they are the same kind of report. */
+  /** Bumped each time a turn ends, so a docked report reads again. */
+  const [turnsEnded, setTurnsEnded] = useState(0);
+  useEffect(() => {
+    if (!store.busy) setTurnsEnded((n) => n + 1);
+  }, [store.busy]);
+  const reportPane = useResizableWidth({
+    storageKey: "taurus.reportWidth",
     grow: -1,
     ...CHANGES_WIDTH,
   });
@@ -1148,7 +1182,7 @@ export default function App() {
         label: "Context",
         group: "Panels",
         keywords: "usage tokens cost window budget spent",
-        run: () => setUsageOpen(true),
+        run: openUsage,
       },
       {
         id: "traces",
@@ -1156,7 +1190,7 @@ export default function App() {
         group: "Panels",
         keywords:
           "telemetry otel opentelemetry latency slow timing duration spans waterfall performance",
-        run: () => setTracesOpen(true),
+        run: openTraces,
       },
       {
         id: "skills",
@@ -1566,14 +1600,18 @@ export default function App() {
    * puts the file back because the file never went anywhere. See the slot in
    * `main` for why there is only one.
    */
-  const side: "changes" | "activity" | "canvas" | null =
+  const side: "changes" | "activity" | "usage" | "traces" | "canvas" | null =
     changesOpen && store.session
       ? "changes"
       : agentsView.open && store.session
         ? "activity"
-        : canvas
-          ? "canvas"
-          : null;
+        : usageOpen
+          ? "usage"
+          : tracesOpen
+            ? "traces"
+            : canvas
+              ? "canvas"
+              : null;
 
   /**
    * Sends a message that was typed ahead and then not fired, because the turn
@@ -1696,17 +1734,8 @@ export default function App() {
   const railAgents = useCallback(() => setAgentsOpen(true), []);
   const railMemory = useCallback(() => setMemoryOpen(true), []);
   const railPlugins = useCallback(() => setPluginsOpen(true), []);
-  const railUsage = useCallback(() => setUsageOpen(true), []);
-  const railTraces = useCallback(() => setTracesOpen(true), []);
-  // The pane switch's marker, which moves when the view does. The counts are
-  // in the key because they widen the tabs before the one selected.
-  const paneSwitch = useRef<HTMLDivElement>(null);
-  useGlide(
-    paneSwitch,
-    `${pane}|${notebook.pages?.length ?? 0}|${store.datasets.length}`,
-    ".seg.on",
-  );
-
+  const railUsage = openUsage;
+  const railTraces = openTraces;
   const railMcpDrawer = useCallback(() => setMcpOpen(true), []);
   const railTerminal = useCallback(() => setTerminalOpen((open) => !open), []);
   const railSettings = useCallback(() => setSettingsOpen(true), []);
@@ -1828,48 +1857,27 @@ export default function App() {
               MCP badge follow. A note needs nothing to have happened first: the
               tab *is* how you write the first one, and hiding it until one exists
               would hide the only door into the room. */}
-          <div
+          <TabList
+            label="View"
             className="pane-switch"
-            role="tablist"
-            aria-label="View"
-            onKeyDown={onTabKeys}
-            ref={paneSwitch}
+            layout={`${pane}|${notebook.pages?.length ?? 0}|${store.datasets.length}`}
           >
-            <button
-              role="tab"
-              aria-selected={pane === "conversation"}
-              tabIndex={pane === "conversation" ? 0 : -1}
-              className={`seg${pane === "conversation" ? " on" : ""}`}
-              onClick={() => setPane("conversation")}
-            >
+            <Tab selected={pane === "conversation"} onSelect={() => setPane("conversation")}>
               Conversation
-            </button>
-            <button
-              role="tab"
-              aria-selected={pane === "notes"}
-              tabIndex={pane === "notes" ? 0 : -1}
-              className={`seg${pane === "notes" ? " on" : ""}`}
-              onClick={() => setPane("notes")}
-            >
+            </Tab>
+            <Tab selected={pane === "notes"} onSelect={() => setPane("notes")}>
               Notes
               {notebook.pages !== null && notebook.pages.length > 0 && (
-                <span className="count">{notebook.pages.length}</span>
+                <Count>{notebook.pages.length}</Count>
               )}
-            </button>
+            </Tab>
             {store.datasets.length > 0 && (
-              <button
-                role="tab"
-                aria-selected={pane === "data"}
-                tabIndex={pane === "data" ? 0 : -1}
-                className={`seg${pane === "data" ? " on" : ""}`}
-                onClick={() => setPane("data")}
-              >
+              <Tab selected={pane === "data"} onSelect={() => setPane("data")}>
                 Data
-                <span className="count">{store.datasets.length}</span>
-              </button>
+                <Count>{store.datasets.length}</Count>
+              </Tab>
             )}
-            <span className="glide" aria-hidden="true" />
-          </div>
+          </TabList>
 
           <main>
             {/* The centre column, which the canvas sits beside rather than over.
@@ -2057,6 +2065,42 @@ export default function App() {
               </>
             )}
 
+            {(side === "usage" || side === "traces") && (
+              <>
+                <ResizeHandle
+                  pane={reportPane}
+                  label={side === "usage" ? "Context width" : "Traces width"}
+                />
+                <div
+                  className={`side-slot${reportPane.easing ? " easing" : ""}`}
+                  ref={reportPane.slot}
+                  style={{ width: reportPane.size }}
+                >
+                  <Boundary label={side === "usage" ? "Context" : "Traces"}>
+                    <Suspense fallback={<aside className="drawer" />}>
+                      {side === "usage" ? (
+                        <UsagePanel
+                          docked
+                          sessionId={store.session?.id ?? null}
+                          revision={turnsEnded}
+                          onClose={() => setUsageOpen(false)}
+                          onOpenTools={() => openSettingsAt("tools")}
+                        />
+                      ) : (
+                        <TracePanel
+                          docked
+                          sessionId={store.session?.id ?? null}
+                          revision={turnsEnded}
+                          onClose={() => setTracesOpen(false)}
+                          onOpenTracing={() => openSettingsAt("tracing")}
+                        />
+                      )}
+                    </Suspense>
+                  </Boundary>
+                </div>
+              </>
+            )}
+
             {/* Mounted while a file is open, whichever panel has the column.
                 While Changes has it this draws nothing and keeps the documents.
                 See `CanvasDeck`. */}
@@ -2214,7 +2258,7 @@ export default function App() {
               );
             }}
             onStop={store.stop}
-            onUsage={() => setUsageOpen(true)}
+            onUsage={openUsage}
           />
 
           {/* Below the composer rather than between it and the transcript: the
@@ -2292,22 +2336,6 @@ export default function App() {
                 sessions={store.sessions}
                 onOpenSession={openFound}
                 onClose={() => setPaletteOpen(false)}
-              />
-            )}
-
-            {usageOpen && (
-              <UsagePanel
-                sessionId={store.session?.id ?? null}
-                onClose={() => setUsageOpen(false)}
-                onOpenTools={() => openSettingsAt("tools")}
-              />
-            )}
-
-            {tracesOpen && (
-              <TracePanel
-                sessionId={store.session?.id ?? null}
-                onClose={() => setTracesOpen(false)}
-                onOpenTracing={() => openSettingsAt("tracing")}
               />
             )}
 

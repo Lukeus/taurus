@@ -90,7 +90,6 @@ describe("the panels, grouped", () => {
       // Outside all three on purpose — a fold that can hide the way out of a
       // state you did not mean to be in is a fold that can strand somebody.
       "Settings",
-      "Dark theme",
     ]);
   });
 });
@@ -259,11 +258,13 @@ describe("deleting a conversation", () => {
 
 describe("the theme row", () => {
   it("names the preference rather than the palette on screen", () => {
-    // "Match system" and "Dark theme" are different rows even when both are
-    // painting dark, and the one that is actually set is the one to show.
-    expect(draw({ theme: "system" })).toContain("Match system");
-    expect(draw({ theme: "dark" })).toContain("Dark theme");
-    expect(draw({ theme: "light" })).toContain("Light theme");
+    // "Match system" and "Dark theme" are different choices even when both are
+    // painting dark, and the one that is actually set is the one checked.
+    const checked = (html: string) =>
+      html.match(/aria-checked="true"[^>]*aria-label="([^"]+)"/)?.[1];
+    expect(checked(draw({ theme: "system" }))).toBe("Match system");
+    expect(checked(draw({ theme: "dark" }))).toBe("Dark theme");
+    expect(checked(draw({ theme: "light" }))).toBe("Light theme");
   });
 });
 

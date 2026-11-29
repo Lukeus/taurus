@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef } from "react";
 import type { BackgroundJob } from "../lib/api";
 import { mark, title, tone } from "../lib/jobs";
 import { hostOf } from "../lib/preview";
-import { onTabKeys } from "../lib/tabs";
+import { Tab, TabList } from "./Tabs";
 
 /**
  * The background commands, in the dock.
@@ -34,39 +34,39 @@ export function DockTabs({
   onWatch: (id: number | null) => void;
 }) {
   return (
-    <div className="dock-tabs" role="tablist" aria-label="Terminal tabs" onKeyDown={onTabKeys}>
-      <button
-        className={`dock-tab${watching === null ? " on" : ""}`}
-        role="tab"
+    <TabList
+      label="Terminal tabs"
+      className="dock-tabs"
+      layout={`${watching}|${jobs.map((job) => `${job.id}:${tone(job)}`).join("|")}`}
+    >
+      <Tab
+        className="dock-tab"
         id={tabId(null)}
-        aria-controls={panelId(null)}
-        aria-selected={watching === null}
-        tabIndex={watching === null ? 0 : -1}
-        onClick={() => onWatch(null)}
+        controls={panelId(null)}
+        selected={watching === null}
+        onSelect={() => onWatch(null)}
       >
         Terminal
-      </button>
+      </Tab>
       {jobs.map((job) => (
-        <button
+        <Tab
           key={job.id}
-          className={`dock-tab ${tone(job)}${watching === job.id ? " on" : ""}`}
-          role="tab"
+          className={`dock-tab ${tone(job)}`}
           id={tabId(job.id)}
-          aria-controls={panelId(job.id)}
-          aria-selected={watching === job.id}
-          tabIndex={watching === job.id ? 0 : -1}
-          onClick={() => onWatch(job.id)}
+          controls={panelId(job.id)}
+          selected={watching === job.id}
+          onSelect={() => onWatch(job.id)}
           /* The label is clipped to fit a strip; the tip is the command as it
              was actually run, which is the thing worth being able to check.
              Not `title` as well: that drew the OS tooltip over this one. */
-          data-tip={job.command}
+          tip={job.command}
         >
           <span className="dock-tab-num">#{job.id}</span>
           {mark(job) && <span className="dock-tab-mark">{mark(job)}</span>}
           {title(job.command)}
-        </button>
+        </Tab>
       ))}
-    </div>
+    </TabList>
   );
 }
 
@@ -125,12 +125,12 @@ export function JobScreen({
         {/* Only while it runs: a server that stopped serves nothing, and an
             address that opens onto "connection refused" is a button that lies. */}
         {job.running && job.url && onPreview && (
-          <button className="pill" onClick={() => onPreview(job.url!)} data-tip={job.url}>
+          <button className="compact" onClick={() => onPreview(job.url!)} data-tip={job.url}>
             Preview {hostOf(job.url)}
           </button>
         )}
         {job.running && (
-          <button className="pill" onClick={onStop}>
+          <button className="compact" onClick={onStop}>
             Stop
           </button>
         )}

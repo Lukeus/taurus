@@ -8,6 +8,7 @@ import * as api from "../../lib/api";
 import { useStore } from "../../state/store";
 import { Problem, Problems } from "../Problem";
 import { Select } from "../Select";
+import { Intro } from "../Drawer";
 
 /** A route as the form holds it: both fields always present, empty meaning unset. */
 const EMPTY: ModelRoute = { provider: "", model: "" };
@@ -186,13 +187,13 @@ export function RoutingTab() {
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Send some jobs to a different model: a cheap or local one for small
         work, a stronger one where it counts. A job with no route runs on the
         conversation's model. Saved to <code>~/.taurus/settings.json</code>.
         A project's own settings can't set these, since they decide where your
         code is sent and who pays for it.
-      </p>
+      </Intro>
 
       {problems.length > 0 && <Problems problems={problems.map((p) => p.message)} />}
       {error && <Problem>{error}</Problem>}

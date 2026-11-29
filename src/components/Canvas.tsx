@@ -6,7 +6,7 @@ import { DocumentEditor } from "./DocumentEditor";
 import { Markdown } from "./Markdown";
 import { ConflictBanner } from "./ConflictBanner";
 import type { SaveState } from "../state/notebook";
-import { onTabKeys } from "../lib/tabs";
+import { Segmented } from "./Tabs";
 import { NarrowIcon, WidenIcon } from "./icons";
 import { folderOf, LinkBase } from "../lib/links";
 import type { FindKey } from "../lib/find";
@@ -206,25 +206,14 @@ export function Canvas({
         {/* Only where there is something to switch to. A `.rs` file has one
             way of being read and a control offering one choice is furniture. */}
         {prose && (
-          <div
+          <Segmented
+            label="How to read it"
             className="canvas-modes"
-            role="tablist"
-            aria-label="How to read it"
-            onKeyDown={onTabKeys}
-          >
-            {(["preview", "source"] as const).map((m) => (
-              <button
-                key={m}
-                role="tab"
-                aria-selected={mode === m}
-                tabIndex={mode === m ? 0 : -1}
-                className={`seg${mode === m ? " on" : ""}`}
-                onClick={() => setMode(m)}
-              >
-                {m === "preview" ? "Preview" : "Source"}
-              </button>
-            ))}
-          </div>
+            tabs
+            value={mode}
+            options={READ_MODES}
+            onChange={setMode}
+          />
         )}
 
         {wide && (
@@ -309,7 +298,7 @@ export function Canvas({
           {/* The same pill, label and draft-in-the-box as every other
               pane's "Ask about this". */}
           <button
-            className="pill"
+            className="compact"
             onClick={() => onAsk(draftFor(name, selection))}
           >
             Ask about this
@@ -321,6 +310,11 @@ export function Canvas({
 }
 
 type Mode = "source" | "preview";
+
+const READ_MODES = [
+  { value: "preview", label: "Preview" },
+  { value: "source", label: "Source" },
+] as const satisfies readonly { value: Mode; label: string }[];
 type Sel = { from: number; to: number; text: string };
 
 

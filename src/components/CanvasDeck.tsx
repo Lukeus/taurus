@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 
 import type { Selection } from "../lib/api";
 import { isPreviewTab, previewTabUrl, tabLabels, type CanvasTabs } from "../lib/canvasTabs";
-import { useGlide } from "../lib/motion";
-import { onTabKeys } from "../lib/tabs";
 import { useStore } from "../state/store";
 import { CanvasSlot, type TabMark } from "./CanvasSlot";
 import { PreviewTab } from "./PreviewTab";
 import { ResizeHandle, type Resizable } from "./ResizeHandle";
+import { Tab, TabList } from "./Tabs";
 
 type Flush = MutableRefObject<(() => Promise<boolean>) | null>;
 
@@ -130,12 +129,10 @@ export function CanvasDeck({
 
   const labels = useMemo(() => tabLabels(tabs.map((tab) => tab.shown ?? tab.path)), [tabs]);
 
-  const row = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    // Absent in jsdom. A file opened off the end of the row has to come into view.
-    row.current?.querySelector(".canvas-tab.on")?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-  }, [active, showing]);
-  useGlide(row, `${active}|${showing}|${[...labels.values()].join("|")}`, ".canvas-tab.on");
+  // What moves the selected tab: which one it is, whether the row is drawn,
+  // and the names before it. `TabList` slides the marker and scrolls a file
+  // opened off the end of the row into view on any change of it.
+  const glideKey = `${active}|${showing}|${[...labels.values()].join("|")}`;
 
   return (
     <>
@@ -147,58 +144,56 @@ export function CanvasDeck({
         style={{ width: pane.size, display: showing ? undefined : "none" }}
       >
         {tabs.length > 1 && (
-          <div className="canvas-tabs" role="tablist" aria-label="Open files" onKeyDown={onTabKeys} ref={row}>
+          <TabList label="Open files" className="canvas-tabs" layout={glideKey}>
             {tabs.map((tab) => {
               const name = tab.shown ?? tab.path;
               const label = labels.get(name) ?? name;
               const on = tab.path === active;
               const mark = marks[tab.path];
               return (
-                <div
+                <Tab
                   key={tab.path}
-                  className={`canvas-tab${on ? " on" : ""}`}
+                  selected={on}
+                  className="canvas-tab"
+                  labelClassName="canvas-tab-name"
+                  title={name}
+                  onSelect={() => onShow(tab.path)}
                   onAuxClick={(e) => {
                     if (e.button === 1) onClose(tab.path);
                   }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Delete") onClose(tab.path);
+                  }}
+                  trailing={
+                    <>
+                      <button
+                        className="canvas-tab-close"
+                        tabIndex={-1}
+                        aria-label={`Close ${label}`}
+                        onClick={() => onClose(tab.path)}
+                      >
+                        ✕
+                      </button>
+                      {touched?.paths.has(tab.path) && !on && (
+                        <span key={touched.at} className="canvas-tab-pulse" aria-hidden="true" />
+                      )}
+                    </>
+                  }
                 >
-                  <button
-                    role="tab"
-                    aria-selected={on}
-                    tabIndex={on ? 0 : -1}
-                    className="canvas-tab-name"
-                    title={name}
-                    onClick={() => onShow(tab.path)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Delete") onClose(tab.path);
-                    }}
-                  >
-                    {mark?.trouble ? (
-                      <span className="canvas-tab-mark trouble" role="img" aria-label={mark.trouble === "gone" ? "Gone from disk" : "Two versions to choose between"}>
-                        !
-                      </span>
-                    ) : mark?.unsaved ? (
-                      <span className="canvas-tab-mark" role="img" aria-label="Not saved yet">
-                        •
-                      </span>
-                    ) : null}
-                    {label}
-                  </button>
-                  <button
-                    className="canvas-tab-close"
-                    tabIndex={-1}
-                    aria-label={`Close ${label}`}
-                    onClick={() => onClose(tab.path)}
-                  >
-                    ✕
-                  </button>
-                  {touched?.paths.has(tab.path) && !on && (
-                    <span key={touched.at} className="canvas-tab-pulse" aria-hidden="true" />
-                  )}
-                </div>
+                  {mark?.trouble ? (
+                    <span className="canvas-tab-mark trouble" role="img" aria-label={mark.trouble === "gone" ? "Gone from disk" : "Two versions to choose between"}>
+                      !
+                    </span>
+                  ) : mark?.unsaved ? (
+                    <span className="canvas-tab-mark" role="img" aria-label="Not saved yet">
+                      •
+                    </span>
+                  ) : null}
+                  {label}
+                </Tab>
               );
             })}
-            <span className="glide" aria-hidden="true" />
-          </div>
+          </TabList>
         )}
         <div className="canvas-stack">
           {tabs.map((tab) =>

@@ -4,7 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import * as api from "../lib/api";
 import type { PluginSummary } from "../lib/api";
 import { useArmed } from "../lib/armed";
-import { Drawer } from "./Drawer";
+import { Drawer, Intro } from "./Drawer";
 import { Problem } from "./Problem";
 import { Menu } from "./Menu";
 
@@ -76,14 +76,14 @@ export function PluginsDrawer({
 
   return (
     <Drawer title="Plugins" onClose={onClose}>
-      <p className="drawer-intro">
+      <Intro>
         A plugin bundles skills, commands, sub-agents, MCP servers and hooks
         under one name, laid out the way Claude Code lays them out. Its parts
         are named under it, so <code>ops:deploy</code> is plugin{" "}
         <code>ops</code>'s deploy skill or command and can't replace one of
         yours. Make one of your own to bundle skills and agents you've
         written.
-      </p>
+      </Intro>
 
       {plugins === null ? (
         !failed && <p className="drawer-loading">Reading…</p>

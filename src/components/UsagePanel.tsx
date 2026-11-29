@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import * as api from "../lib/api";
 import type { UsageReport } from "../lib/api";
 import { short } from "../lib/format";
-import { onTabKeys } from "../lib/tabs";
-import { Drawer } from "./Drawer";
+import { Segmented } from "./Tabs";
+import { Drawer, Intro } from "./Drawer";
 import { Problem } from "./Problem";
 
 /** A whole percent of `whole`, written the way every share here is. */
@@ -34,11 +34,20 @@ function percentOf(part: number, whole: number): string {
 export function UsagePanel({
   sessionId,
   onClose,
+  docked,
+  revision,
   onOpenTools,
 }: {
   /** The open conversation, or null if there is none to ask about. */
   sessionId: string | null;
   onClose: () => void;
+  /** Beside the conversation rather than over it. See `Drawer`. */
+  docked?: boolean;
+  /**
+   * Bumped when a turn ends, so a panel left open beside the conversation
+   * reads again rather than going on reporting the turn before last.
+   */
+  revision?: number;
   /** Opens Settings › Tools, where the schemas below are switched off. */
   onOpenTools?: () => void;
 }) {
@@ -55,9 +64,20 @@ export function UsagePanel({
   const [report, setReport] = useState<UsageReport | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
 
+  /**
+   * Which question the report on screen answers. A new scope blanks it; the
+   * same one asked again after a turn keeps it until the new answer lands, so
+   * a docked panel does not flash "Reading…" every time a turn ends.
+   */
+  const answering = useRef<string | null>(null);
+
   useEffect(() => {
     let current = true;
-    setReport(null);
+    const question = `${scope}:${sessionId ?? ""}`;
+    if (answering.current !== question) {
+      answering.current = question;
+      setReport(null);
+    }
     setFailed(null);
     api
       .usageReport(scope === "session" ? sessionId : null)
@@ -71,46 +91,35 @@ export function UsagePanel({
     return () => {
       current = false;
     };
-  }, [scope, sessionId]);
+  }, [scope, sessionId, revision]);
 
   const schemas = report?.schemas ?? [];
   const schemaTokens = schemas.reduce((n, s) => n + s.tokens, 0);
 
   return (
-    <Drawer title="Context" onClose={onClose} panel="usage">
-      <p className="drawer-intro">
+    <Drawer title="Context" onClose={onClose} panel="usage" docked={docked}>
+      <Intro>
         What has been spent, and on what. Token counts through here are
         estimated at four characters each — the figures the provider itself
         reported are on the <b>Billed</b> row, and they are the only exact
         ones.
-      </p>
+      </Intro>
 
-      <div className="usage-scope" role="tablist" aria-label="Which turns" onKeyDown={onTabKeys}>
-        <button
-          role="tab"
-          aria-selected={scope === "session"}
-          tabIndex={scope === "session" ? 0 : -1}
-          className={`seg${scope === "session" ? " on" : ""}`}
-          disabled={!sessionId}
-          data-tip={
-            sessionId
-              ? undefined
-              : "There is no conversation open to account for"
-          }
-          onClick={() => setScope("session")}
-        >
-          This conversation
-        </button>
-        <button
-          role="tab"
-          aria-selected={scope === "workspace"}
-          tabIndex={scope === "workspace" ? 0 : -1}
-          className={`seg${scope === "workspace" ? " on" : ""}`}
-          onClick={() => setScope("workspace")}
-        >
-          Every conversation here
-        </button>
-      </div>
+      <Segmented
+        label="Which turns"
+        tabs
+        value={scope}
+        onChange={setScope}
+        options={[
+          {
+            value: "session",
+            label: "This conversation",
+            disabled: !sessionId,
+            tip: sessionId ? undefined : "There is no conversation open to account for",
+          },
+          { value: "workspace", label: "Every conversation here" },
+        ]}
+      />
 
       {failed && <Problem>{failed}</Problem>}
 

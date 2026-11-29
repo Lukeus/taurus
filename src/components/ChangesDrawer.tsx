@@ -21,7 +21,7 @@ import { plural, when } from "../lib/format";
 import { hasFindings, reviewParts } from "../lib/findings";
 import { DiffView } from "./DiffView";
 import { Markdown } from "./Markdown";
-import { DrawerHead } from "./Drawer";
+import { DrawerHead, Intro } from "./Drawer";
 import { Problem } from "./Problem";
 import { NO_REMARKS, useStore } from "../state/store";
 
@@ -225,20 +225,20 @@ export function ChangesDrawer({
             <button onClick={refresh}>Refresh</button>
           </DrawerHead>
 
-          <p className="drawer-intro">
+          <Intro>
             Every file Taurus changed in this conversation, and the state it was
             in before.
-          </p>
+          </Intro>
 
           {repo?.repository && (
-            <p className="drawer-intro">
+            <Intro>
               <span className="tag verbatim">
                 {repo.branch ?? `detached at ${repo.head ?? "HEAD"}`}
               </span>{" "}
               {repo.branch
                 ? "A turn can be committed to this branch on its own."
                 : "There is no branch checked out, so a commit here would be hard to find again."}
-            </p>
+            </Intro>
           )}
 
           {error && <Problem>{error}</Problem>}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { previewSnapshot } from "../lib/api";
 import { frames, isLoopbackHost, offerLook, wait } from "../lib/preview";
-import { onTabKeys } from "../lib/tabs";
+import { Segmented } from "./Tabs";
 import { CameraIcon, NarrowIcon, WidenIcon } from "./icons";
 import { Select } from "./Select";
 
@@ -220,25 +220,14 @@ export function PreviewTab({
           {/* The same choice twice, and CSS shows one: a segmented control
               where there's room, a select where there isn't, and neither in
               a column already narrower than a phone. See `.preview-tab`. */}
-          <div
-            className="canvas-modes preview-viewport-seg"
-            role="tablist"
-            aria-label="Viewport"
-            onKeyDown={onTabKeys}
-          >
-            {VIEWPORTS.map((v) => (
-              <button
-                key={v.id}
-                role="tab"
-                aria-selected={viewport === v.id}
-                tabIndex={viewport === v.id ? 0 : -1}
-                className={`seg${viewport === v.id ? " on" : ""}`}
-                onClick={() => setViewport(v.id)}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
+          <Segmented
+            label="Viewport"
+            className="preview-viewport-seg"
+            tabs
+            value={viewport}
+            options={VIEWPORTS.map((v) => ({ value: v.id, label: v.label }))}
+            onChange={setViewport}
+          />
           <Select
             className="preview-viewport-select"
             value={viewport}

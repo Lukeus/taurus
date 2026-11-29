@@ -1118,7 +1118,7 @@ the system" is a preference people keep, and a theme that couldn't honor it
 would quietly take it away.
 
 Fill in only one and you've said *this brand is dark*. Selecting it pins the
-mode, and the three pills say why instead of seeming to do nothing. A theme
+mode, and the three choices say why instead of seeming to do nothing. A theme
 that only changes the typeface and wordmark names neither palette, and is as
 good in daylight as at night.
 

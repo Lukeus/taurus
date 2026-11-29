@@ -30,10 +30,10 @@ export function ConflictBanner({
         <b>{title}</b>
         <span>Your version is still here, unsaved.</span>
       </div>
-      <button className="pill" onClick={onTakeTheirs}>
+      <button className="compact" onClick={onTakeTheirs}>
         Take theirs
       </button>
-      <button className="pill primary" onClick={onKeepMine}>
+      <button className="compact primary" onClick={onKeepMine}>
         Keep mine
       </button>
     </div>

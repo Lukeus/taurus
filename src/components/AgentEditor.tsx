@@ -12,7 +12,7 @@ import { useStore } from "../state/store";
 import { DrawerHead } from "./Drawer";
 import { Modal } from "./Modal";
 import { Problem } from "./Problem";
-import { label, SaveTargetPills, split, usePluginTargets, type SaveTo } from "./SaveTarget";
+import { label, SaveTargetChoice, split, usePluginTargets, type SaveTo } from "./SaveTarget";
 
 /** The fields this editor writes. `model:` and `provider:` are the file's. */
 export type AgentDraft = Pick<
@@ -294,7 +294,7 @@ export function AgentEditor({
         </div>
 
         <footer className="agent-editor-foot">
-          <SaveTargetPills value={to} onChange={setTo} plugins={plugins} />
+          <SaveTargetChoice value={to} onChange={setTo} plugins={plugins} />
           <div className="spacer" />
           <button className="quiet" onClick={onClose}>
             Cancel
