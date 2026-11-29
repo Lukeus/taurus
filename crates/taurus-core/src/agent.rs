@@ -2297,7 +2297,7 @@ impl Agent {
                     "handing over early"
                 );
                 self.persist(session).await;
-                self.hand_over(session, ui, relay, spent).await;
+                self.hand_over(session, ui, relay, spent, budget).await;
             }
             return summarizing;
         }
@@ -2435,7 +2435,7 @@ impl Agent {
         // the harness writes don't need a model, and the tail the size check
         // below protects is dropped rather than kept.
         if relaying {
-            self.hand_over(session, ui, relay, spent).await;
+            self.hand_over(session, ui, relay, spent, budget).await;
             return summarizing;
         }
 
@@ -2595,6 +2595,7 @@ impl Agent {
         ui: &mpsc::Sender<UiEvent>,
         relay: &mut crate::relay::Relay,
         spent: &mut TokenUsage,
+        budget: u32,
     ) {
         let messages = session.messages.clone();
         // The leg this starts. The turn's first leg is leg 1.
@@ -2608,15 +2609,12 @@ impl Agent {
         // due exactly when the history no longer fits one request, and the
         // notes were asked over all of it. Failing, they cost two requests
         // and the leg went out without them.
-        let room = match self.provider.capabilities(&session.model).await {
-            Ok(caps) => {
-                let window = self.working_window(caps.context_length);
-                window
-                    .saturating_sub(self.reply_reserve(window))
-                    .saturating_sub(self.request_overhead())
-            }
-            Err(_) => u32::MAX,
-        };
+        //
+        // `budget` is the one compaction just measured against, so after a
+        // request that overflowed it is already cut by how far the estimate
+        // was out. Sized from the whole window instead, the notes were asked
+        // over the history that had just failed to fit, and overflowed too.
+        let room = budget.saturating_sub(self.request_overhead());
         let asked_over = fits_to_summarize(session, &messages, room);
         let mut asked = TokenUsage::default();
         let notes = self

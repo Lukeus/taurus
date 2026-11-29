@@ -64,6 +64,23 @@ pub const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// What a model reports when `/api/show` will not answer at all.
 const UNKNOWN_CONTEXT: u32 = 8192;
 
+/// The slowest prompt evaluation worth waiting for, in tokens a second.
+///
+/// Ollama sends nothing at all while it evaluates a prompt, so a long one
+/// reads to the HTTP client as silence. [`http::STALL_TIMEOUT`] covers that
+/// at the default window, but not a large one evaluated cold — after the model
+/// was unloaded, or once a relay has rewritten the prefix. Measured on
+/// `qwen3.8:27b` under MLX on a 48 GB Apple Silicon machine: 625 tokens a
+/// second at 16k, 479 at 65k, falling as the prompt grows. A full 262,144-token
+/// window at that rate is past ten minutes of silence on a backend that is
+/// working perfectly well.
+///
+/// So the wait scales with the ceiling, at a rate a slower machine can still
+/// meet: at the default it changes nothing, and at 262,144 it is about 44
+/// minutes. A server that has really hung is still caught, just later; one
+/// that has vanished is caught by TCP keepalive in about two minutes anyway.
+const SLOWEST_PREFILL_TOKENS_PER_SEC: u64 = 100;
+
 pub struct OllamaProvider {
     /// The configured provider's id, which is what errors, traces and usage
     /// name it by. `ollama` until told otherwise.
@@ -110,9 +127,18 @@ impl OllamaProvider {
     /// a model trained for less than this is still served its own smaller
     /// window, because asking for more than a model has is not a window, it is
     /// an error.
+    ///
+    /// A ceiling large enough that filling it cold takes longer than
+    /// [`http::STALL_TIMEOUT`] also lengthens how long a request may go
+    /// silent: see [`SLOWEST_PREFILL_TOKENS_PER_SEC`]. A client given through
+    /// [`Self::with_client`] with a stall of its own is left as it is.
     pub fn with_context_limit(mut self, limit: Option<u32>) -> Self {
         if let Some(limit) = limit.filter(|l| *l > 0) {
             self.context_limit = limit;
+        }
+        let stall = prefill_stall(self.context_limit);
+        if stall > self.client.stall() && self.client.stall() == http::STALL_TIMEOUT {
+            self.client = http::Client::stalling_after(stall);
         }
         self
     }
@@ -153,7 +179,7 @@ impl OllamaProvider {
         if status.as_u16() == 404 && body.contains("not found") {
             return Err(ProviderError::ModelNotFound {
                 provider: self.id.clone(),
-                model: body.trim().to_string(),
+                model: missing_model(&body),
             });
         }
         Err(ProviderError::Api {
@@ -462,6 +488,28 @@ fn new_client() -> http::Client {
     http::Client::new()
 }
 
+/// The model a "not found" answer names. Ollama says
+/// `{"error":"model 'x:latest' not found"}`, and the whole body read as a
+/// model name made "Run `ollama pull {"error":…}`" out of it.
+fn missing_model(body: &str) -> String {
+    let said = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| body.trim().to_string());
+    match said.split('\'').nth(1) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => said,
+    }
+}
+
+/// How long a request may go silent with a window of `context` tokens: never
+/// less than [`http::STALL_TIMEOUT`], and long enough to evaluate the whole
+/// window at [`SLOWEST_PREFILL_TOKENS_PER_SEC`].
+fn prefill_stall(context: u32) -> std::time::Duration {
+    let prefill = std::time::Duration::from_secs(context as u64 / SLOWEST_PREFILL_TOKENS_PER_SEC);
+    prefill.max(http::STALL_TIMEOUT)
+}
+
 /// A client of its own, in a test. Each `#[tokio::test]` is its own runtime and
 /// a pooled connection dies with the runtime that opened it, so a shared pool
 /// fails a later test whose mock server lands on the same port ("runtime dropped
@@ -575,6 +623,51 @@ mod tests {
         let provider = OllamaProvider::new(server.uri()).with_context_limit(Some(131_072));
         let caps = provider.capabilities("small").await.unwrap();
         assert_eq!(caps.context_length, 4_096);
+    }
+
+    #[tokio::test]
+    async fn a_quarter_million_token_window_is_served_whole() {
+        // The setup this exists for: a model trained for 262,144 tokens, on a
+        // machine told it can hold all of them. Both what compaction plans
+        // against and what Ollama is asked to allocate are the whole window.
+        let server = server_reporting(262_144).await;
+        let provider = OllamaProvider::new(server.uri()).with_context_limit(Some(262_144));
+        let caps = provider.capabilities("qwen3-coder").await.unwrap();
+        assert_eq!(caps.context_length, 262_144);
+    }
+
+    #[test]
+    fn a_missing_model_is_named_by_its_tag() {
+        assert_eq!(
+            missing_model(r#"{"error":"model 'x:latest' not found"}"#),
+            "x:latest"
+        );
+        assert_eq!(missing_model("not found"), "not found");
+    }
+
+    #[test]
+    fn a_large_window_waits_long_enough_to_be_evaluated_cold() {
+        // At the default nothing changes: ten minutes covers 32k on anything.
+        let default = OllamaProvider::new("http://localhost:11434");
+        assert_eq!(default.client.stall(), http::STALL_TIMEOUT);
+        let unset = OllamaProvider::new("http://localhost:11434").with_context_limit(None);
+        assert_eq!(unset.client.stall(), http::STALL_TIMEOUT);
+
+        // At 262,144 the whole window is given time to be read at the slowest
+        // rate worth waiting for, which is well past ten minutes.
+        let large = OllamaProvider::new("http://localhost:11434").with_context_limit(Some(262_144));
+        assert_eq!(
+            large.client.stall(),
+            std::time::Duration::from_secs(262_144 / SLOWEST_PREFILL_TOKENS_PER_SEC)
+        );
+        assert!(large.client.stall() > http::STALL_TIMEOUT);
+
+        // A client a test chose for its own stall is left alone.
+        let short = std::time::Duration::from_millis(200);
+        let chosen = OllamaProvider::new("http://localhost:11434")
+            .with_client(http::Client::stalling_after(short))
+            .with_context_limit(Some(262_144));
+        assert_eq!(chosen.client.stall(), short);
     }
 
     #[tokio::test]

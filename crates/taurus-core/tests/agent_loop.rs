@@ -3675,6 +3675,56 @@ async fn a_request_the_backend_says_is_too_long_is_compacted_and_sent_again() {
 }
 
 #[tokio::test]
+async fn a_relay_after_an_overflow_asks_for_its_notes_over_what_now_fits() {
+    // The same overflow, under relay. The handover's notes used to be sized
+    // from the whole window, so they were asked over the very history the
+    // backend had just refused, and overflowed in turn.
+    let too_long = ScriptedTurn {
+        events: Vec::new(),
+        stop: StopReason::EndTurn,
+        failure: Some(ProviderError::Api {
+            provider: "fake".into(),
+            status: 400,
+            body: "prompt is too long: 90000 tokens > 64000 maximum".into(),
+            retry_after: None,
+        }),
+        stopped: false,
+    };
+    let h = harness_with(
+        vec![
+            too_long,
+            ScriptedTurn::text(
+                r#"{"goal":"Finish the report","learned":[],"next":"Carry on"}"#,
+            ),
+            ScriptedTurn::text("Done."),
+        ],
+        Box::new(AllowAll),
+        relaying(),
+        64_000,
+    );
+    let mut session = full_history();
+    let (outcome, events) = run(&h, &mut session, "Finish the report.").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        events.iter().any(|e| matches!(e, UiEvent::Relayed { .. })),
+        "{events:?}"
+    );
+
+    let seen = h.provider.seen.lock().await;
+    let refused = &seen[0];
+    let notes = &seen[1];
+    let chars = |r: &taurus_provider::ChatRequest| -> usize {
+        r.messages.iter().map(|m| m.text().len()).sum()
+    };
+    assert!(
+        chars(notes) < chars(refused) / 2,
+        "the notes were asked over {} characters, against {} that did not fit",
+        chars(notes),
+        chars(refused)
+    );
+}
+
+#[tokio::test]
 async fn a_request_still_too_long_after_compacting_ends_the_turn() {
     let too_long = || ScriptedTurn {
         events: Vec::new(),

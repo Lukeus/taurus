@@ -1420,6 +1420,37 @@ window either way. Taurus only ever takes the smaller of the two, because
 asking for more window than a model has gets you an error, not a larger
 window.
 
+**The cost of a large window depends on the runner.** The table above is
+the llama.cpp runner, which allocates the whole cache up front. Ollama's MLX
+runner on Apple Silicon allocates it as it fills. Measured on
+`qwen3.8:27b-mlx` (trained window 262,144) on a 48 GB machine:
+
+| Allocated | Prompt | Prompt eval | Rate |
+|---|---|---|---|
+| 32,768 | 16,463 | 27.5s | 598 tok/s |
+| 262,144 | 16,357 | 26.2s | 625 tok/s |
+| 262,144 | 65,464 | 136.7s | 479 tok/s |
+
+There a 262,144 ceiling costs nothing until the conversation actually uses
+it. To run a model at its whole quarter-million-token window:
+
+```jsonc
+[{ "id": "ollama", "base_url": "http://localhost:11434", "context_length": 262144 }]
+```
+
+The working context in **Settings → Behavior** still applies on top of
+this, and it's 200,000 by default. Set it to `0`, or to at least the ceiling,
+to fill the whole window; `ollama ps` shows what Ollama actually allocated.
+
+A large window filled cold is slow to read back: after the model was
+unloaded, or once a relay has rewritten the start of the conversation, the
+whole prompt is evaluated again, and Ollama sends nothing while it does. The
+rate falls as the prompt grows, so a full 262,144-token window can take well
+over ten minutes on the machine above. Taurus normally gives up on a
+response after ten minutes of silence. For Ollama it waits as long as the
+ceiling would take to read at 100 tokens a second, if that's longer: about 44
+minutes at 262,144, and the usual ten minutes at the default.
+
 Compaction plans against the same number, by construction: the request
 allocates exactly the window the harness is filling, so the two can't
 disagree. That matters more than it sounds. A harness planning for a window
