@@ -28,8 +28,9 @@
 //!   optional capability few editors have), so its questions are answered
 //!   "decide for yourself", as in a piped run.
 //! - **Sessions.** Each one is an ordinary Taurus conversation, transcript and
-//!   all, so `taurus sessions` lists it and the app can open it. `session/load`
-//!   isn't offered yet.
+//!   all, so `taurus sessions` lists it and the app can open it.
+//!   `session/load` reopens one by id, as `taurus repl --resume` does, and
+//!   replays what was said and done in it to the editor before answering.
 //! - **Modes.** Two session modes: `default`, and `plan`, which is Taurus's
 //!   planning — the model reads and writes a plan with nothing that changes
 //!   anything offered to it (see `taurus_host::planning`). `session/set_mode`
@@ -414,6 +415,96 @@ impl Forwarder {
     }
 }
 
+/// What a call the transcript has no result for is shown with. Its process
+/// stopped while it ran; the host answers it the same way when the next turn
+/// starts.
+const OUTCOME_UNKNOWN: &str = "Outcome unknown: Taurus stopped while this was running.";
+
+/// A saved conversation as the updates that would have drawn it, for
+/// `session/load`: what the person said, what the model said and thought, and
+/// each tool call with its result.
+///
+/// Through the same [`Forwarder`] a live turn goes through, so a reopened
+/// conversation is drawn as it was the first time. Its plan isn't here: the
+/// one the host restored, edits and all, is sent once after this, rather than
+/// every version the model wrote on the way to it. `preview` is the title a
+/// call's card gets, which only the tool registry knows.
+fn replay(messages: &[Message], preview: impl Fn(&str, &Value) -> String) -> Vec<Value> {
+    let mut forwarding = Forwarder::default();
+    let mut updates = Vec::new();
+    let mut unanswered: Vec<String> = Vec::new();
+    for message in messages {
+        for block in &message.content {
+            let event = match (message.role, block) {
+                (Role::User, ContentBlock::Text { text }) => {
+                    updates.push(json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "content": { "type": "text", "text": text }
+                    }));
+                    continue;
+                }
+                (Role::User, ContentBlock::Image { mime_type, data }) => {
+                    updates.push(json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "content": { "type": "image", "mimeType": mime_type, "data": data }
+                    }));
+                    continue;
+                }
+                (Role::Assistant, ContentBlock::Text { text }) => {
+                    UiEvent::TextDelta { text: text.clone() }
+                }
+                // Empty when the reasoning came back encrypted, and there's
+                // nothing in that for a person to read.
+                (Role::Assistant, ContentBlock::Thinking { text, .. }) if !text.is_empty() => {
+                    UiEvent::ThinkingDelta { text: text.clone() }
+                }
+                (
+                    _,
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    },
+                ) => {
+                    unanswered.push(id.clone());
+                    UiEvent::ToolCallStarted {
+                        id: id.clone(),
+                        name: name.clone(),
+                        preview: preview(name, input),
+                        view: None,
+                    }
+                }
+                (
+                    _,
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    },
+                ) => {
+                    unanswered.retain(|id| id != tool_use_id);
+                    UiEvent::ToolCallFinished {
+                        id: tool_use_id.clone(),
+                        ok: !is_error,
+                        output: content.to_text().into_owned(),
+                        images: vec![],
+                    }
+                }
+                _ => continue,
+            };
+            updates.extend(forwarding.updates(&event));
+        }
+    }
+    // Left running, the editor would draw these spinning for good.
+    for id in unanswered {
+        updates.extend(forwarding.updates(&UiEvent::ToolCallFinished {
+            id,
+            ok: false,
+            output: OUTCOME_UNKNOWN.to_string(),
+            images: vec![],
+        }));
+    }
+    updates
+}
+
 /// A plan as ACP's `plan` update. The editor replaces whatever plan it was
 /// showing with this one, so it's always the whole list.
 ///
@@ -660,6 +751,7 @@ impl Server {
             "initialize" => Ok(self.initialize(&params)),
             "authenticate" => Ok(json!({})),
             "session/new" => self.new_session(&params).await,
+            "session/load" => self.load_session(&params).await,
             "session/prompt" => self.prompt(&params).await,
             "session/set_mode" => self.set_mode(&params).await,
             other => Err((METHOD_NOT_FOUND, format!("{other} isn't supported"))),
@@ -673,7 +765,7 @@ impl Server {
         json!({
             "protocolVersion": asked.min(PROTOCOL_VERSION),
             "agentCapabilities": {
-                "loadSession": false,
+                "loadSession": true,
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": false, "sse": false }
             },
@@ -722,6 +814,109 @@ impl Server {
             .unwrap()
             .insert(id.clone(), conversation);
         Ok(json!({ "sessionId": id, "modes": modes(false) }))
+    }
+
+    /// Reopens a saved conversation, replays it to the editor, and answers
+    /// once the editor has all of it, as ACP has it.
+    ///
+    /// Opened as `taurus repl --resume` opens one (see
+    /// [`crate::session::reopen`]): appended to its own transcript wherever it
+    /// was started, its unfinished plan restored, and on the model it was on
+    /// unless `--provider` or `--model` said otherwise.
+    ///
+    /// Its turns run in the `cwd` this names, which ACP requires whatever
+    /// folder the conversation began in. That's also what `--resume` does from
+    /// another folder, and an editor offers a conversation from the project
+    /// it's showing, so the two differ only when the folder was moved.
+    async fn load_session(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = params["sessionId"]
+            .as_str()
+            .ok_or((INVALID_PARAMS, "session/load needs a sessionId".to_string()))?;
+        let cwd = params["cwd"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or((INVALID_PARAMS, "session/load needs a cwd".to_string()))?;
+        let cwd = cwd
+            .canonicalize()
+            .map_err(|e| (INVALID_PARAMS, format!("{}: {e}", cwd.display())))?;
+
+        // Open in this process already: replayed from what's in memory, which
+        // is ahead of the transcript by any turn still being written. A second
+        // copy read from disk would append to the same file as the first.
+        let open = self.sessions.lock().unwrap().get(id).cloned();
+        if let Some(conversation) = open {
+            if conversation.cwd != cwd {
+                return Err((
+                    INVALID_PARAMS,
+                    format!(
+                        "session {id} is already open here in {}",
+                        conversation.cwd.display()
+                    ),
+                ));
+            }
+            // Waits for a running turn, so the replay is of whole turns.
+            let state = conversation.state.lock().await;
+            let _here = self.enter(&cwd).await?;
+            self.send_history(id, &conversation, &state.0.messages)
+                .await;
+            return Ok(json!({ "modes": modes(self.host.is_planning(id).await) }));
+        }
+
+        let _here = self.enter(&cwd).await?;
+        self.host
+            .require_provider(self.args.provider.as_deref())
+            .await
+            .map_err(|e| (INVALID_PARAMS, e))?;
+        let opening = crate::session::reopen(&self.host, id)
+            .await
+            .map_err(|e| (INVALID_PARAMS, e))?;
+        let (provider, model) = opening.choice(&self.args);
+        let (provider, model) = self
+            .host
+            .resolve_model(provider, model)
+            .await
+            .map_err(|e| (INTERNAL_ERROR, e))?;
+        let (session, log) = opening.open(self.host.branch().await, &cwd, &model);
+        let conversation = Arc::new(Conversation {
+            cwd,
+            state: tokio::sync::Mutex::new((session, log)),
+            provider,
+            model,
+            running: Mutex::new(None),
+            finished_plan_shown: AtomicBool::new(false),
+        });
+        {
+            let state = conversation.state.lock().await;
+            self.send_history(id, &conversation, &state.0.messages)
+                .await;
+        }
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), conversation);
+        Ok(json!({ "modes": modes(self.host.is_planning(id).await) }))
+    }
+
+    /// Sends the editor a conversation's history, then the plan the host has
+    /// for it, if there is one.
+    async fn send_history(&self, id: &str, conversation: &Conversation, messages: &[Message]) {
+        let updates = {
+            let registry = self.host.registry().read().await;
+            replay(messages, |name, input| match registry.get(name) {
+                Some(tool) => tool.preview(input),
+                None => format!("{name} {input}"),
+            })
+        };
+        for update in updates {
+            self.out.update(id, update);
+        }
+        let steps = self.host.plan_steps(id).await;
+        if !steps.is_empty() {
+            self.out.update(id, plan_update(&steps));
+            conversation
+                .finished_plan_shown
+                .store(finished(&steps), Ordering::SeqCst);
+        }
     }
 
     /// Switches a session between doing and planning, from its next turn.
@@ -1147,6 +1342,62 @@ mod tests {
             step("b", StepState::Todo)
         ]));
         assert_eq!(plan_update(&[])["entries"], json!([]));
+    }
+
+    #[test]
+    fn a_saved_conversation_replays_as_the_updates_that_drew_it() {
+        let messages = vec![
+            Message::user("find main"),
+            Message::new(
+                Role::Assistant,
+                vec![
+                    ContentBlock::thinking("look for it"),
+                    ContentBlock::text("Searching."),
+                    ContentBlock::tool_use("t1", "grep", json!({"pattern": "fn main"})),
+                    ContentBlock::tool_use("t2", "read_file", json!({"path": "a.rs"})),
+                ],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: taurus_provider::ToolOutput::text("src/main.rs:1"),
+                    is_error: false,
+                }],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::text("It's in src/main.rs.")],
+            ),
+        ];
+        let updates = replay(&messages, |name, _| format!("{name} call"));
+        let kinds: Vec<&str> = updates
+            .iter()
+            .map(|u| u["sessionUpdate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user_message_chunk",
+                "agent_thought_chunk",
+                "agent_message_chunk",
+                "tool_call",
+                "tool_call",
+                "tool_call_update",
+                "agent_message_chunk",
+                "tool_call_update",
+            ]
+        );
+        assert_eq!(updates[0]["content"]["text"], "find main");
+        assert_eq!(updates[3]["title"], "grep call");
+        assert_eq!(updates[3]["kind"], "search");
+        assert_eq!(updates[5]["toolCallId"], "t1");
+        assert_eq!(updates[5]["status"], "completed");
+        assert_eq!(updates[5]["content"][0]["content"]["text"], "src/main.rs:1");
+        // A call its process never answered isn't left running.
+        assert_eq!(updates[7]["toolCallId"], "t2");
+        assert_eq!(updates[7]["status"], "failed");
+        assert_eq!(updates[7]["content"][0]["content"]["text"], OUTCOME_UNKNOWN);
     }
 
     #[test]

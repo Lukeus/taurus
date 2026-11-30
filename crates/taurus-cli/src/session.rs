@@ -44,7 +44,7 @@ impl PermissionPromptFactory for TerminalPrompts {
 /// for, and the mistake is invisible until the model answers without context.
 /// A conversation to open: resumed from disk, or new on a model chosen once
 /// the resumed one (if any) has said which it was on.
-enum Opening {
+pub(crate) enum Opening {
     New,
     Resumed {
         // Boxed: a conversation is large and `New` is nothing.
@@ -59,7 +59,10 @@ impl Opening {
     /// The provider and model to resolve: what was asked for on the command
     /// line, then what a resumed conversation was on. Its model only goes with
     /// its own backend: `--provider other` alone means that backend's default.
-    fn choice<'a>(&'a self, args: &'a SessionArgs) -> (Option<&'a str>, Option<&'a str>) {
+    pub(crate) fn choice<'a>(
+        &'a self,
+        args: &'a SessionArgs,
+    ) -> (Option<&'a str>, Option<&'a str>) {
         let Opening::Resumed {
             session, provider, ..
         } = self
@@ -76,7 +79,7 @@ impl Opening {
         )
     }
 
-    fn open(
+    pub(crate) fn open(
         self,
         runtime_branch: Option<String>,
         workspace: &std::path::Path,
@@ -157,33 +160,42 @@ async fn resumed(runtime: &Runtime, resume: Option<&Option<String>>) -> Result<O
         return Ok(Opening::New);
     };
 
-    let loaded = sessions::load(&id)?;
+    let opening = reopen(&runtime.host, &id).await?;
+    if let Opening::Resumed { session, .. } = &opening {
+        eprintln!(
+            "  resuming {} — {} messages, model {}",
+            session.id,
+            session.messages.len(),
+            session.model
+        );
+        if let Some(interrupted) = &session.interrupted {
+            eprintln!("  {}", interrupted_notice(interrupted));
+        }
+    }
+    Ok(opening)
+}
+
+/// Reads the saved conversation `id` back in and gets the host ready to go on
+/// with it.
+///
+/// Shared by `--resume` and `taurus acp`'s `session/load`, so a conversation
+/// picked up in an editor carries on exactly as one picked up in a terminal.
+pub(crate) async fn reopen(host: &taurus_host::Host, id: &str) -> Result<Opening, String> {
+    let loaded = sessions::load(id)?;
     // Built from the transcript it was read from, not from the folder this
     // command happens to have open: a session is found by id across every
     // workspace, and appending anywhere else would fork it.
     let log = SessionLog::resume(&loaded);
     // So an unfinished plan, and any edits made to it in the app, go on being
     // restated to the model rather than starting again from nothing.
-    runtime
-        .host
-        .restore_plan(
-            &loaded.session.id,
-            &loaded.session.messages,
-            &loaded.plan_edits,
-        )
-        .await;
-    let session = loaded.session;
-    eprintln!(
-        "  resuming {} — {} messages, model {}",
-        session.id,
-        session.messages.len(),
-        session.model
-    );
-    if let Some(interrupted) = &session.interrupted {
-        eprintln!("  {}", interrupted_notice(interrupted));
-    }
+    host.restore_plan(
+        &loaded.session.id,
+        &loaded.session.messages,
+        &loaded.plan_edits,
+    )
+    .await;
     Ok(Opening::Resumed {
-        session: Box::new(session),
+        session: Box::new(loaded.session),
         log: Box::new(log),
         provider: loaded.provider,
     })

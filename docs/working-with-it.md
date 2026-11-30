@@ -203,6 +203,17 @@ It's the same agent as the app and the CLI, on the same host:
 - **Every conversation is a Taurus conversation.** It has a transcript and an
   undo record, so `taurus sessions` lists it, `taurus rewind` undoes it, and
   the app can open it.
+- **The editor can reopen a conversation.** Taurus offers ACP's
+  `session/load`, so an editor that keeps a history of its agent threads can
+  bring one back after a restart. It's opened as `taurus repl --resume` opens
+  it: on the model it was on, with an unfinished plan picked up where it was,
+  and appended to its own transcript. Everything said and done in it is sent
+  to the editor first, your messages, the answers, the reasoning and each tool
+  call with its result, then the plan. A message Taurus itself added to the
+  conversation, such as asking the model about an unfinished plan, comes back
+  as one of yours, as it does in the app. The conversation then runs in the
+  folder the editor opened it in, even if it began somewhere else, which is
+  what ACP asks for and what `--resume` does from another folder.
 - **Slash commands work.** `/best-of`, a skill or an agent typed in the
   editor's box runs as it would anywhere else.
 - **Plan mode is the editor's mode picker.** Each session offers two modes,

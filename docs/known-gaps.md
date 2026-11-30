@@ -1413,10 +1413,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 
 ## Editors over ACP
 
-- `backlog` **In an editor, a conversation can't be reopened from the editor.**
-  `taurus acp` doesn't offer `session/load`, so the editor's history of a
-  Taurus conversation lasts as long as its panel. The transcript is kept, and
-  the app or `taurus repl --resume <id>` picks it up.
 - `limit` **The editor's MCP servers aren't started.** An editor can hand an agent MCP
   servers of its own in `session/new`. Taurus uses the ones in its own config
   and ignores those, rather than starting programs an editor named without
@@ -1435,11 +1431,14 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   a permission question still waiting is answered no, and anything that
   hasn't stopped ten seconds later is dropped where it is. A command a turn
   left running in the background is stopped with it.
-- `unverified` **Pasted images and the plan haven't been tried in a real editor.**
-  `taurus acp` accepts ACP image blocks and sends each accepted `update_plan`
-  list as a `plan` update, tested against a scripted editor only. It needs a
-  run in Zed with a vision model: paste a screenshot, and watch the plan view
-  fill and clear across two turns.
+- `unverified` **Pasted images, the plan and reopening a conversation haven't been tried in a real editor.**
+  `taurus acp` accepts ACP image blocks, sends each accepted `update_plan`
+  list as a `plan` update, and answers `session/load` by replaying the
+  conversation, tested against a scripted editor only. It needs a run in Zed
+  with a vision model: paste a screenshot, and watch the plan view fill and
+  clear across two turns, then restart Zed and reopen the thread from its
+  history, checking the earlier messages, tool cards and plan come back and
+  the next message carries on from them.
 - `limit` **Taurus doesn't host other agents.** It's an ACP agent, not an ACP client,
   so it can't run Claude Code, Codex or Goose inside its own window with its
   own undo record. That's the other half of the protocol, and the larger one.
