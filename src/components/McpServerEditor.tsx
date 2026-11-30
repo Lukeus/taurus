@@ -5,7 +5,6 @@ import type {
   McpServerDraft,
   McpServerRef,
   McpServerView,
-  McpTransport,
   McpValue,
   Scope,
 } from "../lib/api";
@@ -25,6 +24,7 @@ import {
 import { DrawerHead } from "./Drawer";
 import { Modal } from "./Modal";
 import { Select } from "./Select";
+import { Segmented } from "./Tabs";
 
 /**
  * Adding or changing one MCP server.
@@ -210,18 +210,15 @@ export function McpServerEditor({
 
           <div className="field">
             <span className="micro">Reached by</span>
-            <div className="pill-row">
-              {(["stdio", "http"] as McpTransport[]).map((kind) => (
-                <button
-                  key={kind}
-                  className={`pill${draft.transport === kind ? " on" : ""}`}
-                  aria-pressed={draft.transport === kind}
-                  onClick={() => change({ transport: kind })}
-                >
-                  {kind === "stdio" ? "Running a program" : "An HTTP endpoint"}
-                </button>
-              ))}
-            </div>
+            <Segmented
+              label="Reached by"
+              value={draft.transport}
+              onChange={(kind) => change({ transport: kind })}
+              options={[
+                { value: "stdio", label: "Running a program" },
+                { value: "http", label: "An HTTP endpoint" },
+              ]}
+            />
           </div>
 
           {stdio ? (

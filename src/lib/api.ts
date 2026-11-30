@@ -1031,6 +1031,12 @@ export const setCompactMcpSchemas = (enabled: boolean) =>
  */
 export const reloadConfig = () => invoke<void>("reload_config");
 
+/** Skill proposals raised and not yet answered, for a window that missed the event. */
+export const listProposals = () => invoke<SkillProposal[]>("list_proposals");
+
+/** The same, for proposed sub-agents. */
+export const listAgentProposals = () => invoke<AgentProposal[]>("list_agent_proposals");
+
 export const respondSkillProposal = (
   id: string,
   approve: boolean,

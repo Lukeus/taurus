@@ -38,8 +38,8 @@ another, starting a new one, reloading the window: none of them stop anything.
 What does stop a turn you've walked away from is being asked something. A
 permission prompt or a question card waits for you, which is right when you're
 there — the turn keeps its place, and answering hours later carries on from
-exactly where it stopped — and wrong when you're not. The pill beside Stop
-says which it is. Set it to **unattended** and anything needing a decision is
+exactly where it stopped — and wrong when you're not. The **Unattended**
+switch under the message box says which it is. Turn it on and anything needing a decision is
 refused instead of waiting, and a question card is skipped: the turn spends the
 night working and tells you in the morning what it couldn't do. Reloading the
 window answers nothing: a permission prompt comes back as soon as the page is up,
@@ -94,7 +94,10 @@ the command palette too, as **Switch to** and its name.
 
 Picking a new workspace closes the conversation on screen and opens what the
 new folder has, as launching there would: its most recent conversation, or a
-fresh one on the provider and model last used there. The one you left is in
+fresh one on the provider and model last used there. That memory is kept in
+`~/.taurus/last-used.json`, keyed by folder, not in the project: Taurus
+writes nothing into a repository to remember it, and an untrusted one
+remembers its model too. The one you left is in
 its own folder's rail, and reopening it there picks up where it stopped. A
 turn sent to a conversation from another folder is refused. The backend
 enforces that, not the window.
@@ -432,8 +435,7 @@ that's all the harness can do. See [Known gaps](known-gaps.md).
 
 ### Plan first
 
-Press **Does the work** under the message box and it becomes **Plans
-first**. From the next turn, the model reads what it needs, writes the plan
+Turn on the **Plan first** switch under the message box. From the next turn, the model reads what it needs, writes the plan
 with `update_plan`, and stops, with nothing that could change anything
 offered to it. The plan panel opens on its own:
 
@@ -446,8 +448,8 @@ box, and the plans-first switch under it](screenshots/planning.png)
   planning: the model revises the plan and stops again. You can also type a
   message, or **Edit** the steps yourself.
 - **Approve** sends "The plan is approved. Carry it out.", with any comments
-  still waiting, and the conversation goes back to doing. The pill goes back
-  with it. Approve waits while a turn is running, since the plan it would
+  still waiting, and the conversation goes back to doing. The switch turns
+  off with it. Approve waits while a turn is running, since the plan it would
   approve is still being written.
 
 Switching to planning draws a **Planning** line in the transcript and drops
@@ -455,7 +457,7 @@ any plan the conversation already had, so an unfinished one from earlier work
 is never offered for approval as though it answered the new request.
 
 Each step's check is on the panel, so approving the plan approves how it will
-be proved too. Switching the pill during a turn applies from the next one: the
+be proved too. Flipping the switch during a turn applies from the next one: the
 turn running keeps the tools it started with.
 
 From a terminal, `taurus run --plan "split the parser in two"` does the same,
@@ -1092,8 +1094,11 @@ an explanation, not a conversation that just stops:
   a response that wouldn't parse.
 
 Rate limits and 5xx errors aren't in that last group. They're retried up to
-three times with a doubling backoff, and the wait is reported, because an
-unexplained pause looks like a hang. When the backend says how long to wait
+four times, waiting 1, 2, 4 and then 8 seconds (each up to a quarter longer,
+so conversations that failed together don't all retry at once), and the wait
+is reported, because an unexplained pause looks like a hang. The summary a
+long turn asks for when it compacts, and the notes it asks for when it hands
+over, are retried the same way. When the backend says how long to wait
 (a `Retry-After` header, or the `RetryInfo` Gemini puts in its error body),
 the wait is that or the backoff, whichever is longer, and the notice says so.
 
@@ -1562,7 +1567,9 @@ eight are exactly the ones a sub-agent never gets:
 
 **And when it fills anyway, you can find out what filled it.** The meter
 says how much; pressing it says on what. The Context panel is also in the
-rail, since the meter hides below half a window. It covers one conversation
+rail, since the meter hides below half a window. It opens beside the
+conversation rather than over it, like Changes, so it can stay open while a
+turn runs and reads again each time one ends. It covers one conversation
 or every conversation in the workspace: turns and messages, what the provider
 billed and how much came from cache (and, on Anthropic, how much was written
 to it), what the transcript holds now, and a row per tool with its calls,
@@ -1776,7 +1783,8 @@ format gives: a second copy of the truth can disagree with it.
 ## Where the time went
 
 The Context panel covers what a turn cost in tokens. **Traces**, beside it in
-the rail, covers why it took as long as it did. The transcript can't tell you
+the rail, covers why it took as long as it did. It docks beside the
+conversation in the same column, and opening one closes the other. The transcript can't tell you
 that, because it records what was said, not how long anything took.
 
 The source is OpenTelemetry. Taurus opens a span around every turn, model
@@ -1851,6 +1859,16 @@ The trade-off: CLI prose appears a line at a time, not a token at a time,
 since a line has to be complete before it can be styled. Redrawing the
 current line with cursor escapes instead corrupts output as soon as a line
 wraps.
+
+Text from two rounds of one turn, with no tool line between them to break
+it, is separated by a blank line rather than run together. That's the
+once-per-turn check of a write, and every round under `--quiet`.
+
+`taurus run --json` prints one event per line on stdout and nothing else.
+A turn that finishes ends on `{"type":"turn_finished",…}`. One that fails
+ends on `{"type":"error","message":…}` and exits non-zero, including a
+failure the backend reports before the model has said anything, so a script
+can tell a failed turn from a stream that was cut off.
 
 ### Code is colored, and so is a diff
 

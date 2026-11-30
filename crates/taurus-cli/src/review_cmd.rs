@@ -68,6 +68,7 @@ pub async fn run(
     // command is a decision about this review, and a standing setting
     // shouldn't overrule it.
     let named = provider.is_some() || model.is_some();
+    host.require_provider(provider).await?;
     let (provider_id, model) = host.resolve_model(provider, model).await?;
     let provider = host.provider(&provider_id).await?;
     let (provider, model) = if named {

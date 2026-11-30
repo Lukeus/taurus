@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -53,6 +53,15 @@ struct OpenDoc {
 /// each open file is text the server holds and re-analyzes.
 const MAX_OPEN: usize = 32;
 
+/// The longest message read from a server. A workspace's worth of diagnostics
+/// is a few megabytes; MCP holds its servers to the same.
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+
+/// How long a check's sends may wait on a server that isn't reading before
+/// the server is taken to be stuck and ended. A working one drains its input
+/// in milliseconds, even mid-analysis.
+const SEND_STALL: Duration = Duration::from_secs(30);
+
 pub(crate) struct Server {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     pending: Pending,
@@ -87,10 +96,11 @@ impl Server {
         let stdin = tree.take_stdin().ok_or("no stdin")?;
         let stdout = tree.take_stdout().ok_or("no stdout")?;
         if let Some(mut stderr) = tree.take_stderr() {
-            // Drained, or a chatty server fills the pipe and stops.
+            // Drained, or a chatty server fills the pipe and stops. Into
+            // nothing: nothing reads it, and kept, a verbose server's log grew
+            // for as long as it ran.
             tokio::spawn(async move {
-                let mut sink = Vec::new();
-                let _ = stderr.read_to_end(&mut sink).await;
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             });
         }
 
@@ -189,8 +199,84 @@ impl Server {
         let since = *seq.borrow_and_update();
         let stamp = self.next_version.fetch_add(1, Ordering::SeqCst) as u64;
 
-        self.resync(&mut open, &key).await?;
+        // The sends, under a limit of their own. A server that is alive but
+        // has stopped reading fills its stdin pipe, and a write then waits for
+        // ever, holding this check, the stdin lock the reader answers the
+        // server's requests through, and the `write_file` call behind it. Not
+        // the check's deadline: waiting on `checking` may have spent that, and
+        // a server ended here is not started again, so only one that has truly
+        // stopped reading is ended.
         let version = self.next_version.fetch_add(1, Ordering::SeqCst);
+        let sent = tokio::time::timeout(
+            SEND_STALL,
+            self.send_text(
+                &mut open,
+                &key,
+                &file_uri,
+                path,
+                language_id,
+                text,
+                version,
+                stamp,
+            ),
+        )
+        .await;
+        match sent {
+            Ok(sent) => sent?,
+            Err(_) => {
+                tracing::warn!("a language server stopped reading what it was sent; ending it");
+                self.alive.store(false, Ordering::SeqCst);
+                let _ = self.tree.lock().await.end_now();
+                return Ok(None);
+            }
+        }
+
+        let mut found: Option<Vec<Diagnostic>> = None;
+        let mut until = deadline;
+        loop {
+            {
+                let published = self
+                    .published
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(p) = published.get(&key) {
+                    let current = p.version.is_none_or(|v| v >= version);
+                    if p.seq > since && current {
+                        if found.is_none() {
+                            until = deadline.min(Instant::now() + settle);
+                        }
+                        found = Some(p.diagnostics.clone());
+                    }
+                }
+            }
+            if !self.is_alive() {
+                break;
+            }
+            match tokio::time::timeout_at(until.into(), seq.changed()).await {
+                Ok(Ok(())) => continue,
+                // The reader ended, or time ran out.
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        Ok(found)
+    }
+
+    /// Everything a check sends: the other open files brought up to date, then
+    /// this one's text, opened or changed, and saved.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text(
+        &self,
+        open: &mut HashMap<String, OpenDoc>,
+        key: &str,
+        file_uri: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        version: i64,
+        stamp: u64,
+    ) -> Result<(), String> {
+        let key = key.to_string();
+        self.resync(open, &key).await?;
         if open.contains_key(&key) {
             self.notify(
                 "textDocument/didChange",
@@ -212,7 +298,7 @@ impl Server {
         open.insert(
             key.clone(),
             OpenDoc {
-                uri: file_uri.clone(),
+                uri: file_uri.to_string(),
                 path: path.to_path_buf(),
                 text: text.to_string(),
                 used: stamp,
@@ -223,33 +309,8 @@ impl Server {
             json!({ "textDocument": { "uri": file_uri } }),
         )
         .await?;
-        self.close_stalest(&mut open).await;
-
-        let mut found: Option<Vec<Diagnostic>> = None;
-        let mut until = deadline;
-        loop {
-            {
-                let published = self.published.lock().unwrap();
-                if let Some(p) = published.get(&key) {
-                    let current = p.version.is_none_or(|v| v >= version);
-                    if p.seq > since && current {
-                        if found.is_none() {
-                            until = deadline.min(Instant::now() + settle);
-                        }
-                        found = Some(p.diagnostics.clone());
-                    }
-                }
-            }
-            if !self.is_alive() {
-                break;
-            }
-            match tokio::time::timeout_at(until.into(), seq.changed()).await {
-                Ok(Ok(())) => continue,
-                // The reader ended, or time ran out.
-                Ok(Err(_)) | Err(_) => break,
-            }
-        }
-        Ok(found)
+        self.close_stalest(open).await;
+        Ok(())
     }
 
     /// Brings every open file but `except` back in line with the disk.
@@ -279,6 +340,7 @@ impl Server {
                 }
                 Err(_) => {
                     let doc = open.remove(&key).expect("listed above");
+                    self.forget_published(&key);
                     self.notify(
                         "textDocument/didClose",
                         json!({ "textDocument": { "uri": doc.uri } }),
@@ -288,6 +350,15 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// Drops what the server said about a file it no longer has open. Kept, the
+    /// map held every file ever checked for the life of the server.
+    fn forget_published(&self, key: &str) {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 
     /// Closes the files checked longest ago, past [`MAX_OPEN`].
@@ -301,6 +372,7 @@ impl Server {
                 return;
             };
             let doc = open.remove(&key).expect("just found");
+            self.forget_published(&key);
             let _ = self
                 .notify(
                     "textDocument/didClose",
@@ -325,14 +397,20 @@ impl Server {
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, tx);
         let sent = write(
             &self.stdin,
             &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
         )
         .await;
         if let Err(e) = sent {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
             return Err(e);
         }
         rx.await.map_err(|_| "the server exited".to_string())?
@@ -378,7 +456,10 @@ async fn read_message(reader: &mut BufReader<ChildStdout>) -> Option<Value> {
             }
         }
     }
-    let mut body = vec![0; length?];
+    // A length no real message has is a server that is broken or not
+    // speaking this protocol, and allocating it could take the app down.
+    let length = length.filter(|&length| length <= MAX_FRAME)?;
+    let mut body = vec![0; length];
     reader.read_exact(&mut body).await.ok()?;
     serde_json::from_slice(&body).ok()
 }
@@ -401,7 +482,11 @@ async fn read_loop(
             // A response to one of ours.
             (None, Some(id)) => {
                 let Some(id) = id.as_i64() else { continue };
-                let Some(tx) = pending.lock().unwrap().remove(&id) else {
+                let Some(tx) = pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id)
+                else {
                     continue;
                 };
                 let outcome = match message.get("error") {
@@ -440,14 +525,17 @@ async fn read_loop(
                     .and_then(Value::as_array)
                     .map(|all| all.iter().filter_map(diagnostic).collect())
                     .unwrap_or_default();
-                published.lock().unwrap().insert(
-                    uri::key(file),
-                    Publish {
-                        seq: count,
-                        version: params.get("version").and_then(Value::as_i64),
-                        diagnostics,
-                    },
-                );
+                published
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        uri::key(file),
+                        Publish {
+                            seq: count,
+                            version: params.get("version").and_then(Value::as_i64),
+                            diagnostics,
+                        },
+                    );
                 let _ = seq.send(count);
             }
             (Some(other), None) => debug!(method = other, "language server notification"),
@@ -456,7 +544,10 @@ async fn read_loop(
     }
     alive.store(false, Ordering::SeqCst);
     // Every request still waiting gets its answer: the server's gone.
-    pending.lock().unwrap().clear();
+    pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     warn!("language server exited");
 }
 

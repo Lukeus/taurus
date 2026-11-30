@@ -472,8 +472,12 @@ pub fn pending(workspace: &Path) -> PendingConfig {
         .is_some_and(|p| p.is_file());
     pending.search =
         config::search_file(config::Scope::Workspace, Some(workspace)).is_some_and(|p| p.is_file());
+    // Not a file holding only the model it was last used with: earlier
+    // versions wrote that themselves after every turn, and asking someone to
+    // trust a repository over it is asking about a decision nobody made.
     pending.settings = config::settings_file(config::Scope::Workspace, Some(workspace))
-        .is_some_and(|p| p.is_file());
+        .is_some_and(|p| p.is_file())
+        && !config::only_bookkeeping(workspace);
 
     // Last, and only where there is already something to decide about. An
     // empty workspace is the common case and it must stay free: this is the
@@ -595,6 +599,35 @@ mod tests {
         assert!(!is_trusted(workspace.path()));
         trust(workspace.path()).expect("trust must be recordable");
         assert!(is_trusted(workspace.path()));
+    }
+
+    #[test]
+    fn a_settings_file_holding_only_the_last_model_is_not_asked_about() {
+        // What earlier versions wrote into every workspace after a turn. It
+        // was the project's config only in where it sat.
+        let _home = isolated_home();
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let dir = workspace.path().join(".taurus");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"last_provider": "ollama", "last_model": "qwen"}"#,
+        )
+        .unwrap();
+        assert!(!pending(workspace.path()).settings);
+        assert!(pending(workspace.path()).is_empty());
+
+        // Anything else in it is the project's, and is asked about.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"last_model": "qwen", "max_iterations": 5}"#,
+        )
+        .unwrap();
+        assert!(pending(workspace.path()).settings);
+
+        // And so is a file that won't parse: somebody wrote it.
+        std::fs::write(dir.join("settings.json"), "{ not json").unwrap();
+        assert!(pending(workspace.path()).settings);
     }
 
     #[test]

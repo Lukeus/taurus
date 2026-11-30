@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 import { FORMAT_LABEL } from "./DatasetCard";
 import { SqlEditor } from "./SqlEditor";
-import { onTabKeys } from "../lib/tabs";
+import { Chips, Segmented } from "./Tabs";
 import { chord, COMPLETE_SHORTCUT } from "../lib/keys";
 import * as api from "../lib/api";
 import type {
@@ -140,21 +140,15 @@ export function DataPane({
         {/* Chips rather than a second sidebar. The rail is already one, and a
             workspace with three datasets does not need a column of its own to
             hold three names. */}
-        <div className="data-tabs" role="tablist" aria-label="Datasets" onKeyDown={onTabKeys}>
-          {datasets.map((d) => (
-            <button
-              key={d.name}
-              role="tab"
-              aria-selected={d.name === dataset.name}
-              tabIndex={d.name === dataset.name ? 0 : -1}
-              className={`data-chip${d.name === dataset.name ? " on" : ""}`}
-              data-tip={d.path}
-              onClick={() => onSelect(d.name)}
-            >
-              {d.name}
-            </button>
-          ))}
-        </div>
+        <Chips
+          label="Datasets"
+          className="data-tabs"
+          tabs
+          controls="data-view"
+          value={dataset.name}
+          options={datasets.map((d) => ({ value: d.name, label: d.name, tip: d.path }))}
+          onChange={onSelect}
+        />
 
         <div className="spacer" />
 
@@ -165,7 +159,7 @@ export function DataPane({
             removes a pointer and touches no file, so there is nothing to lose
             and nothing to confirm — it is how a mistaken load is corrected. */}
         <button
-          className="pill"
+          className="compact"
           data-tip={`Remove ${dataset.name} from this list. ${dataset.path} is not touched.`}
           onClick={() => onForget(dataset.name)}
         >
@@ -173,49 +167,15 @@ export function DataPane({
         </button>
       </div>
 
-      <div
+      <Segmented
+        label="Dataset view"
         className="data-switch"
-        role="tablist"
-        aria-label="Dataset view"
-        onKeyDown={onTabKeys}
-      >
-        <button
-          role="tab"
-          aria-selected={tab === "columns"}
-          tabIndex={tab === "columns" ? 0 : -1}
-          className={`seg${tab === "columns" ? " on" : ""}`}
-          onClick={() => onTab("columns")}
-        >
-          Columns
-        </button>
-        <button
-          role="tab"
-          aria-selected={tab === "rows"}
-          tabIndex={tab === "rows" ? 0 : -1}
-          className={`seg${tab === "rows" ? " on" : ""}`}
-          onClick={() => onTab("rows")}
-        >
-          Rows
-        </button>
-        <button
-          role="tab"
-          aria-selected={tab === "query"}
-          tabIndex={tab === "query" ? 0 : -1}
-          className={`seg${tab === "query" ? " on" : ""}`}
-          onClick={() => onTab("query")}
-        >
-          Query
-        </button>
-        <button
-          role="tab"
-          aria-selected={tab === "recipes"}
-          tabIndex={tab === "recipes" ? 0 : -1}
-          className={`seg${tab === "recipes" ? " on" : ""}`}
-          onClick={() => onTab("recipes")}
-        >
-          Recipes
-        </button>
-      </div>
+        tabs
+        controls="data-view"
+        value={tab}
+        options={DATA_VIEWS}
+        onChange={onTab}
+      />
 
       {/* The first two are keyed on the dataset, so switching between two of
           them starts clean rather than showing the old one's numbers under the
@@ -225,6 +185,15 @@ export function DataPane({
           is what makes joins possible — so clicking another chip while writing
           one is choosing a table to name, not changing the subject, and
           throwing the half-written SQL away would be the pane disagreeing. */}
+      {/* The one panel both rows of tabs above swap: which dataset, and which
+          view of it. Named for both, so a screen reader landing here hears
+          what it is looking at. */}
+      <div
+        id="data-view"
+        className="data-view"
+        role="tabpanel"
+        aria-label={`${dataset.name}, ${DATA_VIEWS.find((v) => v.value === tab)?.label ?? tab}`}
+      >
       {tab === "columns" && <Columns key={dataset.name} name={dataset.name} />}
       {tab === "rows" && <Rows key={dataset.name} name={dataset.name} />}
       {tab === "query" && (
@@ -242,12 +211,20 @@ export function DataPane({
           the ones whose source is not the open chip would hide most of them
           most of the time. */}
       {tab === "recipes" && <Recipes onRan={onRan} onAsk={onAsk} />}
+      </div>
     </div>
   );
 }
 
 /** The four things the pane can be showing. */
 export type DataTab = "columns" | "rows" | "query" | "recipes";
+
+const DATA_VIEWS = [
+  { value: "columns", label: "Columns" },
+  { value: "rows", label: "Rows" },
+  { value: "query", label: "Query" },
+  { value: "recipes", label: "Recipes" },
+] as const satisfies readonly { value: DataTab; label: string }[];
 
 /** How many rows one page of the grid holds. */
 const PAGE = 100;
@@ -451,14 +428,14 @@ function Rows({ name }: { name: string }) {
         {reading && <span className="data-reading"> reading…</span>}
         <span className="spacer" />
         <button
-          className="pill"
+          className="compact"
           disabled={offset === 0}
           onClick={() => setOffset(Math.max(0, offset - PAGE))}
         >
           ‹ back
         </button>
         <button
-          className="pill"
+          className="compact"
           disabled={offset + PAGE >= page.total}
           onClick={() => setOffset(offset + PAGE)}
         >
@@ -659,7 +636,7 @@ function Query({
               because with two files loaded the next question is always which
               of them has the column you half-remember. */}
           <button
-            className="pill query-tables"
+            className="compact query-tables"
             aria-expanded={showSchema}
             onClick={() => setShowSchema(!showSchema)}
             data-tip="What each table has in it"
@@ -700,7 +677,7 @@ function Query({
               exactly what to do and is nine words too long to want to retype.
               Handing the whole thing to the model is faster than reading it,
               and the model is the one that has to learn the lesson anyway. */}
-          <button className="pill" onClick={() => onAsk(askAboutFailure(ran, problem))}>
+          <button className="compact" onClick={() => onAsk(askAboutFailure(ran, problem))}>
             Ask about this
           </button>
         </p>
@@ -722,7 +699,7 @@ function Query({
                 that decision gets made is the moment the right rows come back
                 — not before, when it does not run, and not from the transcript
                 a week later, when the reason it mattered is gone. */}
-            <button className="pill" onClick={() => onAsk(askForAStep(ran))}>
+            <button className="compact" onClick={() => onAsk(askForAStep(ran))}>
               Make this a step
             </button>
           </p>
@@ -1104,7 +1081,7 @@ function RecipeCard({
               wrote and can read again. The recipe's path goes in the message
               because the name alone is not enough to open it. */}
           <button
-            className="pill"
+            className="compact"
             onClick={() => onAsk(askAboutRun(recipe.name, recipe.path, problem))}
           >
             Ask about this

@@ -166,6 +166,15 @@ ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 # panic's backtrace still names the file and line in our code, which is what a
 # failing test needs; stepping through a dependency in a debugger needs this
 # turned back on locally.
+# What ships. The standard library's debug info is dropped (our own code has
+# none in release anyway), which is most of an unstripped binary's size; symbol
+# names stay, so a panic's backtrace still says where. `panic` stays `unwind`:
+# poisoned locks are recovered and a panicking blocking task becomes a tool
+# error, both of which need a panic to be something other than an abort. LTO is
+# set by the release workflow alone; see release.yml.
+[profile.release]
+strip = "debuginfo"
+
 [profile.dev]
 debug = "line-tables-only"
 

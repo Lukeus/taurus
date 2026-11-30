@@ -4,6 +4,7 @@ import * as api from "../lib/api";
 import type { CatalogEntry, McpServerView } from "../lib/api";
 import { searchCatalog } from "../lib/mcp";
 import { Problem } from "./Problem";
+import { Intro } from "./Drawer";
 
 /**
  * The servers Taurus knows how to add, and the ones it explains instead.
@@ -94,11 +95,11 @@ export function McpCatalog({
         )}
       </div>
 
-      <p className="drawer-intro">
+      <Intro>
         Servers Taurus knows the setup for. Adding one writes an entry into
         <code> mcp.json</code> — nothing is downloaded, and the program is
         fetched at launch the same way an entry typed by hand is.
-      </p>
+      </Intro>
 
       <input
         className="catalog-search"

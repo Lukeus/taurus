@@ -59,6 +59,9 @@ pub async fn create_session(
             live: Mutex::new(None),
             unattended: Arc::new(AtomicBool::new(false)),
             released: AtomicBool::new(false),
+            starting: AtomicUsize::new(0),
+            left: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             // A conversation starts where it starts; a switch is what puts
             // anything in here.
             switches: Mutex::new(Vec::new()),
@@ -345,6 +348,15 @@ pub async fn resume_session(
         .await?
     };
 
+    // The window's copy, built off the runtime and moved there and back
+    // rather than cloned: a long conversation is megabytes of tool output, and
+    // the window only ever shows each result as far as the live stream does.
+    let (session, messages) = off_runtime(move || {
+        let messages = for_display(&session.messages);
+        Ok((session, messages))
+    })
+    .await?;
+
     let resumed = ResumedSession {
         away,
         forked_from,
@@ -354,7 +366,7 @@ pub async fn resume_session(
         native_tools: capabilities.native_tools,
         vision: capabilities.vision,
         context_length: capabilities.context_length,
-        messages: session.messages.clone(),
+        messages,
         switches: switches.clone(),
         plan_edits: plan_edits.clone(),
         unattended: unattended_marks.clone(),
@@ -389,6 +401,9 @@ pub async fn resume_session(
                 live: Mutex::new(None),
                 unattended: Arc::new(AtomicBool::new(false)),
                 released: AtomicBool::new(false),
+                starting: AtomicUsize::new(0),
+                left: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
                 switches: Mutex::new(switches),
                 plan_edits: Mutex::new(plan_edits),
                 unattended_marks: Mutex::new(unattended_marks.clone()),
@@ -398,6 +413,70 @@ pub async fn resume_session(
     }
 
     Ok(resumed)
+}
+
+/// A conversation's messages as the window draws them.
+///
+/// Each tool result held to what a live turn shows of it (see
+/// `taurus_core::event::truncate_for_ui`): a reopened conversation used to
+/// carry every result whole, so it crossed IPC as megabytes and held far more
+/// in the window than the same conversation watched live. Pictures are kept,
+/// as the live stream keeps them. A delegate's result is kept whole, because
+/// the window reads its report out of the text.
+fn for_display(messages: &[Message]) -> Vec<Message> {
+    use taurus_core::event::truncate_for_ui;
+    use taurus_provider::{ContentBlock, ToolOutput, ToolResultBlock};
+
+    let whole: std::collections::HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } if name == "spawn_subagent" => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    // As the live stream does it: the whole result as one text, shortened
+    // once, with its pictures kept beside it. Shortened block by block, a
+    // result of several blocks showed a head and a note for each.
+    let shorten = |output: &ToolOutput| -> ToolOutput {
+        let text = output.to_text();
+        let shortened = truncate_for_ui(&text);
+        if shortened.len() == text.len() {
+            return output.clone();
+        }
+        let blocks = std::iter::once(ToolResultBlock::text(shortened))
+            .chain(
+                output
+                    .as_slice()
+                    .iter()
+                    .filter(|block| matches!(block, ToolResultBlock::Image { .. }))
+                    .cloned(),
+            )
+            .collect();
+        ToolOutput::blocks(blocks).unwrap_or_else(|_| output.clone())
+    };
+    messages
+        .iter()
+        .map(|message| Message {
+            role: message.role,
+            content: message
+                .content
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } if !whole.contains(tool_use_id.as_str()) => ContentBlock::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        content: shorten(content),
+                        is_error: *is_error,
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// The message a set of comments makes: what was typed, then the comments.
@@ -441,6 +520,10 @@ pub async fn send_message(
     on_event: Channel<UiEvent>,
 ) -> CmdResult<()> {
     let entry = state.session(&session_id)?;
+    // Counted as on its way from here, so a close before the turn is marked
+    // running waits for it rather than dropping the entry under it.
+    let mut starting =
+        Starting::new(state.inner().clone(), session_id.clone(), entry.clone()).await?;
     let continuing = continue_interrupted.unwrap_or(false);
 
     check_workspace(&entry.workspace, &state.host.workspace().await)?;
@@ -525,7 +608,12 @@ pub async fn send_message(
     // cancelling the token the turn is about to be built with.
     let live = Arc::new(Live::new());
     live.attach(on_event).await;
-    *entry.live.lock().await = Some(live.clone());
+    {
+        let mut slot = entry.live.lock().await;
+        *slot = Some(live.clone());
+        // Under the same lock, so a close sees one or the other.
+        starting.started();
+    }
     emit_turn(state.inner(), &session_id, Some(live.as_ref().into()));
 
     // A fresh token per turn: reusing a canceled one would abort the next turn
@@ -597,11 +685,31 @@ pub async fn send_message(
     // above — once per round and once at the end, whatever the outcome. An
     // interrupted turn still produced the messages that led there, and they are
     // already on disk in the order they happened.
-    let outcome = if continuing {
-        agent.continue_turn(&mut session, tx).await
-    } else {
-        agent.run_turn(&mut session, message, tx).await
+    //
+    // A panic inside the turn is caught here rather than left to end this
+    // call. Uncaught, it skipped everything below: the conversation read as
+    // running for the life of the process, so a workspace switch was refused
+    // until restart, and the window's send never answered.
+    let turn = async {
+        if continuing {
+            agent.continue_turn(&mut session, tx).await
+        } else {
+            agent.run_turn(&mut session, message, tx).await
+        }
     };
+    let outcome: Result<_, String> =
+        match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(turn)).await {
+            Ok(outcome) => outcome.map_err(|e| e.to_string()),
+            Err(panic) => {
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".into());
+                error!(session = %session_id, panic = %why, "turn panicked");
+                Err(format!("The turn stopped on an internal error: {why}"))
+            }
+        };
     drop(session);
     // Ends on its own once the loop's sender goes with the turn, so awaiting it
     // is what makes sure the last events reached every view before the
@@ -619,7 +727,7 @@ pub async fn send_message(
         outcome
             .as_ref()
             .map(|o| o.stop_reason)
-            .map_err(|e| e.to_string()),
+            .map_err(Clone::clone),
     )
     .await;
     // A conversation the window let go of mid-turn is released here: this is
@@ -653,8 +761,75 @@ pub async fn send_message(
         }
         Err(e) => {
             error!(session = %session_id, error = %e, "turn failed");
-            Err(e.to_string())
+            Err(e)
         }
+    }
+}
+
+/// A send on its way to starting a turn, counted on its entry until it marks
+/// the conversation running. See [`SessionEntry::starting`].
+///
+/// Dropped without [`Starting::started`] — the send refused, or failed before
+/// its turn began — it reaps the entry if the window let go of it meanwhile,
+/// as the end of a turn would have.
+struct Starting {
+    state: Arc<AppState>,
+    session_id: String,
+    entry: Arc<SessionEntry>,
+    counted: bool,
+}
+
+impl Starting {
+    /// Counted under the live lock, where [`SessionEntry::release`] decides:
+    /// a close either sees this send and waits for its turn, or let go first
+    /// and the send is refused, as it would have been a moment later.
+    async fn new(
+        state: Arc<AppState>,
+        session_id: String,
+        entry: Arc<SessionEntry>,
+    ) -> Result<Self, String> {
+        {
+            let _live = entry.live.lock().await;
+            if entry.closed.load(Ordering::SeqCst) {
+                return Err(format!("no session '{session_id}'"));
+            }
+            entry.starting.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Self {
+            state,
+            session_id,
+            entry,
+            counted: true,
+        })
+    }
+
+    /// The turn is marked running; from here its end does the reaping.
+    fn started(&mut self) {
+        if std::mem::replace(&mut self.counted, false) {
+            self.entry.starting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if !std::mem::replace(&mut self.counted, false) {
+            return;
+        }
+        let left = self.entry.starting.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left > 0 || !self.entry.was_released() {
+            return;
+        }
+        let (state, session_id, entry) = (
+            self.state.clone(),
+            self.session_id.clone(),
+            self.entry.clone(),
+        );
+        tauri::async_runtime::spawn(async move {
+            if entry.live.lock().await.is_none() {
+                reap_released(&state, &session_id, &entry).await;
+            }
+        });
     }
 }
 
@@ -839,7 +1014,9 @@ pub async fn set_unattended(
 /// transcript and the plan board have stopped being in use, and the entry goes
 /// the way it would have gone at the click.
 async fn reap_released(state: &AppState, session_id: &str, entry: &Arc<SessionEntry>) {
-    if !entry.was_released() {
+    // A send queued behind the turn that just ended is still on its way, and
+    // reaps when it is done.
+    if !entry.was_released() || entry.starting.load(Ordering::SeqCst) > 0 {
         return;
     }
     state.sessions.remove(session_id);
@@ -872,6 +1049,14 @@ pub async fn close_session(state: State<'_, Arc<AppState>>, session_id: String) 
     };
 
     if entry.release().await == Release::WhenTheTurnEnds {
+        // Nobody is looking at it now. Left attached, every event of the rest
+        // of the turn was serialised into the webview and thrown away there,
+        // competing with the conversation actually on screen. Coming back
+        // re-attaches, and the replay covers the round in progress.
+        let live = entry.live.lock().await.clone();
+        if let Some(live) = live {
+            live.forget_views().await;
+        }
         info!(session = %session_id, "left a conversation mid-turn; the turn carries on");
         return Ok(());
     }

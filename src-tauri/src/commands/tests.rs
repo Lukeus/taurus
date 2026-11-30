@@ -30,10 +30,29 @@ fn open(model: &str) -> SessionEntry {
         live: Mutex::new(None),
         unattended: Arc::new(AtomicBool::new(false)),
         released: AtomicBool::new(false),
+        starting: AtomicUsize::new(0),
+        left: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
         switches: Mutex::new(Vec::new()),
         plan_edits: Mutex::new(Vec::new()),
         unattended_marks: Mutex::new(Vec::new()),
     }
+}
+
+#[tokio::test]
+async fn a_close_while_a_send_is_on_its_way_waits_for_its_turn() {
+    // A send that hasn't marked the conversation running yet: closing then
+    // used to drop the entry under the turn about to start.
+    let entry = open("m");
+    entry.starting.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(entry.release().await, Release::WhenTheTurnEnds);
+    assert!(entry.was_released());
+    // With nothing on its way and nothing running, it goes at once.
+    let idle = open("m");
+    assert_eq!(idle.release().await, Release::Now);
+    // And says so, for a send that took hold of it a moment before.
+    assert!(idle.closed.load(Ordering::SeqCst));
+    assert!(!entry.closed.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -125,6 +144,18 @@ async fn reopening_a_released_conversation_keeps_it() {
     entry.keep();
 
     assert!(!entry.was_released());
+}
+
+/// A reload marks what the old page had open; the new page reopening one
+/// takes it back, so the tidy-up still working through the list leaves it be.
+#[test]
+fn reopening_after_a_reload_takes_the_conversation_back() {
+    let entry = open("m");
+    entry.left.store(true, Ordering::SeqCst);
+
+    entry.keep();
+
+    assert!(!entry.left.load(Ordering::SeqCst));
 }
 
 #[test]

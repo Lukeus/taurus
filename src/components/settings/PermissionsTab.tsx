@@ -1,5 +1,6 @@
 import type { AllowedRule, Scope } from "../../lib/api";
 import { Problem } from "../Problem";
+import { Intro } from "../Drawer";
 
 const SCOPE_LABEL: Record<Scope, string> = {
   global: "every workspace",
@@ -26,10 +27,10 @@ export function PermissionsTab({
 }) {
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Approvals you marked “always”. Revoking one puts the next such
         call back in front of you.
-      </p>
+      </Intro>
       {rules === null ? (
         !error && <p className="drawer-loading">Reading…</p>
       ) : rules.length === 0 ? (

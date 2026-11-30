@@ -21,6 +21,13 @@ pub async fn run(
     let workspace = host.workspace().await;
 
     let session_id = match session {
+        // Checked here, as `--resume` checks it: otherwise an id that names
+        // nothing reads as a conversation that changed no files, and exits 0.
+        Some(id) if sessions::meta(id).is_none() => {
+            return Err(format!(
+                "no saved session '{id}'. `taurus sessions` lists them."
+            ))
+        }
         Some(id) => id.to_string(),
         None => {
             sessions::latest(&workspace)

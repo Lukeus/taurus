@@ -18,12 +18,45 @@ pub fn tools_to_wire(tools: &[ToolDef]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Flattens block-structured history into OpenAI's message list.
+/// [`messages_with_reasoning`] with no reasoning handed back, for the tests
+/// that are about the shape of everything else.
+#[cfg(test)]
+pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
+    messages_with_reasoning(request, false)
+}
+
+/// Flattens block-structured history into OpenAI's message list, optionally
+/// handing the current turn's reasoning back as `reasoning_content`.
 ///
 /// Tool results become standalone `role: "tool"` messages keyed by
 /// `tool_call_id`, and images ride along inside a multi-part user message.
-pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
+///
+/// DeepSeek in thinking mode and Kimi K2 Thinking refuse a tool loop whose
+/// earlier assistant calls come back without the reasoning that produced
+/// them ("reasoning_content is missing in assistant tool call message"), so
+/// the second request of every such turn failed.
+///
+/// Narrow on purpose, because a strict server can refuse a field it doesn't
+/// know:
+///
+/// - Only on assistant messages that carry `tool_calls`, which is what those
+///   APIs ask for.
+/// - Only after the last message a person wrote: the current turn's loop.
+///   Reasoning from earlier turns isn't wanted back by either, and older
+///   DeepSeek models refused it.
+/// - Only unsigned reasoning. Signed blocks are Anthropic's or the Responses
+///   route's, and mean nothing here.
+///
+/// Inside one turn, reasoning on this route exists only if this backend
+/// streamed it, so a server that never sends `reasoning_content` is never
+/// sent one back. OpenAI's own API hides reasoning on this route and is
+/// left out regardless; see [`crate::OpenAiProvider`].
+pub fn messages_with_reasoning(request: &ChatRequest, replay: bool) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
+
+    // The last message a person wrote, as opposed to one carrying tool
+    // results. Everything after it is the turn in progress.
+    let turn_starts = request.turn_starts();
 
     if let Some(system) = request.system.as_ref().filter(|s| !s.trim().is_empty()) {
         out.push(serde_json::json!({ "role": "system", "content": system }));
@@ -41,8 +74,9 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
         .map(|(id, name, _)| (id, name))
         .collect();
 
-    for message in &request.messages {
+    for (at, message) in request.messages.iter().enumerate() {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut images = Vec::new();
         let mut tool_calls = Vec::new();
         let mut results = Vec::new();
@@ -53,8 +87,12 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
         for block in &message.content {
             match block {
                 ContentBlock::Text { text: t } => text.push_str(t),
-                // Reasoning is not echoed back: OpenAI rejects unknown fields
-                // on input and replaying it as text distorts the next turn.
+                // Never as text, which distorts the next turn. Collected for
+                // `reasoning_content` only; see `messages_with_reasoning`.
+                ContentBlock::Thinking {
+                    text: t,
+                    signature: None,
+                } => reasoning.push_str(t),
                 ContentBlock::Thinking { .. } => {}
                 ContentBlock::Image { mime_type, data } => {
                     images.push(serde_json::json!({
@@ -130,6 +168,13 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
             }
             if !tool_calls.is_empty() {
                 msg.insert("tool_calls".into(), tool_calls.into());
+                if replay
+                    && at >= turn_starts
+                    && message.role == taurus_provider::Role::Assistant
+                    && !reasoning.trim().is_empty()
+                {
+                    msg.insert("reasoning_content".into(), reasoning.into());
+                }
             }
             // Results first when a message carries both. A `role: "tool"`
             // message answers the assistant call before it and nothing may come
@@ -151,6 +196,65 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_current_turns_reasoning_goes_back_with_its_tool_calls() {
+        use taurus_provider::{Message, Role};
+        let thought = |t: &str| ContentBlock::Thinking {
+            text: t.into(),
+            signature: None,
+        };
+        let request = ChatRequest::new(
+            "deepseek",
+            vec![
+                Message::user("first question"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        thought("old"),
+                        ContentBlock::tool_use("a", "read", serde_json::json!({})),
+                    ],
+                ),
+                Message::new(Role::User, vec![ContentBlock::tool_result("a", "x")]),
+                Message::new(
+                    Role::Assistant,
+                    vec![thought("said"), ContentBlock::text("done")],
+                ),
+                Message::user("second question"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        thought("look first"),
+                        ContentBlock::tool_use("b", "read", serde_json::json!({})),
+                    ],
+                ),
+                Message::new(Role::User, vec![ContentBlock::tool_result("b", "y")]),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::Thinking {
+                            text: "sealed".into(),
+                            signature: Some("sig".into()),
+                        },
+                        ContentBlock::tool_use("c", "read", serde_json::json!({})),
+                    ],
+                ),
+            ],
+        );
+        let wire = messages_with_reasoning(&request, true);
+        let carried: Vec<&str> = wire
+            .iter()
+            .filter_map(|m| m.get("reasoning_content")?.as_str())
+            .collect();
+        // This turn's unsigned reasoning on its call; not the earlier turn's,
+        // not the plain answer's, not a signed block.
+        assert_eq!(carried, ["look first"], "{wire:#?}");
+
+        // And none of it when not asked to.
+        assert!(messages_to_wire(&request)
+            .iter()
+            .all(|m| m.get("reasoning_content").is_none()));
+    }
 
     #[test]
     fn an_image_never_lands_between_two_results() {

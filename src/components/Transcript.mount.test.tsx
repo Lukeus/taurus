@@ -249,7 +249,7 @@ describe("a chart", () => {
       labels: ["a"],
       series: [{ name: "calls", unit: "", values: [1] }],
     });
-    expect(one.host.querySelectorAll(".chart-tabs .pill").length).toBe(0);
+    expect(one.host.querySelectorAll(".chart-tabs .seg").length).toBe(0);
 
     const two = chart({
       type: "chart",
@@ -262,7 +262,7 @@ describe("a chart", () => {
       ],
     });
     expect(
-      [...two.host.querySelectorAll(".chart-tabs .pill")].map((p) => p.textContent),
+      [...two.host.querySelectorAll(".chart-tabs .seg")].map((p) => p.textContent),
     ).toEqual(
       ["calls", "tokens"],
     );
@@ -280,7 +280,7 @@ describe("a chart", () => {
       ],
     });
 
-    click(host.querySelectorAll(".chart-tabs .pill")[1]);
+    click(host.querySelectorAll(".chart-tabs .seg")[1]);
     const heights = [...host.querySelectorAll(".chart-fill")].map(
       (bar) => (bar as HTMLElement).style.height,
     );

@@ -679,8 +679,33 @@ impl Host {
     ///
     /// Global, like the speech model: which voice somebody wants to hear is
     /// theirs, not the project's. A workspace file can still set it by hand.
+    ///
+    /// Refused while the open project sets it. A project's `speech` replaces
+    /// yours whole, so what every caller has to edit is the project's, and
+    /// saving that globally copied a project's engine, address and voice into
+    /// every other workspace: tick "Read replies aloud" once in a repository
+    /// that names its own server, and every workspace after it sent replies,
+    /// and your stored key, there. Nothing written globally can show here
+    /// anyway, so saying why is the only useful answer.
     pub async fn set_speech(&self, speech: config::SpeechSettings) -> Result<(), String> {
+        if self.speech_from_project().await {
+            return Err(
+                "this project's .taurus/settings.json sets how replies are read aloud, so \
+                 change it there"
+                    .into(),
+            );
+        }
         self.edit_global_setting(|s| s.speech = Some(speech)).await
+    }
+
+    /// Whether the open project's settings choose how replies are read aloud.
+    pub async fn speech_from_project(&self) -> bool {
+        self.settings
+            .read()
+            .await
+            .from_project
+            .iter()
+            .any(|f| f == "speech")
     }
 
     /// Where each speech service's key is coming from.

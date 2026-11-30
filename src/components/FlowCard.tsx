@@ -47,7 +47,7 @@ export function FlowCard({ view }: { view: FlowView }) {
         </span>
         <div className="spacer" />
         <CopyButton
-          className="pill"
+          className="compact"
           label="copy as Mermaid"
           text={() => mermaid(input)}
         />

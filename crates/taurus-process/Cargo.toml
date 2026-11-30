@@ -9,6 +9,10 @@ description = "Starting child processes for Taurus: no console window, and a tre
 [dependencies]
 tokio.workspace = true
 
+# `kill(-pgid, …)` without `unsafe` or a fork. Already in the tree.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 process-wrap.workspace = true
 windows.workspace = true

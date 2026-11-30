@@ -12,9 +12,10 @@ import { useStore } from "../../state/store";
 import { Problem } from "../Problem";
 import * as api from "../../lib/api";
 import { ApiKeyField } from "./ApiKeyField";
-import { Field, blank } from "./Field";
+import { Field, FromProject, blank } from "./Field";
 import { useArmed } from "../../lib/armed";
 import { Select } from "../Select";
+import { Intro } from "../Drawer";
 
 /**
  * The settings a save came back with, keeping anything typed since it was sent.
@@ -106,10 +107,10 @@ export function SearchTab() {
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Lets Taurus look things up on the web. Your prompt goes to whichever
         service you pick, so it stays off until you choose one.
-      </p>
+      </Intro>
 
       {error && <Problem>{error}</Problem>}
 
@@ -275,6 +276,11 @@ export function CodeSearch({
   onBuild: () => void;
 }) {
   const refresh = useStore((s) => s.refresh);
+  const projectSearchField = useStore((s) =>
+    ["embedding_model", "embedding_provider", "rerank_model", "rerank_provider"].find((f) =>
+      s.status?.settings?.from_project?.includes(f),
+    ),
+  );
   const [draft, setDraft] = useState(model);
   const [embedProviderDraft, setEmbedProviderDraft] = useState(provider);
   const [rerankDraft, setRerankDraft] = useState(rerankModel);
@@ -439,6 +445,9 @@ export function CodeSearch({
           <option value="server">On a model server</option>
         </Select>
       </Field>
+      {/* One note for the four: they save in pairs, and a project that sets
+          any of them is what makes a change here not show. */}
+      <FromProject field={projectSearchField ?? ""} />
 
       {engineDraft === "builtin" && catalog && (
         <>

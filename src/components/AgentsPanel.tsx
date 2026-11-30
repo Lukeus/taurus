@@ -5,7 +5,7 @@ import { reportLabel } from "../lib/delegate";
 import { clip, duration, plural } from "../lib/format";
 import { useNow } from "../lib/useNow";
 import { useStore, type Entry } from "../state/store";
-import { DrawerHead } from "./Drawer";
+import { DrawerHead, Intro } from "./Drawer";
 import { KeptWork } from "./KeptWork";
 import { Markdown } from "./Markdown";
 
@@ -108,11 +108,11 @@ export function AgentsView({
       {/* Not "Agents": that's the rail's drawer of agent definitions. This is
           what they're doing. */}
       <DrawerHead title="Agent activity" onClose={onClose} />
-      <p className="drawer-intro">
+      <Intro>
         Every agent in this conversation. Each question&apos;s own agent is at the
         top, with the delegates it started under it, drawn against the same
         clock so work that ran side by side lines up.
-      </p>
+      </Intro>
 
       {total === 0 && (
         <p className="drawer-empty">

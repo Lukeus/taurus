@@ -493,7 +493,7 @@ export function ProviderForm({
               label="Context length"
               hint={
                 fields.contextCap
-                  ? "A ceiling, not a request. A local model reports the window it was trained for, which is often far more than this machine can serve — allocating all of it can make a model many times slower. Blank means 32768, or the model's own window when that is smaller."
+                  ? "A ceiling, not a request. A local model reports the window it was trained for, which is often far more than this machine can serve — allocating all of it can make a model many times slower. Blank means 32768, or the model's own window when that is smaller. 262144 serves a model trained for it whole; on Apple Silicon's MLX runner that costs nothing until it fills. Working context under Behavior still caps it, at 200k by default."
                   : fields.contextFallback
                     ? "Only used if the backend will not report its own window. Drives when history is compacted."
                     : "Drives when history is compacted. 8192 for OpenVINO on NPU."

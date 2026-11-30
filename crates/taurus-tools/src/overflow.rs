@@ -140,6 +140,7 @@ impl SpillTo {
             Some(Spilling {
                 file: Some(BufWriter::with_capacity(256 * 1024, file)),
                 path: self.path.clone(),
+                written: 0,
             })
         })
     }
@@ -152,12 +153,48 @@ pub struct Spilling {
     /// how much went — never a path to a file that stops partway.
     file: Option<BufWriter<std::fs::File>>,
     path: PathBuf,
+    /// What has gone to the file, held to [`MAX_SPILL`].
+    written: u64,
 }
+
+/// The most one spilled stream keeps on disk.
+///
+/// A command can run for up to ten minutes, and one printing as fast as it
+/// can wrote everything past the first 8 MB here: tens of gigabytes a stream
+/// were possible, with only the count of files bounded. The model reads a
+/// spill a slice at a time, and nobody reads the hundredth megabyte of a log.
+pub const MAX_SPILL: u64 = 128 * 1024 * 1024;
 
 impl Spilling {
     pub fn write(&mut self, bytes: &[u8]) {
-        if let Some(file) = &mut self.file {
-            if file.write_all(bytes).is_err() {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        if self.written >= MAX_SPILL {
+            return;
+        }
+        let room = usize::try_from(MAX_SPILL - self.written).unwrap_or(usize::MAX);
+        let take = &bytes[..bytes.len().min(room)];
+        // Off the worker only when this write reaches the disk. Most go into
+        // the buffer, and handing every chunk to `block_in_place` costs more
+        // than the copy.
+        let flushes = file.buffer().len() + take.len() > file.capacity();
+        let wrote = if flushes {
+            blocking(|| file.write_all(take))
+        } else {
+            file.write_all(take)
+        };
+        if wrote.is_err() {
+            self.file = None;
+            return;
+        }
+        self.written += take.len() as u64;
+        if self.written >= MAX_SPILL {
+            let note = format!(
+                "\n… [output past {} MB was not kept]\n",
+                MAX_SPILL / (1024 * 1024)
+            );
+            if blocking(|| file.write_all(note.as_bytes())).is_err() {
                 self.file = None;
             }
         }
@@ -166,7 +203,7 @@ impl Spilling {
     /// The path to hand back as one to read, if every byte made it there.
     pub fn finish(self) -> Option<PathBuf> {
         let mut file = self.file?;
-        file.flush().ok()?;
+        blocking(|| file.flush()).ok()?;
         drop(file);
         // Canonicalized because this is about to be handed back as a path to
         // read, and the guard that decides whether it may be read canonicalizes

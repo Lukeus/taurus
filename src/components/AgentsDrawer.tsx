@@ -10,10 +10,11 @@ import {
 import { useArmed } from "../lib/armed";
 import { AgentEditor } from "./AgentEditor";
 import { useStore } from "../state/store";
-import { Drawer } from "./Drawer";
+import { Drawer, Intro } from "./Drawer";
 import { Problem, Problems } from "./Problem";
 import { useLoad } from "../lib/load";
 import { Menu } from "./Menu";
+import { Chips } from "./Tabs";
 
 type Filter = "all" | "builtin" | "attention";
 
@@ -132,10 +133,10 @@ export function AgentsDrawer({
         )
       }
     >
-      <p className="drawer-intro">
+      <Intro>
         Sub-agents Taurus can delegate to. A project file overrides a user
         file of the same name; either overrides a built-in.
-      </p>
+      </Intro>
 
       {/* The two limits are separate numbers that read as one concept, and
           keeping them two screens apart is how someone raises an agent's
@@ -154,27 +155,16 @@ export function AgentsDrawer({
         // distinction `MemoryDrawer` draws between empty and still reading.
         !roster.error && <p className="drawer-loading">Reading…</p>
       ) : (
-        <div className="pill-row">
-          <button
-            className={`pill${filter === "all" ? " on" : ""}`}
-            onClick={() => setFilter("all")}
-          >
-            All {all.length}
-          </button>
-          <button
-            className={`pill${filter === "builtin" ? " on" : ""}`}
-            onClick={() => setFilter("builtin")}
-          >
-            Built-in {builtin.length}
-          </button>
-          <button
-            className={`pill${filter === "attention" ? " on" : ""}`}
-            onClick={() => setFilter("attention")}
-            disabled={attention.length === 0}
-          >
-            Needs attention {attention.length}
-          </button>
-        </div>
+        <Chips
+          label="Which agents"
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: "all", label: "All", count: all.length },
+            { value: "builtin", label: "Built-in", count: builtin.length },
+            { value: "attention", label: "Needs attention", count: attention.length, disabled: attention.length === 0 },
+          ]}
+        />
       )}
 
       {agents !== null && shown.length === 0 && (

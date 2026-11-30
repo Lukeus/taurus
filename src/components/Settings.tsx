@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AllowedRule,
   CustomTheme,
@@ -20,7 +20,7 @@ import { installed } from "../lib/fonts";
 import { applyTheme, resolveWith } from "../lib/theme";
 import { useStore } from "../state/store";
 import { CopyButton } from "./CopyButton";
-import { Drawer } from "./Drawer";
+import { Drawer, Intro } from "./Drawer";
 import { ThemeEditor } from "./ThemeEditor";
 import { Problem, Problems } from "./Problem";
 import * as api from "../lib/api";
@@ -38,7 +38,7 @@ import { RoutingTab } from "./settings/RoutingTab";
 import { TerminalTab } from "./settings/TerminalTab";
 import { ProfileTab } from "./settings/ProfileTab";
 import { type Row, newRow, rowsOf, ProviderForm, overrideOf, problemsWith, validate, blankProvider } from "./settings/ProvidersTab";
-import { onTabKeys } from "../lib/tabs";
+import { Chips, Segmented, Tab as NavTab, TabList } from "./Tabs";
 
 export type SettingsTab =
   | "profile"
@@ -273,27 +273,24 @@ export function Settings({
           come would have made it three lines of navigation. Under 720px the
           column folds back into a row that scrolls rather than wraps. */}
       <div className="settings-body flex min-h-0 flex-1 gap-4 max-[720px]:flex-col">
-        <div
-          className="settings-nav flex w-[132px] flex-none flex-col gap-0.5 max-[720px]:w-auto max-[720px]:flex-row max-[720px]:overflow-x-auto"
-          role="tablist"
-          aria-label="Settings"
-          aria-orientation="vertical"
-          onKeyDown={onTabKeys}
+        <TabList
+          label="Settings"
+          variant="nav"
+          className="settings-nav w-[132px] flex-none max-[720px]:w-auto max-[720px]:flex-row max-[720px]:overflow-x-auto"
+          layout={tab}
         >
           {TABS.map(([value, label]) => (
-            <button
-              key={value}
+            <Fragment key={value}>
+            {GROUP_STARTS[value] && (
+              <span className="nav-group max-[720px]:hidden" role="presentation">
+                {GROUP_STARTS[value]}
+              </span>
+            )}
+            <NavTab
               id={`settings-tab-${value}`}
-              role="tab"
-              aria-selected={tab === value}
-              aria-controls="settings-pane"
-              tabIndex={tab === value ? 0 : -1}
-              className={`settings-tab rounded-md border-0 px-2.5 py-1.5 text-left text-13 whitespace-nowrap ${
-                tab === value
-                  ? "bg-active text-ink"
-                  : "bg-transparent text-dim hover:bg-hover hover:text-ink"
-              }`}
-              onClick={() => setTab(value)}
+              controls="settings-pane"
+              selected={tab === value}
+              onSelect={() => setTab(value)}
             >
               {label}
               {/* Edits that wait for Save are visible from every other tab,
@@ -303,9 +300,10 @@ export function Settings({
                   {" "}•
                 </span>
               )}
-            </button>
+            </NavTab>
+            </Fragment>
           ))}
-        </div>
+        </TabList>
 
         <div
           id="settings-pane"
@@ -350,12 +348,12 @@ export function Settings({
               {/* The one tab that waits for Save, said where it applies. A
                   provider is checked as a whole, and saving on every keystroke
                   would hand a running turn a half-typed address. */}
-              <p className="drawer-intro">
+              <Intro>
                 Changes here apply when you press <b>Save</b>. They're saved to{" "}
                 <code>~/.taurus/providers.json</code>, which the CLI also reads.
                 API keys never go in that file: they're kept in your OS
                 keychain, or read from an environment variable you name.
-              </p>
+              </Intro>
 
               {/* A providers.json that will not parse is why the list below can
                   be empty or stale, so it belongs at the top of this tab rather
@@ -662,6 +660,24 @@ export function Settings({
 }
 
 /**
+ * Re-reads the status after a limit was saved, and says so if that fails.
+ *
+ * Kept apart from the save, which had already taken: inside the same `try`, a
+ * refresh that failed reported the value as having "stayed at" the old one
+ * and put the field back, while the new one was in force.
+ */
+async function refreshAfterSave(
+  refresh: () => Promise<void>,
+  onError?: (message: string | null) => void,
+) {
+  try {
+    await refresh();
+  } catch (e) {
+    onError?.(`Saved, but the settings couldn't be read back: ${e}`);
+  }
+}
+
+/**
  * How many model turns one message may take.
  *
  * Committed on blur or Enter rather than per keystroke: typing `50` passes
@@ -695,11 +711,14 @@ export function IterationLimit({
     onError?.(null);
     try {
       await api.setMaxIterations(next);
-      await refresh();
     } catch (e) {
       setDraft(String(limit));
       onError?.(`Round trips per message stayed at ${limit}: ${e}`);
+      return;
     }
+    // Outside the save's `try`: it took, and a status read that fails after
+    // it is not the value staying where it was.
+    await refreshAfterSave(refresh, onError);
   };
 
   return (
@@ -745,11 +764,12 @@ export function DelegateLimit({
     onError?.(null);
     try {
       await api.setMaxConcurrentAgents(next);
-      await refresh();
     } catch (e) {
       setDraft(String(count));
       onError?.(`Agents at once stayed at ${count}: ${e}`);
+      return;
     }
+    await refreshAfterSave(refresh, onError);
   };
 
   return (
@@ -798,11 +818,12 @@ export function ContextLimit({
     onError?.(null);
     try {
       await api.setContextLimit(next);
-      await refresh();
     } catch (e) {
       setDraft(shown(limit));
       onError?.(`Working context stayed at ${shown(limit)}: ${e}`);
+      return;
     }
+    await refreshAfterSave(refresh, onError);
   };
 
   return (
@@ -967,29 +988,22 @@ export function ThemePicker({
     <>
       <section className="section">
         <span className="micro">Appearance</span>
-        <div className="pill-row" role="radiogroup" aria-label="Theme" onKeyDown={onTabKeys}>
-          {THEMES.map(([value, label]) => (
-            <button
-              key={value}
-              role="radio"
-              aria-checked={theme === value}
-              tabIndex={theme === value ? 0 : -1}
-              className={`pill${theme === value ? " on" : ""}`}
-              /* A theme that fills in only one palette has said which one it
-                 is. Leaving the other two live would leave two controls that
-                 look available and do nothing — so they say why instead. */
-              disabled={pinned}
-              data-tip={
-                pinned
-                  ? `${custom!.name} only defines a ${custom!.modes === "dark_only" ? "dark" : "light"} palette`
-                  : undefined
-              }
-              onClick={() => void chooseMode(value)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <Segmented
+          label="Theme"
+          value={theme}
+          onChange={(value) => void chooseMode(value)}
+          /* A theme that fills in only one palette has said which one it is.
+             Leaving the other two live would leave two controls that look
+             available and do nothing — so they say why instead. */
+          options={THEMES.map(([value, label]) => ({
+            value,
+            label,
+            disabled: pinned,
+            tip: pinned
+              ? `${custom!.name} only defines a ${custom!.modes === "dark_only" ? "dark" : "light"} palette`
+              : undefined,
+          }))}
+        />
         <p className="hint">
           {pinned
             ? `${custom!.name} defines only a ${
@@ -999,33 +1013,23 @@ export function ThemePicker({
               ? "Follows your system setting, including when it changes at sunset."
               : "Stays this way in every workspace, whatever the system does."}
         </p>
+        <FromProject field="theme" />
       </section>
 
       <section className="section">
         <span className="micro">Interface size</span>
-        <div className="pill-row" role="radiogroup" aria-label="Interface size" onKeyDown={onTabKeys}>
-          {UI_SCALES.map((percent) => {
-            const on = uiScale === percent;
-            return (
-              <button
-                key={percent}
-                role="radio"
-                aria-checked={on}
-                tabIndex={on ? 0 : -1}
-                className={`pill${on ? " on" : ""}`}
-                onClick={() => {
-                  setError(null);
-                  api
-                    .setUiScale(percent)
-                    .then(() => refresh())
-                    .catch((e) => setError(`The size stayed as it was: ${e}`));
-                }}
-              >
-                {percent}%
-              </button>
-            );
-          })}
-        </div>
+        <Chips
+          label="Interface size"
+          value={uiScale}
+          onChange={(percent) => {
+            setError(null);
+            api
+              .setUiScale(percent)
+              .then(() => refresh())
+              .catch((e) => setError(`The size stayed as it was: ${e}`));
+          }}
+          options={UI_SCALES.map((percent) => ({ value: percent, label: `${percent}%` }))}
+        />
         <p className="hint">
           Text, spacing and the terminal together, in every window. Applied as
           soon as you pick one.
@@ -1034,34 +1038,20 @@ export function ThemePicker({
 
       <section className="section">
         <span className="micro">Brand</span>
-        <div className="pill-row" role="radiogroup" aria-label="Brand" onKeyDown={onTabKeys}>
-          <button
-            role="radio"
-            aria-checked={custom === null}
-            tabIndex={custom === null ? 0 : -1}
-            className={`pill${custom === null ? " on" : ""}`}
-            onClick={() => void chooseBrand("")}
-          >
-            Taurus
-          </button>
-          {(themes ?? []).map((t) => (
-            <button
-              key={t.id}
-              role="radio"
-              aria-checked={custom?.id === t.id}
-              tabIndex={custom?.id === t.id ? 0 : -1}
-              className={`pill${custom?.id === t.id ? " on" : ""}`}
-              data-tip={
-                t.scope === "workspace"
-                  ? "From this workspace's .taurus/themes"
-                  : t.path
-              }
-              onClick={() => void chooseBrand(t.id)}
-            >
-              {t.name}
-            </button>
-          ))}
-        </div>
+        <Chips
+          label="Brand"
+          value={custom?.id ?? ""}
+          onChange={(id) => void chooseBrand(id)}
+          options={[
+            { value: "", label: "Taurus" },
+            ...(themes ?? []).map((t) => ({
+              value: t.id,
+              label: t.name,
+              tip: t.scope === "workspace" ? "From this workspace's .taurus/themes" : t.path,
+            })),
+          ]}
+        />
+        <FromProject field="theme_id" />
 
         <div className="settings-actions">
           <button onClick={() => setEditing({ theme: null })}>New theme</button>
@@ -1178,6 +1168,22 @@ const TABS: [Tab, string][] = [
   ["tracing", "Tracing"],
   ["about", "About"],
 ];
+
+/**
+ * The heading drawn above a tab in the column, where a run of related tabs
+ * starts. Twelve sections in one flat column was a list to read top to bottom
+ * every time; four short headings make it one to scan.
+ *
+ * Visual only. The column is still one tablist of twelve tabs to a screen
+ * reader and to the arrow keys, and the headings fold away with the column
+ * when a narrow window turns it into a row.
+ */
+const GROUP_STARTS: Partial<Record<Tab, string>> = {
+  models: "Providers",
+  tools: "What it may do",
+  terminal: "The app",
+  tracing: "Under the hood",
+};
 
 /*
  * Settings is mostly other people's furniture.

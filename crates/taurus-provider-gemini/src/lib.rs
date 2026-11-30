@@ -388,6 +388,7 @@ impl Provider for GeminiProvider {
         let mut usage = TokenUsage::default();
         let mut finish_reason = None;
         let mut saw_tool_call = false;
+        let mut saw_text = false;
 
         loop {
             let data = tokio::select! {
@@ -507,6 +508,7 @@ impl Provider for GeminiProvider {
                         send(&tx, StreamEvent::ThinkingSignature { signature }).await?;
                     }
                 } else if !text.is_empty() {
+                    saw_text = true;
                     send(&tx, StreamEvent::TextDelta { text }).await?;
                 }
             }
@@ -519,14 +521,30 @@ impl Provider for GeminiProvider {
         send(&tx, StreamEvent::Usage { usage }).await?;
 
         // The limit first: a call cut off by it must not read as whole.
-        Ok(match finish_reason.as_deref() {
-            Some("MAX_TOKENS") => StopReason::MaxTokens,
-            _ if saw_tool_call => StopReason::ToolUse,
-            Some("STOP") => StopReason::EndTurn,
-            // SAFETY, RECITATION, and the rest end the turn with nothing
-            // more to say, which is what EndTurn means here.
-            _ => StopReason::EndTurn,
-        })
+        match finish_reason.as_deref() {
+            Some("MAX_TOKENS") => Ok(StopReason::MaxTokens),
+            _ if saw_tool_call => Ok(StopReason::ToolUse),
+            Some("STOP") => Ok(StopReason::EndTurn),
+            // The model meant to call a tool and wrote one Gemini couldn't
+            // parse, or one it wasn't offered. The stream carries no parts for
+            // it, so as EndTurn the turn just stopped, finished and empty.
+            // Worth another try: the same request usually comes back whole.
+            Some(reason @ ("MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL")) => {
+                Err(ProviderError::Stream {
+                    provider: self.id.clone(),
+                    message: format!("the model's tool call didn't parse ({reason})"),
+                })
+            }
+            // SAFETY, RECITATION and the rest, with something already said:
+            // that's the answer, ended early.
+            _ if saw_text => Ok(StopReason::EndTurn),
+            // With nothing said, an empty finished turn explains nothing.
+            Some(reason) => Err(ProviderError::Protocol(format!(
+                "{} stopped without answering: finish reason {reason}",
+                self.id
+            ))),
+            None => Ok(StopReason::EndTurn),
+        }
     }
 }
 
@@ -632,6 +650,37 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_that_did_not_parse_is_retried_rather_than_ending_the_turn() {
+        let body = "data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n";
+        let error = streamed("gemini-2.5-pro", body).await.unwrap_err();
+        assert!(matches!(error, ProviderError::Stream { .. }), "{error}");
+        assert!(error.is_transient(), "{error}");
+        assert!(
+            error.to_string().contains("MALFORMED_FUNCTION_CALL"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_stopped_for_safety_with_nothing_said_names_the_reason() {
+        let body = "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n";
+        let error = streamed("gemini-2.5-pro", body).await.unwrap_err();
+        assert!(matches!(error, ProviderError::Protocol(_)), "{error}");
+        assert!(!error.is_transient(), "{error}");
+        assert!(error.to_string().contains("SAFETY"), "{error}");
+
+        // Something said first is the answer, cut short, not a failure.
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Part of it\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n",
+        );
+        assert_eq!(
+            streamed("gemini-2.5-pro", body).await.unwrap(),
+            StopReason::EndTurn
+        );
     }
 
     #[tokio::test]

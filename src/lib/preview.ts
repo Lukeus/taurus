@@ -7,20 +7,14 @@
  * `src-tauri/src/preview.rs`.
  */
 import type { BackgroundJob } from "../bindings/BackgroundJob";
-import type { Logged } from "../bindings/Logged";
+import type { LookAnswer } from "../bindings/LookAnswer";
 import type { LookRequest } from "../bindings/LookRequest";
 
-/** What a tab says it showed. The page's words in it are the page's. */
-export type LookAnswer = {
-  url: string;
-  title: string;
-  /** As the model is told it: `phone (390px)`. */
-  viewport: string;
-  /** Where the page is, in this page's CSS pixels, for the picture. */
-  area: { x: number; y: number; width: number; height: number; viewport: number };
-  outline: string | null;
-  console: Logged[];
-};
+/**
+ * What a tab says it showed. The page's words in it are the page's. Generated
+ * from `src-tauri/src/preview.rs`.
+ */
+export type { LookAnswer };
 
 export type Looker = (request: LookRequest) => Promise<LookAnswer>;
 

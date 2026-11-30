@@ -226,6 +226,7 @@ pub fn run() {
                 // The turns the old page started keep running, and the new page
                 // picks them up, along with anything they're waiting to be asked.
                 // See `state::let_go_of_page`.
+                state.page_left();
                 let state = state.inner().clone();
                 tauri::async_runtime::spawn(async move { state.page_replaced().await });
             }

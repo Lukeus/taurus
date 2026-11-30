@@ -34,6 +34,8 @@ type Options = {
   queued?: Outgoing | null;
   focus?: number;
   ready?: boolean;
+  unattended?: boolean;
+  onUnattended?: (on: boolean) => void;
 };
 
 function mount(options: Options = {}) {
@@ -67,8 +69,8 @@ function mount(options: Options = {}) {
         onScreen={null}
         draft={null}
         onPickWorkspace={() => {}}
-        unattended={false}
-        onUnattended={() => {}}
+        unattended={opts.unattended ?? false}
+        onUnattended={opts.onUnattended ?? (() => {})}
         onSend={(text, images, onScreen) => sent.push({ text, images, onScreen })}
         onStop={() => stopped.push(true)}
         onUsage={() => {}}
@@ -336,5 +338,30 @@ describe("the box's placeholder when it cannot send", () => {
     const { box } = mount({ ready: false });
     expect(box().placeholder).toBe("Connect a model to begin");
     expect(box().getAttribute("aria-label")).toBe("Message Taurus");
+  });
+});
+
+describe("the unattended switch", () => {
+  // It was a pill whose word flipped — "Asks you" became "Unattended" — so
+  // neither state looked like a switch. The name stays put now; the state is
+  // `aria-checked`, which is what a screen reader announces as on or off.
+  const unattended = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+      (b) => b.textContent === "Unattended",
+    );
+
+  it("keeps its name and says which way it is set", () => {
+    const off = mount();
+    expect(unattended(off.host)?.getAttribute("aria-checked")).toBe("false");
+    const on = mount({ unattended: true });
+    expect(unattended(on.host)?.getAttribute("aria-checked")).toBe("true");
+    expect(unattended(on.host)?.textContent).toBe("Unattended");
+  });
+
+  it("asks for the other setting when pressed", () => {
+    const onUnattended = vi.fn();
+    const { host } = mount({ unattended: true, onUnattended });
+    act(() => unattended(host)!.click());
+    expect(onUnattended).toHaveBeenCalledWith(false);
   });
 });

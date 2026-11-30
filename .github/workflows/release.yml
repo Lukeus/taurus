@@ -317,6 +317,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURUS_CLI_UNIVERSAL: ${{ matrix.cli_universal }}
+          # Cross-crate LTO for what ships, and only here. CI's own release
+          # builds are already close to their wall (see ci.yml), and this job
+          # has none, so the extra link time is paid once per tag rather than
+          # on every push. Thin rather than fat: most of the size and speed for
+          # a fraction of the link time on a tree this size.
+          CARGO_PROFILE_RELEASE_LTO: thin
           # The updater's signing key. `bundle.createUpdaterArtifacts` makes
           # every bundle come with a `.sig`, and `tauri build` fails outright
           # without this key, so a release can't ship unsigned updates by

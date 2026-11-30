@@ -53,13 +53,13 @@ export function QueryCard({
         <span className="dataset-mark">▦</span>
         <span className="micro">queried the loaded data</span>
         <div className="spacer" />
-        <CopyButton className="pill" label="copy" text={() => view.sql} />
+        <CopyButton className="compact" label="Copy" text={() => view.sql} />
         {/* `Run`, not `Open`, unlike the dataset card next to it. This one
             does not just take you somewhere — it asks the question again, at
             full width and with no cell truncated — and a button that quietly
             starts work should say that it does. */}
         {onRun && (
-          <button className="pill" onClick={() => onRun(view.sql)}>
+          <button className="compact" onClick={() => onRun(view.sql)}>
             Run in Query
           </button>
         )}

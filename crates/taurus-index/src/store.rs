@@ -79,7 +79,11 @@ pub struct Entry {
     ///
     /// Fixed once the entry exists: [`Entry::vector`] remembers what this
     /// decodes to, so changing it afterwards leaves the two disagreeing.
-    pub vector: String,
+    ///
+    /// Shared rather than owned: about 4 KB at 768 dimensions, and the index
+    /// held in memory is handed out by clone on every refresh and search, so
+    /// as a `String` a large index was tens of megabytes copied each time.
+    pub vector: Arc<str>,
     /// What [`Entry::vector`] decoded to, the first time anything asked.
     ///
     /// Shared between clones, which is the point. The index held in memory
@@ -106,7 +110,7 @@ impl Entry {
             end_line,
             len,
             modified,
-            vector: encode(vector),
+            vector: encode(vector).into(),
             decoded: Arc::new(OnceLock::from(Some(Arc::from(vector)))),
         }
     }
@@ -881,7 +885,9 @@ mod tests {
         assert!(broken.decode().is_none());
 
         // Bytes that are valid base64 but not a whole number of floats.
-        broken.vector = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]);
+        broken.vector = base64::engine::general_purpose::STANDARD
+            .encode([1u8, 2, 3])
+            .into();
         assert!(broken.decode().is_none());
     }
 

@@ -6,7 +6,7 @@ import { useStore } from "../state/store";
 import { DrawerHead } from "./Drawer";
 import { Modal } from "./Modal";
 import { Problem } from "./Problem";
-import { label, SaveTargetPills, split, usePluginTargets, type SaveTo } from "./SaveTarget";
+import { label, SaveTargetChoice, split, usePluginTargets, type SaveTo } from "./SaveTarget";
 
 /** The trigger line's ceiling, as the loader enforces it (`TRIGGER_MAX`). */
 export const TRIGGER_LIMIT = 200;
@@ -218,7 +218,7 @@ export function SkillEditor({
         </div>
 
         <footer className="agent-editor-foot">
-          <SaveTargetPills value={to} onChange={setTo} plugins={plugins} />
+          <SaveTargetChoice value={to} onChange={setTo} plugins={plugins} />
           <div className="spacer" />
           <button className="quiet" onClick={onClose}>
             Cancel

@@ -106,7 +106,7 @@ export function TableCard({ view }: { view: TableView }) {
         {/* Serialized from the model's rows rather than the sorted ones: what
             gets pasted into a spreadsheet should be the data, and a spreadsheet
             can sort it again. */}
-        <CopyButton className="pill" label="copy as CSV" text={() => csv(view)} />
+        <CopyButton className="compact" label="Copy as CSV" text={() => csv(view)} />
       </div>
     </div>
   );

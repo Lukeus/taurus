@@ -26,8 +26,18 @@ pub fn tools_to_wire(tools: &[ToolDef]) -> Vec<WireTool> {
 /// content block, so each result becomes its own `role: "tool"` message; and
 /// it identifies results by tool *name* rather than by call id, so we carry a
 /// map built from the assistant turns we have already walked.
+///
+/// The reasoning behind the current turn's tool calls goes back as
+/// `thinking`, which Ollama reads on a message: a model in a tool loop that
+/// loses why it made the last call reasons its way to it again. Only this
+/// turn's, only beside calls, and only unsigned, for the reasons
+/// chat completions gives in `messages_with_reasoning`: earlier turns'
+/// reasoning would only inflate the prompt.
 pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
     let mut out = Vec::new();
+
+    // Everything after the last message a person wrote is the turn in progress.
+    let turn_starts = request.turn_starts();
 
     if let Some(system) = request.system.as_ref().filter(|s| !s.trim().is_empty()) {
         out.push(WireMessage {
@@ -36,13 +46,15 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            thinking: None,
         });
     }
 
     let mut names_by_id: HashMap<&str, &str> = HashMap::new();
 
-    for message in &request.messages {
+    for (at, message) in request.messages.iter().enumerate() {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut images = Vec::new();
         let mut tool_calls = Vec::new();
         let mut results = Vec::new();
@@ -53,8 +65,10 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
         for block in &message.content {
             match block {
                 ContentBlock::Text { text: t } => text.push_str(t),
-                // Prior-turn reasoning is not resent: it inflates the prompt and
-                // Ollama does not accept it as input.
+                ContentBlock::Thinking {
+                    text: t,
+                    signature: None,
+                } => reasoning.push_str(t),
                 ContentBlock::Thinking { .. } => {}
                 ContentBlock::Image { data, .. } => images.push(data.clone()),
                 ContentBlock::ToolUse {
@@ -92,6 +106,7 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
                         images: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_name: name.map(str::to_string),
+                        thinking: None,
                     });
                     if !relocated.is_empty() {
                         relocated_images.push(WireMessage {
@@ -103,6 +118,7 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
                                 .collect(),
                             tool_calls: Vec::new(),
                             tool_name: None,
+                            thinking: None,
                         });
                     }
                 }
@@ -112,12 +128,18 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
         results.append(&mut relocated_images);
 
         if !text.is_empty() || !images.is_empty() || !tool_calls.is_empty() {
+            let thinking = (at >= turn_starts
+                && message.role == taurus_provider::Role::Assistant
+                && !tool_calls.is_empty()
+                && !reasoning.trim().is_empty())
+            .then_some(reasoning);
             let msg = WireMessage {
                 role: message.role.as_str(),
                 content: text,
                 images,
                 tool_calls,
                 tool_name: None,
+                thinking,
             };
             // Results first when a message carries both: a `role: "tool"`
             // message answers the call before it, and text sharing a message
@@ -134,6 +156,45 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_current_turns_reasoning_goes_back_beside_its_calls() {
+        use taurus_provider::{Message, Role};
+        let thought = |t: &str| ContentBlock::Thinking {
+            text: t.into(),
+            signature: None,
+        };
+        let request = ChatRequest::new(
+            "qwen",
+            vec![
+                Message::user("first"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        thought("old"),
+                        ContentBlock::tool_use("a", "read", serde_json::json!({})),
+                    ],
+                ),
+                Message::new(Role::User, vec![ContentBlock::tool_result("a", "x")]),
+                Message::user("second"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        thought("now"),
+                        ContentBlock::tool_use("b", "read", serde_json::json!({})),
+                    ],
+                ),
+                Message::new(Role::User, vec![ContentBlock::tool_result("b", "y")]),
+                Message::new(
+                    Role::Assistant,
+                    vec![thought("answering"), ContentBlock::text("ok")],
+                ),
+            ],
+        );
+        let wire = messages_to_wire(&request);
+        let carried: Vec<&str> = wire.iter().filter_map(|m| m.thinking.as_deref()).collect();
+        assert_eq!(carried, ["now"]);
+    }
 
     #[test]
     fn an_image_never_lands_between_two_results() {

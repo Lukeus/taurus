@@ -508,7 +508,9 @@ impl CheckpointStore {
         let Some(path) = self.log_path(session_id) else {
             return Err(format!("'{session_id}' is not a usable session id"));
         };
-        let turns = read_log::<State>(&path)?.turns;
+        // Without the pre-images: an id is all this answers, and parsing every
+        // file's contents to find it read megabytes for a few bytes.
+        let turns = read_log::<()>(&path)?.turns;
         let index = check_turn(session_id, turn, turns.len())?;
         Ok(turns[index].id.clone())
     }
@@ -1911,18 +1913,44 @@ fn append_all(path: &Path, records: &[Record]) -> bool {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
+        // Read as well as append: a lock needs a handle opened for one or the
+        // other on every platform, and the tail check reads through it.
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(path)?;
         restrict(&file);
-        let mut out = std::io::BufWriter::new(file);
-        for record in records {
-            serde_json::to_writer(&mut out, record)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            out.write_all(b"\n")?;
+        // Held for the batch. The turn's own appends are serialised by its
+        // state lock, but `record_commit`, `set_aside` and `mark_entered`
+        // write outside it, and the CLI can write the same log as the app:
+        // two writers interleaving partial lines lost both records on load.
+        // Best effort, as the transcript's is: a file system that can't lock
+        // still gets the write. Unix only: there the lock is advisory and a
+        // reader never notices it, but on Windows it is mandatory, and a read
+        // of the log mid-batch failed partway and was taken as its end.
+        #[cfg(unix)]
+        if let Err(error) = file.lock() {
+            tracing::debug!(path = %path.display(), %error, "could not lock a checkpoint log");
         }
-        out.flush()
+        // A line a crash or a full disk cut short would otherwise have the
+        // next record glued onto it, and the reader drops the pair: a turn's
+        // pre-images could then be read as the previous turn's.
+        let mut record_bytes = Vec::new();
+        if ends_mid_line(&mut file) {
+            record_bytes.push(b'\n');
+        }
+        // One write per record, each a whole line, rather than a buffer
+        // flushed whenever it filled: a 1 MB pre-image went out as a hundred
+        // writes with a line boundary nowhere among them.
+        for record in records {
+            serde_json::to_writer(&mut record_bytes, record)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            record_bytes.push(b'\n');
+            file.write_all(&record_bytes)?;
+            record_bytes.clear();
+        }
+        Ok(())
     };
 
     match write() {
@@ -1936,6 +1964,13 @@ fn append_all(path: &Path, records: &[Record]) -> bool {
             false
         }
     }
+}
+
+/// Whether the file's last byte is something other than a newline.
+fn ends_mid_line(file: &mut std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [0u8];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
 
 /// Narrows a log to its owner, if it is readable by anyone else.
@@ -1989,6 +2024,28 @@ fn shorten(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_append_after_a_torn_line_starts_a_line_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.jsonl");
+        // A record a crash cut short.
+        std::fs::write(&log, b"{\"kind\":\"turn\",\"prom").unwrap();
+        let record = Record::Turn {
+            prompt: "next".into(),
+            at: 1,
+            branch: None,
+            id: None,
+        };
+        assert!(append_all(&log, &[record]));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let last = text.lines().last().unwrap();
+        assert!(
+            matches!(serde_json::from_str::<Record>(last), Ok(Record::Turn { prompt, .. }) if prompt == "next"),
+            "{text}"
+        );
+        assert!(text.ends_with('\n'));
+    }
     use tempfile::TempDir;
 
     /// A store and a workspace, both temporary.

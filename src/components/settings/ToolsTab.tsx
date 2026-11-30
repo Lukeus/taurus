@@ -7,6 +7,7 @@ import type { ToolSwitch } from "../../lib/api";
 import { short } from "../../lib/format";
 import { useStore } from "../../state/store";
 import { Problem, Problems } from "../Problem";
+import { Intro } from "../Drawer";
 
 /** Past this many tools the list gets a filter box. */
 const FILTER_FROM = 12;
@@ -75,11 +76,11 @@ export function ToolsTab() {
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Every tool's description goes out with every request, whether it's
         called or not. Switch off what you never use and stop paying for it. A
         tool that's off can't be reached by skills or sub-agents either.
-      </p>
+      </Intro>
 
       {problems.length > 0 && <Problems problems={problems.map((p) => p.message)} />}
 

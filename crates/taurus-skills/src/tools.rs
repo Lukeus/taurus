@@ -352,7 +352,8 @@ impl Tool for RunSkillScript {
             None => (interpreter.program.to_string_lossy().into_owned(), invoked),
         };
         let mut command = tokio::process::Command::new(&program);
-        taurus_tools::login_path::apply(&mut command).args(&invoked);
+        taurus_tools::child_env::scrub(taurus_tools::login_path::apply(&mut command))
+            .args(&invoked);
         // Scripts run against the workspace, not their own directory: a skill
         // operates on the user's project. SKILL_DIR gives them a way back to
         // their own bundled resources.
@@ -559,7 +560,10 @@ fn report(out: &str, err: &str, script: &str, ctx: &ToolContext) -> String {
 /// as the project's, and a procedure has to carry what it uses.
 async fn tracked_files(workspace: &std::path::Path) -> std::collections::HashSet<String> {
     let mut git = tokio::process::Command::new("git");
-    git.arg("-C")
+    // Reading the index starts whatever fsmonitor the repository's own config
+    // names, and this runs on a proposal, before anyone has trusted the folder.
+    git.args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
         .arg(workspace)
         .args(["ls-files", "-z"])
         .stdin(std::process::Stdio::null())

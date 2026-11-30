@@ -5,9 +5,10 @@ import { useArmed } from "../../lib/armed";
 import { megabytes, useVoice } from "../../state/voice";
 import { DICTATE_SHORTCUT } from "../Mic";
 import { Problem } from "../Problem";
-import { Field } from "./Field";
+import { Field, FromProject } from "./Field";
 import { SpeechSection } from "./SpeechSection";
 import { Select } from "../Select";
+import { Intro } from "../Drawer";
 
 /**
  * The Voice tab: which speech model the mic uses and the language it
@@ -42,12 +43,12 @@ export function VoiceTab() {
 
   return (
     <>
-      <p className="drawer-intro">
+      <Intro>
         Press the mic in the composer, or {DICTATE_SHORTCUT}, and talk. Speech
         is turned into text on this computer by whisper.cpp; the audio is never
         saved or sent anywhere. The text lands in the box for you to check
         before sending.
-      </p>
+      </Intro>
 
       <section className="section">
         <span className="micro">Speech model</span>
@@ -123,6 +124,7 @@ export function VoiceTab() {
           A model you pick but haven't downloaded is offered for download the
           next time you press the mic.
         </p>
+        <FromProject field="voice_model" />
       </section>
 
       {status && (
@@ -140,6 +142,7 @@ export function VoiceTab() {
               ))}
             </Select>
           </Field>
+          <FromProject field="voice_language" />
         </section>
       )}
 

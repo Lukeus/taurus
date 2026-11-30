@@ -135,7 +135,11 @@ fn block_list(content: &[ContentBlock]) -> Vec<Value> {
     let mut blocks = Vec::new();
     for block in content {
         match block {
-            ContentBlock::Text { text } if text.is_empty() => {}
+            // Whitespace counts as empty: Anthropic refuses a text block with
+            // nothing but whitespace in it, and a local model's "\n\n" before a
+            // tool call would otherwise fail every later request once the
+            // conversation moved here.
+            ContentBlock::Text { text } if text.trim().is_empty() => {}
             ContentBlock::Text { text } => blocks.push(json!({"type": "text", "text": text})),
 
             // Replayed rather than dropped, unlike every other adapter here. A
@@ -274,6 +278,16 @@ fn mark(messages: &mut [Value], index: usize, block: usize) {
 mod tests {
     use super::*;
     use taurus_provider::Message;
+
+    #[test]
+    fn whitespace_only_text_is_left_out() {
+        let blocks = block_list(&[
+            ContentBlock::text("\n\n"),
+            ContentBlock::tool_use("toolu_1", "read_file", json!({"path": "a.txt"})),
+        ]);
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0]["type"], "tool_use");
+    }
 
     fn user_and_assistant() -> ChatRequest {
         ChatRequest::new(

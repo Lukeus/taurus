@@ -42,7 +42,7 @@ export function SequenceCard({ view }: { view: SequenceView }) {
             design doc, an issue. The app does not depend on it to draw this;
             it reads and writes it either way. */}
         <CopyButton
-          className="pill"
+          className="compact"
           label="copy as Mermaid"
           text={() => mermaid(input)}
         />

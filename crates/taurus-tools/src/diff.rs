@@ -15,7 +15,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use similar::{ChangeTag, TextDiff};
+use similar::ChangeTag;
 use ts_rs::TS;
 
 /// Lines of unchanged context kept around each change.
@@ -160,8 +160,18 @@ pub fn of_change(path: String, before: Option<&str>, after: Option<&str>) -> Fil
     )
 }
 
+/// The longest a diff may take to find a minimal answer before it settles for
+/// a correct one. See [`build`].
+const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+
 fn build(path: String, created: bool, deleted: bool, original: &str, updated: &str) -> FileDiff {
-    let diff = TextDiff::from_lines(original, updated);
+    // With a deadline. Myers on a large file that changed almost everywhere (a
+    // lockfile, a snapshot) can take seconds, and this is drawn inside a
+    // permission prompt, beside the stream. Past it the diff is still correct,
+    // only less minimal: some unchanged lines may read as removed and added.
+    let diff = similar::TextDiff::configure()
+        .deadline(std::time::Instant::now() + DIFF_DEADLINE)
+        .diff_lines(original, updated);
 
     let mut added = 0;
     let mut removed = 0;

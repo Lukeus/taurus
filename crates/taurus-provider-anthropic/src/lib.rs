@@ -16,13 +16,15 @@
 //! - **Prompt caching is on by default.** The system prompt and tool schemas are
 //!   the fixed overhead `taurus usage` exists to report — re-sent on every
 //!   iteration of every turn — and this is the one backend here that will serve
-//!   them back at a tenth of the price for marking two breakpoints.
+//!   them back at a tenth of the price for marking three breakpoints. See
+//!   `convert.rs` for where they sit.
 
 mod convert;
 mod wire;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 
@@ -135,17 +137,39 @@ pub struct AnthropicProvider {
     /// Models the config named. Non-empty means `/v1/models` is never listed,
     /// which is what a gateway with no listing route needs.
     models: Vec<String>,
-    /// One probe per model, kept for the life of this provider.
+    /// One probe per model, kept for the life of this provider — or, for a
+    /// probe that failed, for [`FALLBACK_TTL`].
     ///
     /// Not an optimization but a correctness-adjacent fix: `capabilities` is
     /// asked once per iteration of the agent loop, because that is where
     /// compaction reads the context window. Probing each time would put a round
     /// trip to the API — and a rate-limit slot — in front of every model call
     /// in a turn, to re-learn a number that cannot change while the turn runs.
-    probed: Arc<RwLock<HashMap<String, Capabilities>>>,
+    probed: Arc<RwLock<HashMap<String, Probed>>>,
     /// Each model's output limit, from the same probe. See
     /// [`MessagesBody::from_request`].
     output_caps: Arc<RwLock<HashMap<String, u32>>>,
+    /// [`FALLBACK_TTL`], held here so a test can shorten it.
+    fallback_ttl: Duration,
+}
+
+/// How long a model's fallback capabilities stand after its probe failed.
+///
+/// Gemini's rule, for the same reason. Long enough that a backend that did
+/// not answer isn't asked again on every iteration of one turn; short enough
+/// that one network blip, or a gateway slow to start, doesn't pin the default
+/// window and the default 32,000-token output cap on a model for the rest of
+/// the session. A model with a smaller output limit was refused on every turn
+/// until the config changed or the app restarted.
+const FALLBACK_TTL: Duration = Duration::from_secs(300);
+
+/// One model's capabilities, and until when they stand.
+#[derive(Clone, Copy)]
+struct Probed {
+    capabilities: Capabilities,
+    /// `None` for an answer from the backend, which doesn't go stale while
+    /// this provider lives. A deadline for a fallback.
+    until: Option<Instant>,
 }
 
 impl AnthropicProvider {
@@ -166,6 +190,7 @@ impl AnthropicProvider {
             models: Vec::new(),
             probed: Arc::new(RwLock::new(HashMap::new())),
             output_caps: Arc::new(RwLock::new(HashMap::new())),
+            fallback_ttl: FALLBACK_TTL,
         }
     }
 
@@ -323,10 +348,13 @@ impl Provider for AnthropicProvider {
 
     async fn capabilities(&self, model: &str) -> Result<Capabilities> {
         if let Some(cached) = self.probed.read().await.get(model) {
-            return Ok(*cached);
+            if cached.until.is_none_or(|until| Instant::now() < until) {
+                return Ok(cached.capabilities);
+            }
         }
 
         let probed = self.probe(model).await;
+        let answered = probed.is_some();
         if let Some(cap) = probed.as_ref().and_then(|m| m.max_tokens) {
             self.output_caps
                 .write()
@@ -352,13 +380,17 @@ impl Provider for AnthropicProvider {
                 .unwrap_or(self.capabilities.context_length),
         };
 
-        // Cached even when the probe failed and these are the fallbacks. A
-        // backend that would not answer once will not answer forty times in
-        // the same turn either, and retrying is a stall per iteration.
-        self.probed
-            .write()
-            .await
-            .insert(model.to_string(), capabilities);
+        // Cached even when the probe failed and these are the fallbacks, but
+        // not for good. A backend that would not answer once will not answer
+        // forty times in the same turn either, and retrying is a stall per
+        // iteration; see `FALLBACK_TTL` for why it is asked again later.
+        self.probed.write().await.insert(
+            model.to_string(),
+            Probed {
+                capabilities,
+                until: (!answered).then(|| Instant::now() + self.fallback_ttl),
+            },
+        );
         Ok(capabilities)
     }
 
@@ -431,6 +463,12 @@ impl Provider for AnthropicProvider {
                         // somebody can explain and a number that just went up.
                         usage.cache_read_input_tokens = u.cache_read_input_tokens;
                         usage.cache_creation_input_tokens = u.cache_creation_input_tokens;
+                        // Sent now as well as at the end. The input is billed
+                        // from here on, and a request stopped or broken off
+                        // later never reaches the end: without this, every Stop
+                        // press on a long conversation was a paid request that
+                        // counted as nothing. The end's report replaces it.
+                        send(&tx, StreamEvent::Usage { usage }).await?;
                     }
                 }
 
@@ -772,6 +810,7 @@ mod tests {
                         // somebody can explain and a number that just went up.
                         usage.cache_read_input_tokens = u.cache_read_input_tokens;
                         usage.cache_creation_input_tokens = u.cache_creation_input_tokens;
+                        send(&tx, StreamEvent::Usage { usage }).await.unwrap();
                     }
                 }
                 StreamFrame::ContentBlockStart {
@@ -1101,6 +1140,51 @@ mod tests {
         let caps = provider.capabilities("claude-opus-5").await.unwrap();
         assert!(caps.native_tools);
         assert_eq!(caps.context_length, 200_000);
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_failed_is_asked_again_once_its_fallback_expires() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models/claude-small"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models/claude-small"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "claude-small",
+                "max_input_tokens": 64_000,
+                "max_tokens": 8_192
+            })))
+            .mount(&server)
+            .await;
+        let mut provider = AnthropicProvider::new("anthropic", server.uri(), Some("key".into()));
+        provider.fallback_ttl = Duration::ZERO;
+
+        let first = provider.capabilities("claude-small").await.unwrap();
+        assert_eq!(first.context_length, 200_000, "a failed probe falls back");
+        let second = provider.capabilities("claude-small").await.unwrap();
+        assert_eq!(
+            second.context_length, 64_000,
+            "the fallback was kept past its time"
+        );
+        assert_eq!(
+            provider.output_caps.read().await.get("claude-small"),
+            Some(&8_192),
+            "and the output cap the probe found is used"
+        );
+
+        // An answer, unlike a fallback, is kept: with nothing mounted now,
+        // the next call still has it.
+        server.reset().await;
+        let third = provider.capabilities("claude-small").await.unwrap();
+        assert_eq!(third.context_length, 64_000);
     }
 
     #[tokio::test]

@@ -278,7 +278,7 @@ describe("the rows view", () => {
     });
     expect(host.textContent).toContain("1,240,913");
     // Back is dead on the first page; next is not, with a million rows behind.
-    const [back, next] = [...host.querySelectorAll(".data-summary .pill")];
+    const [back, next] = [...host.querySelectorAll(".data-summary button.compact")];
     expect((back as HTMLButtonElement).disabled).toBe(true);
     expect((next as HTMLButtonElement).disabled).toBe(false);
   });
@@ -315,7 +315,7 @@ describe("the rows view", () => {
     const host = await paging((call) =>
       call === 1 ? Promise.resolve(FIRST) : new Promise(() => {}),
     );
-    const [, next] = [...host.querySelectorAll(".data-summary .pill")];
+    const [, next] = [...host.querySelectorAll(".data-summary button.compact")];
     await act(async () => (next as HTMLButtonElement).click());
 
     expect(host.querySelector(".data-summary")!.textContent).toContain("rows 1–2");
@@ -325,11 +325,11 @@ describe("the rows view", () => {
     const host = await paging((call) =>
       call === 1 ? Promise.resolve(FIRST) : Promise.reject("the file moved"),
     );
-    const [, next] = [...host.querySelectorAll(".data-summary .pill")];
+    const [, next] = [...host.querySelectorAll(".data-summary button.compact")];
     await act(async () => (next as HTMLButtonElement).click());
 
     expect(host.textContent).toContain("the file moved");
-    const [back] = [...host.querySelectorAll(".data-summary .pill")];
+    const [back] = [...host.querySelectorAll(".data-summary button.compact")];
     expect(back).toBeDefined();
     expect((back as HTMLButtonElement).disabled).toBe(false);
   });
@@ -341,7 +341,7 @@ describe("the rows view", () => {
       offset: 0,
       total: 2,
     });
-    const [, next] = [...host.querySelectorAll(".data-summary .pill")];
+    const [, next] = [...host.querySelectorAll(".data-summary button.compact")];
     expect((next as HTMLButtonElement).disabled).toBe(true);
   });
 });
@@ -736,7 +736,7 @@ describe("forgetting a dataset", () => {
     const forgotten: string[] = [];
     const host = await mount([EVENTS], (name) => forgotten.push(name));
 
-    const button = [...host.querySelectorAll("button.pill")].find(
+    const button = [...host.querySelectorAll("button.compact")].find(
       (b) => b.textContent === "Forget",
     ) as HTMLButtonElement;
     expect(button.dataset.tip).toContain("is not touched");

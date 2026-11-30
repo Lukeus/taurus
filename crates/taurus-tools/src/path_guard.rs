@@ -212,10 +212,14 @@ pub fn decides_what_runs(root: &Path, path: &Path) -> bool {
             let rest = &whole[at + 1..];
             // The `.git` itself: in a submodule it's a file saying where the
             // real one is, and pointing that elsewhere is the same act.
+            // `commondir` says where the rest of the git directory is, `config`
+            // and `hooks` included: git reads it in a main repository's `.git`
+            // as well as a linked worktree's, so writing `../x` there hands
+            // git a config and hooks in a folder nothing else here protects.
             rest.is_empty()
-                || rest
-                    .last()
-                    .is_some_and(|name| name == "config" || name == "config.worktree")
+                || rest.last().is_some_and(|name| {
+                    name == "config" || name == "config.worktree" || name == "commondir"
+                })
                 || rest.iter().any(|name| name == "hooks")
         });
     // What `~/.gitconfig` says, git does in every repository, and the same
@@ -895,6 +899,10 @@ mod tests {
             "git~1/hooks/x",
             ".g\u{200c}it/hooks/x",
             "sub/../.git/hooks/x",
+            // Moves config and hooks to wherever it names.
+            ".git/commondir",
+            ".GIT/CommonDir",
+            ".git/worktrees/w/commondir",
             "./.taurus/hooks.json",
             // git's own settings beside `~/.gitconfig`, however `~` was read.
             "~/.config/git/config",

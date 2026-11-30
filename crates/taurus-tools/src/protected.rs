@@ -245,9 +245,14 @@ pub(crate) fn git_dirs(root: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     if dot_git.is_dir() {
-        return dot_git
-            .canonicalize()
-            .map_or_else(|_| Vec::new(), |d| vec![d]);
+        let Ok(dir) = dot_git.canonicalize() else {
+            return Vec::new();
+        };
+        // git honours `commondir` in a main repository's `.git` too, not only
+        // in a linked worktree's admin folder, so one written there moves the
+        // config and hooks that count. Followed here so they are still the ones
+        // looked at and fenced.
+        return with_common(dir);
     }
     let Ok(text) = std::fs::read_to_string(&dot_git) else {
         return Vec::new();
@@ -260,10 +265,17 @@ pub(crate) fn git_dirs(root: &Path) -> Vec<PathBuf> {
     let Ok(dir) = base.join(named.trim()).canonicalize() else {
         return Vec::new();
     };
+    with_common(dir)
+}
+
+/// `dir`, and the directory its `commondir` names when it has one.
+fn with_common(dir: PathBuf) -> Vec<PathBuf> {
     let mut dirs = vec![dir.clone()];
     if let Ok(common) = std::fs::read_to_string(dir.join("commondir")) {
         if let Ok(common) = dir.join(common.trim()).canonicalize() {
-            dirs.push(common);
+            if common != dir {
+                dirs.push(common);
+            }
         }
     }
     dirs
@@ -351,6 +363,7 @@ impl Reader {
         self.walk(&dir.join("hooks"), true, true);
         self.one(&dir.join("config"), true, false);
         self.one(&dir.join("config.worktree"), true, false);
+        self.one(&dir.join("commondir"), true, false);
         if let Ok(modules) = std::fs::read_dir(dir.join("modules")) {
             for module in modules.flatten() {
                 if self.seen >= MAX_ENTRIES {

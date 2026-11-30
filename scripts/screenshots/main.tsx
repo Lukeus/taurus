@@ -640,28 +640,28 @@ requestAnimationFrame(() => {
       // off, and the running total that's the reason to look.
       tools: async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Tools"))();
+        (await click(".settings-nav .tab", (b) => b === "Tools"))();
         await until(() => document.querySelector(".tools-group"));
       },
       // Settings › Hooks: yours, a plugin's in another agent's format, and
       // one the project switched off, saying which file did it.
       hooks: async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Hooks"))();
+        (await click(".settings-nav .tab", (b) => b === "Hooks"))();
         await until(() => document.querySelector(".hook-card"));
       },
       // Settings › Terminal: a chosen shell and font, and the marking switch
       // that moved here from Behavior.
       "terminal-settings": async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Terminal"))();
+        (await click(".settings-nav .tab", (b) => b === "Terminal"))();
         await until(() => document.querySelector('input[aria-label="Shell"]'));
       },
       // Settings › Profile: a name, the switch that sends it, and the saved
       // credentials below.
       profile: async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Profile"))();
+        (await click(".settings-nav .tab", (b) => b === "Profile"))();
         await until(
           () =>
             document.querySelector<HTMLInputElement>('input[aria-label="Your name"]')?.value ===
@@ -670,7 +670,7 @@ requestAnimationFrame(() => {
       },
       appearance: async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Appearance"))();
+        (await click(".settings-nav .tab", (b) => b === "Appearance"))();
       },
       // The mic pressed on a machine that has never used it: the offer to
       // download a model, above the box. Pressed rather than seeded, so the
@@ -686,7 +686,7 @@ requestAnimationFrame(() => {
       // leave a promise hanging in the page.
       voice: async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Voice"))();
+        (await click(".settings-nav .tab", (b) => b === "Voice"))();
         await until(() => document.querySelector(".voice-model"));
         useVoice.setState({
           download: { model: "small.en", done: 79_841_446, total: 190_098_681, fromMic: false },
@@ -697,7 +697,7 @@ requestAnimationFrame(() => {
       // after the key status says there's a key to ask with.
       speech: async () => {
         (await click(".rail-link b", (b) => b === "Settings"))();
-        (await click(".settings-tab", (b) => b === "Voice"))();
+        (await click(".settings-nav .tab", (b) => b === "Voice"))();
         const section = await until(() =>
           // A dropdown lists its options only while open, but draws every
           // label into itself to keep its width — so a voice's name being
@@ -736,7 +736,7 @@ requestAnimationFrame(() => {
       // loaded chunk, and while it loads nothing on the page changes — so
       // waiting only for the page to go quiet photographed an empty pane.
       data: async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Data")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Data")))();
         await until(() => document.querySelector(".profile-row:not(.head)"));
       },
       // Three clicks, so the picture is of a run somebody actually asked for
@@ -745,7 +745,7 @@ requestAnimationFrame(() => {
       // pane is open, and the Run button does not exist until the recipe list
       // has arrived — which is why this is the one target that is async.
       recipes: async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Data")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Data")))();
         (await click(".data-switch .seg", (b) => b === "Recipes"))();
         (await click(".recipe-head button", (b) => b.startsWith("Run")))();
         // And the report itself, which arrives a round trip after the click.
@@ -785,7 +785,7 @@ requestAnimationFrame(() => {
       // honest for being of a note somebody opened. Waited on, because the note
       // arrives a round trip after the row is pressed.
       notes: async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth redesign"))();
         await until(() => document.querySelector(".prose-input"));
       },
@@ -794,7 +794,7 @@ requestAnimationFrame(() => {
       // measures nothing, so the mount tests can prove the diagram has the right
       // boxes in it and nothing about whether a box sits where its arrow points.
       "notes-diagram": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth redesign"))();
         // Gated on the editor before the mode is switched. The note arrives a
         // round trip after the row is pressed, and pressing Read while it is
@@ -810,7 +810,7 @@ requestAnimationFrame(() => {
       // its menu is the trimmed one. Waited on the canvas itself, which is
       // drawn only after the lazy chunk and the scene have both arrived.
       sketch: async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth flow"))();
         await until(() => document.querySelector(".excalidraw__canvas"));
       },
@@ -818,7 +818,7 @@ requestAnimationFrame(() => {
       // file, rendered by Excalidraw's own exporter rather than by its editor.
       // Gated step by step, for the reason `notes-diagram` gives.
       "notes-sketch": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Token store"))();
         await until(() => document.querySelector(".prose-input"));
         (await click(".notes-modes .seg", (b) => b === "Read"))();
@@ -835,7 +835,7 @@ requestAnimationFrame(() => {
       // panel's top, and the match brought into view, which the note finds by
       // where it is painted because its lines wrap.
       "notes-find": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth redesign"))();
         const area = (await until(() =>
           document.querySelector(".prose-input"),
@@ -861,7 +861,7 @@ requestAnimationFrame(() => {
         await until(() => document.querySelector(".doc-find-count")?.textContent?.startsWith("1 of") === false);
       },
       "notes-complete": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth redesign"))();
         const box = (await until(() =>
           document.querySelector(".prose-input"),
@@ -884,7 +884,7 @@ requestAnimationFrame(() => {
       // columns, and of a task box and a note link as the rendered note draws
       // them.
       "notes-split": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth redesign"))();
         await until(() => document.querySelector(".prose-input"));
         (await click(".notes-modes .seg", (b) => b === "Split"))();
@@ -895,7 +895,7 @@ requestAnimationFrame(() => {
       // the rendered note should open at the diagram, where the editor was,
       // and not at the title. jsdom measures neither view.
       "notes-kept": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth redesign"))();
         await until(() => document.querySelector(".prose-input"));
         const editor = document.querySelector(".notes-write") as HTMLElement;
@@ -918,7 +918,7 @@ requestAnimationFrame(() => {
       // for it to go after the fold — which makes it the check that folding is
       // what did it, rather than a picture of a window that was never compact.
       "sketch-wide": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Notes")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Notes")))();
         (await click(".notes-row b", (b) => b === "Auth flow"))();
         await until(() => document.querySelector(".excalidraw--mobile .excalidraw__canvas"));
         (await click(".notes-fold", () => true))();
@@ -1195,7 +1195,7 @@ requestAnimationFrame(() => {
       // jsdom has no layout, so the mount tests can prove the list has the
       // right rows in it and nothing about whether it is under the caret.
       "query-complete": async () => {
-        (await click(".pane-switch .seg", (b) => b.startsWith("Data")))();
+        (await click(".pane-switch .tab", (b) => b.startsWith("Data")))();
         (await click(".data-switch .seg", (b) => b === "Query"))();
         const box = (await until(() =>
           document.querySelector(".sql-input"),
@@ -1378,8 +1378,15 @@ requestAnimationFrame(() => {
             c.querySelector(".card-title")?.textContent?.startsWith("github"),
           ),
         );
-        const edit = [...(card as HTMLElement).querySelectorAll("button")].find(
-          (b) => b.textContent === "Edit",
+        // Edit is behind the card's ⋯ since the card keeps only its main
+        // action in view.
+        (card as HTMLElement)
+          .querySelector<HTMLButtonElement>('[aria-label="Actions for github"]')!
+          .click();
+        const edit = await until(() =>
+          [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+            (b) => b.textContent === "Edit",
+          ),
         );
         (edit as HTMLButtonElement).click();
         const value = await until(() =>
