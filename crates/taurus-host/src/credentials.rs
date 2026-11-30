@@ -454,6 +454,7 @@ mod tests {
                     "Authorization".to_string(),
                     format!("Bearer ${{secret:{n}}}"),
                 )]),
+                oauth: None,
                 disabled: false,
             },
         )]);

@@ -143,6 +143,10 @@ pub struct ResumedSession {
     /// Where this conversation was forked from, if it was.
     #[ts(optional)]
     pub forked_from: Option<taurus_host::ForkedFrom>,
+    /// It's planning: the next turn reads and writes a plan and changes
+    /// nothing. Carried here rather than asked for after, so the composer
+    /// says so from the moment the conversation is on screen.
+    pub planning: bool,
 }
 
 /// A turn that ended before its work did, as the window offers to continue
@@ -357,7 +361,13 @@ pub async fn resume_session(
     })
     .await?;
 
+    // From the transcript when this is what reads it, since the host only
+    // hears of it below; otherwise the host's own answer, which is newer.
+    let planning = loaded.as_ref().is_some_and(|loaded| loaded.planning)
+        || state.host.is_planning(&session.id).await;
+
     let resumed = ResumedSession {
+        planning,
         away,
         forked_from,
         id: session.id.clone(),
@@ -381,11 +391,9 @@ pub async fn resume_session(
     // through and its in-flight turn's cancellation token with it.
     if let Some(loaded) = loaded {
         // Into a board this process hasn't touched, so the model's reminder
-        // carries the plan the panel is about to draw.
-        state
-            .host
-            .restore_plan(&session_id, &loaded.session.messages, &loaded.plan_edits)
-            .await;
+        // carries the plan the panel is about to draw, and planning as the
+        // composer is about to say.
+        state.host.reopen(&loaded).await;
         let log = SessionLog::resume(&loaded);
         if let Entry::Vacant(slot) = state.sessions.entry(session_id.clone()) {
             slot.insert(Arc::new(SessionEntry {
@@ -622,7 +630,11 @@ pub async fn send_message(
     *entry.cancel.lock().await = cancel.clone();
 
     if approve_plan.unwrap_or(false) {
-        state.host.set_planning(&session_id, false).await;
+        let mut log = entry.log.lock().await;
+        state
+            .host
+            .set_planning(&session_id, false, Some(&mut *log))
+            .await;
         info!(session = %session_id, "plan approved");
     }
 
@@ -944,15 +956,29 @@ pub async fn attach_session(
 /// `taurus_host::planning`.
 ///
 /// Held by the host rather than on the window's session entry, because the
-/// host is what builds the turn and has to take the tools away. Not saved: a
-/// conversation reopened in a new window is doing, not planning.
+/// host is what builds the turn and has to take the tools away. The host also
+/// writes it into the conversation's transcript, so one reopened later is
+/// still planning; see `resume_session`.
 #[tauri::command]
 pub async fn set_planning(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     planning: bool,
 ) -> CmdResult<()> {
-    state.host.set_planning(&session_id, planning).await;
+    // Cloned out of the map, so the shard isn't held across the awaits.
+    let entry = state.sessions.get(&session_id).map(|open| open.clone());
+    match entry {
+        Some(entry) => {
+            // Held a line at a time, never for a turn, so this doesn't wait
+            // on one.
+            let mut log = entry.log.lock().await;
+            state
+                .host
+                .set_planning(&session_id, planning, Some(&mut *log))
+                .await;
+        }
+        None => state.host.set_planning(&session_id, planning, None).await,
+    }
     info!(session = %session_id, planning, "planning set");
     Ok(())
 }
@@ -1116,7 +1142,7 @@ pub async fn delete_session(state: State<'_, Arc<AppState>>, session_id: String)
     // Here and not in `close_session`, which runs on every switch between
     // conversations: planning outlives looking away, and the window's copy of
     // it would otherwise say a conversation was planning when it wasn't.
-    state.host.set_planning(&session_id, false).await;
+    state.host.set_planning(&session_id, false, None).await;
     info!(session = %session_id, "session deleted");
     Ok(())
 }

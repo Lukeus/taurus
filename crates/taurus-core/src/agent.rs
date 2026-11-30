@@ -932,6 +932,13 @@ impl Agent {
                 pending.abort_all();
             }
         }
+        // What the turn left behind, now that nothing it started is still
+        // writing, so a rewind can tell a file somebody edited since from one
+        // only the turn wrote. A delegate does this too, into its parent's
+        // turn, and the parent's own end writes it again over the top.
+        if let Some(checkpoints) = &self.tools.checkpoints {
+            checkpoints.record_left().await;
+        }
         // Whatever a delegate stopped above managed to spend before it went.
         session.add_spend(&take_spent(&spent));
         // And what requests that failed part-way were billed for.

@@ -91,14 +91,11 @@ impl Host {
             .servers
             .get(name)
             .ok_or_else(|| format!("'{name}' is not a configured server"))?;
-        let taurus_mcp::ServerConfig::Http { url, .. } = server else {
-            return Err(format!(
-                "'{name}' talks over stdio, which takes its credentials from the \
-                 environment rather than from a browser."
-            ));
-        };
-        let url = taurus_tools::expand_env(url).map_err(|e| format!("url: {e}"))?;
-        self.mcp.begin_sign_in(name, &url).await
+        // Resolved by the connector, the way it resolves the entry to connect,
+        // because the entry's `oauth` block may hold a saved credential.
+        self.mcp
+            .begin_sign_in(name, server, config.layer_of(name))
+            .await
     }
 
     /// Forgets one server's sign-in. Local only — the grant itself survives.

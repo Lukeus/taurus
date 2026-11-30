@@ -122,6 +122,23 @@ enum Record {
     /// looks. Position is the association, the same as `Before`: the sweep
     /// notices while the turn is open, so there is nothing to name.
     MovedGit,
+    /// What each file the turn this follows recorded held when the turn ended.
+    ///
+    /// The log otherwise holds only pre-images, so it knows what a turn found
+    /// and not what it left. Without this, a rewind couldn't tell a file the
+    /// turn last wrote from one somebody edited afterwards in the canvas or
+    /// another editor, and wrote over both without a word. A mark rather than
+    /// the contents: it only has to say whether the file is still what the turn
+    /// left, and a second copy of every file per turn is what post-images
+    /// would cost.
+    ///
+    /// Positional, like `MovedGit`. Written again if the turn carries on after
+    /// a delegate's own run ended or after a delegate's work was applied, and
+    /// the last mark for a path is the one that counts. An older build skips it,
+    /// which costs only the warning, so it needs no newer header.
+    Left {
+        files: Vec<Left>,
+    },
     /// A turn was kept as a commit.
     ///
     /// The one record carrying a turn number rather than relying on position.
@@ -158,6 +175,111 @@ pub struct Held {
     pub path: String,
     #[serde(flatten)]
     pub state: State,
+}
+
+/// A path and what it held when the turn that wrote it ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Left {
+    path: String,
+    #[serde(flatten)]
+    mark: Mark,
+}
+
+/// What a file held, in a form small enough to write down at the end of every
+/// turn and only good for asking whether it still holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mark", rename_all = "snake_case")]
+enum Mark {
+    Absent,
+    /// A hash of the bytes, for a file no larger than a sweep holds in memory.
+    /// Reading one of those at the end of a turn is the cost of the read a
+    /// sweep already makes before a command.
+    Hash {
+        len: u64,
+        hash: String,
+    },
+    /// Length and modified time, for a larger file: the comparison the sweep
+    /// and the canvas's save already make, and a `stat` rather than reading a
+    /// file that can be gigabytes at the end of every turn that touched it.
+    Stamp {
+        len: u64,
+        modified: u64,
+    },
+    /// It couldn't be looked at: not a file, or unreadable. Never reported as
+    /// a change, because there's no telling whether it is one.
+    Unknown,
+}
+
+impl Mark {
+    /// What `path` holds now. Reads through a link, as the after-side of a
+    /// turn's diff does.
+    fn of(path: &Path) -> Self {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Self::Unknown,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::Absent,
+            Err(_) => return Self::Unknown,
+        };
+        if meta.len() > crate::sweep::MAX_FILE_BYTES {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as u64);
+            return Self::Stamp {
+                len: meta.len(),
+                modified,
+            };
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Self::of_bytes(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Absent,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// What a workspace-relative file holds now, through the guard a rewind
+    /// writes through.
+    fn now(workspace: &Path, file: &str) -> Self {
+        match crate::path_guard::resolve(workspace, file) {
+            Ok(path) => Self::of(&path),
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// The mark of a pre-image, for comparing what one turn left with what
+    /// the next turn to touch the file found. `None` where the pre-image
+    /// doesn't hold the bytes, or the mark would be a timestamp it never had.
+    fn of_state(state: &State) -> Option<Self> {
+        match state {
+            State::Absent => Some(Self::Absent),
+            State::Text { content } if content.len() as u64 <= crate::sweep::MAX_FILE_BYTES => {
+                Some(Self::of_bytes(content.as_bytes()))
+            }
+            _ => None,
+        }
+    }
+
+    /// FNV-1a, as a review's fingerprint is: stable across Rust releases, which
+    /// a mark kept on disk needs and `DefaultHasher` doesn't promise. Nothing
+    /// here is adversarial, and a collision costs one warning not given.
+    fn of_bytes(bytes: &[u8]) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        Self::Hash {
+            len: bytes.len() as u64,
+            hash: format!("{hash:016x}"),
+        }
+    }
+
+    /// Whether a file that was `self` is now something else. Unknown on either
+    /// side is not a difference.
+    fn differs(&self, now: &Self) -> bool {
+        !matches!(self, Self::Unknown) && !matches!(now, Self::Unknown) && self != now
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -625,12 +747,16 @@ impl CheckpointStore {
         }
         earliest.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Before anything is written: a warning about files changed since
+        // their turn ended reads them, and after the restore it would be
+        // reading the rewind's own writes.
+        let warnings = warnings(&log, workspace, turn, undoing);
         Ok(Rewind {
             restored: earliest
                 .into_iter()
                 .map(|(file, state)| restore(&self.dir, workspace, &file, &state, dry_run))
                 .collect(),
-            warnings: warnings(&log, workspace, turn, undoing),
+            warnings,
         })
     }
 
@@ -881,6 +1007,9 @@ impl CheckpointStore {
             if turn.moved_git {
                 records.push(Record::MovedGit);
             }
+            if !turn.left.is_empty() {
+                records.push(Record::Left { files: turn.left });
+            }
         }
         for (turn, sha) in log.commits {
             if turn as usize <= keep {
@@ -939,10 +1068,10 @@ pub fn apply(
 /// What this rewind cannot put back, as complete sentences.
 ///
 /// Ordered the way the turns ran, because that is how the two per-turn
-/// warnings read as a sequence of events. The branch warning is one line for
-/// the whole rewind rather than one per turn: it is a fact about where the
-/// files are being written, not about any turn, and repeating it per turn
-/// would bury the two that are.
+/// warnings read as a sequence of events. The branch warning and the one about
+/// files changed since are one line each for the whole rewind rather than one
+/// per turn: each is a fact about where the files are being written, not about
+/// any turn, and repeating it per turn would bury the two that are.
 fn warnings(log: &ReadLog, workspace: &Path, first: u32, undoing: &[ReadTurn]) -> Vec<String> {
     let mut warnings = Vec::new();
 
@@ -994,7 +1123,94 @@ fn warnings(log: &ReadLog, workspace: &Path, first: u32, undoing: &[ReadTurn]) -
         });
     }
 
+    let edited = changed_since(workspace, undoing);
+    if !edited.is_empty() {
+        warnings.push(changed_since_warning(&edited));
+    }
+
     warnings
+}
+
+/// The files a rewind would write over a change nobody recorded: what's there
+/// now, or what the next turn found, isn't what the turn before it left.
+///
+/// A file the turn left that a hand edit has since changed, in the canvas or
+/// in any editor, isn't in the log at all. The rewind puts back the pre-image
+/// over it, and the edit is gone with nothing to bring it back. Checked for
+/// every turn being undone that left a mark, against the next undone turn to
+/// touch the same file or, for the last one, the disk. A turn written before
+/// marks existed has none, and says nothing.
+fn changed_since<'a>(workspace: &Path, undoing: &'a [ReadTurn]) -> Vec<&'a str> {
+    use std::collections::HashMap;
+
+    // Per turn, so a long run of turns over thousands of files is a lookup per
+    // file rather than a scan. Collected in order, so a later mark wins.
+    let left: Vec<HashMap<&str, &Mark>> = undoing
+        .iter()
+        .map(|turn| {
+            turn.left
+                .iter()
+                .map(|left| (left.path.as_str(), &left.mark))
+                .collect()
+        })
+        .collect();
+    let before: Vec<HashMap<&str, &State>> = undoing
+        .iter()
+        .map(|turn| {
+            turn.changes
+                .iter()
+                .map(|(path, state)| (path.as_str(), state))
+                .collect()
+        })
+        .collect();
+
+    let mut edited: Vec<&str> = Vec::new();
+    for (index, turn) in undoing.iter().enumerate() {
+        for (file, _) in &turn.changes {
+            let file = file.as_str();
+            let Some(mark) = left[index].get(file) else {
+                continue;
+            };
+            let next = before[index + 1..]
+                .iter()
+                .find_map(|later| later.get(file).copied());
+            let after = match next {
+                Some(state) => match Mark::of_state(state) {
+                    Some(mark) => mark,
+                    None => continue,
+                },
+                None => Mark::now(workspace, file),
+            };
+            if mark.differs(&after) && !edited.contains(&file) {
+                edited.push(file);
+            }
+        }
+    }
+    edited.sort_unstable();
+    edited
+}
+
+/// How many changed files a warning names before it counts the rest.
+const CHANGED_NAMED: usize = 5;
+
+fn changed_since_warning(files: &[&str]) -> String {
+    let named = if files.len() > CHANGED_NAMED {
+        let more = format!("{} more files", files.len() - CHANGED_NAMED + 1);
+        let mut shown: Vec<&str> = files[..CHANGED_NAMED - 1].to_vec();
+        shown.push(&more);
+        joined(&shown)
+    } else {
+        joined(files)
+    };
+    let (was, them, change) = match files.len() {
+        1 => ("was", "it", "that change"),
+        _ => ("were", "them", "those changes"),
+    };
+    format!(
+        "{named} {was} changed after the turn that wrote {them} ended: by hand, in the \
+         canvas or another editor, or by another program. Rewinding writes the older \
+         version over {change}, so copy {them} somewhere first if you want to keep {them}."
+    )
 }
 
 /// `a`, `a and b`, `a, b, and c` — for a warning that is read as a sentence.
@@ -1203,6 +1419,9 @@ struct ReadTurn<S = State> {
     branch: Option<String>,
     moved_git: bool,
     id: Option<String>,
+    /// What the turn left, in the order it was written down, so a later mark
+    /// for a path overrides an earlier one. See [`Record::Left`].
+    left: Vec<Left>,
 }
 
 /// A whole log as read back off disk.
@@ -1401,6 +1620,7 @@ fn read_log<S: Preimage>(path: &Path) -> Result<ReadLog<S>, String> {
                 branch,
                 moved_git: false,
                 id,
+                left: Vec::new(),
             }),
             // Written some other way than `append` writes it, so not caught by
             // its first bytes above. The same rule applies.
@@ -1414,6 +1634,11 @@ fn read_log<S: Preimage>(path: &Path) -> Result<ReadLog<S>, String> {
             Ok(Record::MovedGit) => {
                 if let Some(turn) = turns.last_mut() {
                     turn.moved_git = true;
+                }
+            }
+            Ok(Record::Left { files }) => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.left.extend(files);
                 }
             }
             // Position-independent, so it is collected wherever it lands and
@@ -1452,6 +1677,12 @@ struct TurnState {
     /// Paths already captured this turn. The first capture is the pre-image;
     /// later ones would record what an earlier call in the same turn wrote.
     seen: HashSet<PathBuf>,
+    /// Paths this recorder was asked about, whether or not it took their
+    /// pre-image: what [`TurnRecorder::record_left`] marks. Not `seen`, which a
+    /// turn carried on by [`CheckpointStore::begin_turn_under`] starts with
+    /// every path the turn recorded earlier. Marking those again would take a
+    /// hand edit made since as what the turn left, and hide it.
+    touched: HashSet<PathBuf>,
     opened: bool,
     /// Set after a write fails, so one broken log does not narrate every call.
     disabled: bool,
@@ -1548,6 +1779,42 @@ impl TurnRecorder {
         }
     }
 
+    /// Writes down what each file this turn recorded holds now, as the turn
+    /// ends. See [`Record::Left`].
+    ///
+    /// Called by the agent loop once a turn's background work has stopped,
+    /// and again by anything that carries a turn on afterwards. A turn that
+    /// recorded nothing writes nothing. Under the turn's lock, so the record
+    /// lands after the last pre-image the turn took and before any it takes
+    /// next.
+    pub async fn record_left(&self) {
+        let Some(log) = self.path.clone() else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if state.disabled || !state.opened || state.touched.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = state.touched.iter().cloned().collect();
+        let workspace = self.workspace.clone();
+        let landed = tokio::task::spawn_blocking(move || {
+            let mut files: Vec<Left> = paths
+                .iter()
+                .map(|path| Left {
+                    path: crate::path_guard::display(&workspace, path),
+                    mark: Mark::of(path),
+                })
+                .collect();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            append(&log, &Record::Left { files })
+        })
+        .await
+        .unwrap_or(false);
+        if !landed {
+            state.disabled = true;
+        }
+    }
+
     /// Records what `path` holds right now, the first time this turn asks.
     ///
     /// For a tool that named the file before touching it, which is the only
@@ -1593,7 +1860,10 @@ impl TurnRecorder {
         }
         let fresh: Vec<(String, Taken)> = held
             .into_iter()
-            .filter(|(path, _)| state.seen.insert(path.clone()))
+            .filter(|(path, _)| {
+                state.touched.insert(path.clone());
+                state.seen.insert(path.clone())
+            })
             .map(|(path, before)| (crate::path_guard::display(&self.workspace, &path), before))
             .collect();
         if fresh.is_empty() {
@@ -1712,6 +1982,7 @@ impl TurnRecorder {
         };
 
         let mut state = self.state.lock().await;
+        state.touched.insert(path.to_path_buf());
         if state.disabled || !state.seen.insert(path.to_path_buf()) {
             return;
         }
@@ -2115,6 +2386,144 @@ mod tests {
         f.turn("edit it", "after\n").await;
 
         assert!(f.rewind_plan(1).warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_edited_after_its_turn_ended_is_named_before_the_rewind() {
+        // The canvas, or any editor, writes nothing to the log. Without the
+        // turn's mark the rewind would put the pre-image over this edit
+        // without a word.
+        let f = Fixture::new();
+        f.turn("edit it", "the turn's version\n")
+            .await
+            .record_left()
+            .await;
+        std::fs::write(f.path("a.txt"), "typed in the canvas\n").unwrap();
+
+        let warnings = f.rewind_plan(1).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("a.txt was changed after"),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_left_as_its_turn_left_it_is_not_warned_about() {
+        // A real rewind as well as a plan: the check reads the files, and
+        // made after the restore it would be reading the rewind's own writes.
+        let f = Fixture::new();
+        f.turn("edit it", "the turn's version\n")
+            .await
+            .record_left()
+            .await;
+
+        assert!(f.rewind_plan(1).warnings.is_empty());
+        let done = f.store.rewind("s1", &f.root, 1, false).unwrap();
+        assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_file_deleted_after_its_turn_ended_is_named_and_still_restored() {
+        let f = Fixture::new();
+        std::fs::write(f.path("a.txt"), "before\n").unwrap();
+        f.turn("edit it", "after\n").await.record_left().await;
+        std::fs::remove_file(f.path("a.txt")).unwrap();
+
+        let warnings = f.rewind_plan(1).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("a.txt was changed"), "{warnings:?}");
+        f.store.rewind("s1", &f.root, 1, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(f.path("a.txt")).unwrap(),
+            "before\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_between_two_turns_is_named_when_both_are_undone() {
+        // The second turn's pre-image is what was there when it started, so
+        // an edit made in between is that pre-image, and gone once the first
+        // turn's older one is put back.
+        let f = Fixture::new();
+        f.turn("first", "one\n").await.record_left().await;
+        std::fs::write(f.path("a.txt"), "typed in between\n").unwrap();
+        f.turn("second", "two\n").await.record_left().await;
+
+        let warnings = f.rewind_plan(1).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("a.txt"), "{warnings:?}");
+        // Undoing only the second turn writes back exactly that edit.
+        assert!(f.rewind_plan(2).warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_no_mark_says_nothing_about_edits() {
+        // Every log written before marks existed: there's no telling what the
+        // turn left, so nothing is claimed.
+        let f = Fixture::new();
+        f.turn("edit it", "after\n").await;
+        std::fs::write(f.path("a.txt"), "typed\n").unwrap();
+
+        assert!(f.rewind_plan(1).warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_turn_carried_on_marks_what_it_wrote_and_not_an_earlier_edit() {
+        let f = Fixture::new();
+        std::fs::write(f.path("b.txt"), "before the apply").unwrap();
+        let turn = f.store.begin_turn("s1", &f.root, "edit a");
+        turn.name("t1").await;
+        turn.capture(&f.path("a.txt")).await;
+        std::fs::write(f.path("a.txt"), "the turn's edit").unwrap();
+        turn.record_left().await;
+        std::fs::write(f.path("a.txt"), "typed by hand").unwrap();
+
+        // Applied afterwards and filed under the same turn. It writes b.txt
+        // only, so a.txt's mark is still the turn's, and the hand edit shows.
+        let later = f.store.begin_turn_under("s1", &f.root, "applied", "t1");
+        later.capture(&f.path("b.txt")).await;
+        std::fs::write(f.path("b.txt"), "applied").unwrap();
+        later.record_left().await;
+
+        let warnings = f.rewind_plan(1).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("a.txt was"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_large_file_is_marked_by_length_and_time_not_read() {
+        let f = Fixture::new();
+        let big = "x".repeat(crate::sweep::MAX_FILE_BYTES as usize + 1);
+        f.turn("write a big file", &big).await.record_left().await;
+        let log = std::fs::read_to_string(f.log("s1")).unwrap();
+        assert!(log.contains(r#""mark":"stamp""#));
+        assert!(f.rewind_plan(1).warnings.is_empty());
+
+        std::fs::write(f.path("a.txt"), format!("{big}y")).unwrap();
+        assert_eq!(f.rewind_plan(1).warnings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fork_carries_the_marks_with_its_pre_images() {
+        let f = Fixture::new();
+        f.turn("first", "one").await.record_left().await;
+        f.store.copy_prefix("s1", "fork", 1, &f.root).unwrap();
+        std::fs::write(f.path("a.txt"), "typed").unwrap();
+
+        let plan = f.store.rewind("fork", &f.root, 1, true).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn a_long_list_of_changed_files_is_counted_past_the_first_few() {
+        let files = ["a", "b", "c", "d", "e", "f", "g"];
+        let warning = changed_since_warning(&files);
+        assert!(
+            warning.starts_with("a, b, c, d, and 3 more files were changed"),
+            "{warning}"
+        );
+        assert!(changed_since_warning(&["a", "b"]).starts_with("a and b were"));
     }
 
     #[tokio::test]

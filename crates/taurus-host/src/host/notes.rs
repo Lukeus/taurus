@@ -110,6 +110,13 @@ impl Host {
         off_runtime_or_default(move || notebook::list(Some(&workspace))).await
     }
 
+    /// Every note and sketch that mentions `query`, by name, prose or diagram.
+    /// See [`notebook::search`].
+    pub async fn search_pages(&self, query: &str) -> Vec<notebook::PageHit> {
+        let (workspace, query) = (self.workspace().await, query.to_string());
+        off_runtime_or_default(move || notebook::search(Some(&workspace), &query)).await
+    }
+
     pub async fn read_page(
         &self,
         scope: Scope,
@@ -262,6 +269,20 @@ impl Host {
         })
         .await
         .map_err(|e| format!("reading the file failed: {e}"))?
+    }
+
+    /// Where a path the canvas opens is on disk, resolved and guarded as
+    /// [`Self::open_document`] resolves it, so a watch on it is a watch on the
+    /// file the editor shows. It need not exist yet.
+    pub async fn document_path(&self, path: &str) -> Result<std::path::PathBuf, String> {
+        let workspace = self.workspace().await;
+        let path = path.to_string();
+        off_runtime("finding the file", move || {
+            let also = crate::library::editable_roots();
+            taurus_tools::path_guard::resolve_within(&workspace, &also, &path)
+                .map_err(|e| e.to_string())
+        })
+        .await
     }
 
     /// Writes what the editor holds, unless the file moved since it was read.

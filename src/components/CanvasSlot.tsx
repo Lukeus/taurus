@@ -34,6 +34,9 @@ export type TabMark = {
   trouble: "conflict" | "gone" | null;
 };
 
+/** Names each watch this page asks the host for. See `api.watchDocument`. */
+let watches = 0;
+
 type Written = "written" | "stale" | "failed";
 const nameOf = (path: string) => path.split("/").pop() ?? path;
 
@@ -155,6 +158,8 @@ export function CanvasSlot({
   live.current = { doc, typed, conflict };
   const workspaceNow = useRef(workspace);
   workspaceNow.current = workspace;
+  const pathNow = useRef(path);
+  pathNow.current = path;
   const unasked = useRef({ restored, onClose });
   unasked.current = { restored, onClose };
   /**
@@ -356,6 +361,24 @@ export function CanvasSlot({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path, workspace]);
 
+  /*
+   * Has the host watch the file for as long as it's open here, so a change
+   * nothing else reports, a build watcher or a sync client writing it while the
+   * window stays in front, still gets looked at. What's done about one is the
+   * look below, for every reason alike.
+   *
+   * The letting go waits for the asking. Sent straight away, it could reach
+   * the host first, find nothing to let go of, and leave the watch held after.
+   */
+  useEffect(() => {
+    watches += 1;
+    const id = String(watches);
+    const held = api.watchDocument(id, path).catch(() => {});
+    return () => {
+      void held.then(() => api.unwatchDocument(id)).catch(() => {});
+    };
+  }, [path, workspace]);
+
   useEffect(() => {
     if (!flushRef) return;
     flushRef.current = async () => {
@@ -460,10 +483,13 @@ export function CanvasSlot({
    * Looks again when the file comes back into view: the tab brought to the front,
    * or the window brought back. A tab can sit behind another for hours. And when
    * a command in the dock finishes, since a `git checkout` there changes the file
-   * with the window in focus the whole time.
+   * with the window in focus the whole time. And when the host's watch says the
+   * file changed, which covers whatever else wrote it.
    *
    * Skipped while a save is out, whose own write would read as somebody else's.
-   * An unchanged fingerprint means nothing moved, whatever the buffer holds.
+   * An unchanged fingerprint means nothing moved, whatever the buffer holds, and
+   * that is also what makes the watch's report of this editor's own save a
+   * no-op: the save brought back the fingerprint the look then finds.
    */
   const firstShow = useRef(true);
   useEffect(() => {
@@ -502,9 +528,15 @@ export function CanvasSlot({
     // And when a command in the dock finishes, which changes files without the
     // window ever losing focus.
     window.addEventListener(COMMAND_ENDED, look);
+    // Only while showing, like the rest: a tab behind another looks when it's
+    // brought forward, which is soon enough for a file nobody is reading.
+    const off = api.onDocumentChanged((changed) => {
+      if (changed === pathNow.current) look();
+    });
     return () => {
       window.removeEventListener("focus", look);
       window.removeEventListener(COMMAND_ENDED, look);
+      void off.then((unlisten) => unlisten());
     };
     // Reads everything through refs, like `leave`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
