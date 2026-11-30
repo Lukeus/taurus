@@ -1190,6 +1190,12 @@ Find works in a note exactly as it does in [a canvas file](#finding-in-a-file):
 Pressing it in **Read** switches you to **Write**, since the box searches the
 source.
 
+The search box over the list finds a note by its name, its text, or its
+diagrams: a `mermaid` block's source and the words on an embedded sketch. A
+sketch is found by the words on it. Names narrow the list on every key, and
+the files are read once typing pauses, with the line each was found on shown
+under its name.
+
 A **sketch** is an Excalidraw drawing: a `.excalidraw` file in the same
 notebook, under the same rules, opened full-pane in the editor. A note draws
 one in Read with a Markdown image line, `![caption](<Name.excalidraw>)`. That's

@@ -110,6 +110,13 @@ impl Host {
         off_runtime_or_default(move || notebook::list(Some(&workspace))).await
     }
 
+    /// Every note and sketch that mentions `query`, by name, prose or diagram.
+    /// See [`notebook::search`].
+    pub async fn search_pages(&self, query: &str) -> Vec<notebook::PageHit> {
+        let (workspace, query) = (self.workspace().await, query.to_string());
+        off_runtime_or_default(move || notebook::search(Some(&workspace), &query)).await
+    }
+
     pub async fn read_page(
         &self,
         scope: Scope,

@@ -2236,6 +2236,20 @@ capped, and read into the next conversation's prompt before you say anything.
 Notes are written by you, any length, and reach the model only when you ask
 about one.
 
+### Finding a note
+
+The box at the top of the list narrows both notebooks as you type. A name
+that has your words in it stays from the first key. After a pause, the files
+are read too, and a note whose text has them joins the list with the line
+they were found on under its name. The text includes its diagrams: what's
+written in a `mermaid` block, and the words on a sketch the note embeds. A
+sketch is found by the words written on it. The list keeps its order, newest
+first, and Esc empties the box.
+
+The files are read from disk each time, so a note you're typing in is found
+by what it said when it last saved. The code index and transcript search
+don't look in notes.
+
 ### Writing
 
 **Write** is the Markdown, **Read** is how it renders, and **Split** puts the

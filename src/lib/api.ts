@@ -94,8 +94,10 @@ import type { McpValue } from "../bindings/McpValue";
 import type { Message } from "../bindings/Message";
 import type { MessageKind } from "../bindings/MessageKind";
 import type { ModelInfo } from "../bindings/ModelInfo";
+import type { FoundIn } from "../bindings/FoundIn";
 import type { Note } from "../bindings/Note";
 import type { Page } from "../bindings/Page";
+import type { PageHit } from "../bindings/PageHit";
 import type { PageKind } from "../bindings/PageKind";
 import type { PageRef } from "../bindings/PageRef";
 import type { PageSaved } from "../bindings/PageSaved";
@@ -305,8 +307,10 @@ export type {
   ModelRoute,
   ModelRoutes,
   ModelSpend,
+  FoundIn,
   Note,
   Page,
+  PageHit,
   PageKind,
   PageRef,
   PageSaved,
@@ -1547,6 +1551,14 @@ export const saveDocument = (path: string, text: string, fingerprint: string) =>
  * a remembered copy is wrong the moment anything else writes the file.
  */
 export const listPages = () => invoke<PageRef[]>("list_pages");
+
+/**
+ * The notes and sketches that mention `query` — in the name, the prose, a
+ * `mermaid` block, or the words on a sketch — each with the line it was found
+ * on. Read off disk per call, so it is asked once typing pauses, as
+ * `searchSessions` is.
+ */
+export const searchPages = (query: string) => invoke<PageHit[]>("search_pages", { query });
 
 /** One note, as it is on disk right now. */
 /**

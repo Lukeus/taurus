@@ -24,6 +24,19 @@ pub async fn list_pages(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<PageRe
     Ok(state.host.notebook().await)
 }
 
+/// The notes and sketches that mention `query`, for the Notes pane's search
+/// box, with the line each was found on.
+///
+/// The list itself still carries no text: this reads the files when asked, and
+/// answers with where the words are rather than with the notes.
+#[tauri::command]
+pub async fn search_pages(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+) -> CmdResult<Vec<PageHit>> {
+    Ok(state.host.search_pages(&query).await)
+}
+
 /// The sketch editor's library, as `~/.taurus/sketch-library.excalidrawlib`
 /// holds it, or `None` before a shape has been added. See
 /// `Host::sketch_library`.
