@@ -987,11 +987,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   beside **Edit**, and **Fork here** on a turn in the Changes panel, start a
   new conversation from before the question, with it back in the composer, and
   keep the original whole. See [Forking a turn](safety.md#forking-a-turn).
-- `backlog` **`taurus fork --at` reaches only turns that changed files.** It numbers
-  turns the way `taurus rewind` does, and a turn that only read or answered
-  isn't among them. The desktop's **Edit in a fork** reaches any question.
-  The CLI would need a way to name a question that has no number anywhere
-  else, and the lists it already prints don't show one.
 - `limit` **A conversation recorded before turns had ids can't be forked.** Its
   checkpoints can't be matched to its transcript, so there's no telling where
   to cut the copy. `taurus fork` says so, and `taurus rewind` still works on

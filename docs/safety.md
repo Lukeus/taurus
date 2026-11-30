@@ -1128,13 +1128,27 @@ often what you want is to try a turn again, a different way or on a different
 model, and still have the first attempt to go back to. That's a fork:
 
 ```bash
-taurus fork                                # turns you can fork before
-taurus fork --at last --dry-run            # what it would put back
-taurus fork --at 3                         # a new conversation from before turn 3
-taurus fork --at 3 --resend -m qwen3.6:27b # and ask turn 3 again, on another model
-taurus fork --at 3 --ask "Do it without a new dependency"   # or ask something else
+taurus fork                                # questions you can fork before
+taurus fork --question last --dry-run      # what it would put back
+taurus fork --question 5                   # a new conversation from before question 5
+taurus fork --question 5 --resend -m qwen3.6:27b   # and ask it again, on another model
+taurus fork --question 5 --ask "Do it without a new dependency"   # or ask something else
+taurus fork --at 3                         # before turn 3, as `taurus rewind` counts
 taurus fork --switch --id <ID>             # put that conversation's files back
 ```
+
+`--question` counts what you asked, from 1, whether it changed files or not:
+the questions the transcript shows with **Edit in a fork** beside them, not
+the tool results, continue prompts and delegate reports that also sit on your
+side of it. The listing gives each one's number and first line, and for a
+question that changed files, its turn number as well. That's the number
+`taurus rewind` and `--at` use, which count only turns that changed files, so
+`--at 3` is still the turn it always was. A fork before a question that
+changed nothing puts the files back the way **Edit in a fork** does: to before
+the next turn that changed something, which is how they were when you asked
+it. When nothing from that question on changed a file, they stay as they are,
+and the original is still set aside, so there's one branch with the workspace
+and the other a `--switch` away.
 
 In the desktop app it's **Fork here**, beside **Rewind to before this** on
 each turn in the **Changes** panel. The new conversation opens with that
@@ -1147,7 +1161,8 @@ starts over from just before that question, with the question in the box to
 change, and the original is kept whole. It works on any question, including
 one that only read or answered, which the **Changes** panel doesn't list. For
 one of those, the files go back to before the next turn that changed
-something, which is the state they were in when you asked it.
+something, which is the state they were in when you asked it. On the command
+line it's `taurus fork --question N`.
 
 From a review, it's **Fork with this** on a finding (see
 [Reading it back to somebody who didn't write it](#reading-it-back-to-somebody-who-did-not-write-it)).

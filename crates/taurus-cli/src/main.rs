@@ -152,7 +152,8 @@ enum Command {
     /// Start a new conversation from before a turn, keeping the original; or
     /// put a conversation's files back after a fork took the workspace.
     ///
-    /// With no `--at` or `--switch`, lists the turns there are to fork before.
+    /// With no `--question`, `--at` or `--switch`, lists the questions there
+    /// are to fork before.
     Fork {
         #[command(flatten)]
         session: SessionArgs,
@@ -162,21 +163,44 @@ enum Command {
         #[arg(long, value_name = "ID")]
         id: Option<String>,
 
-        /// Fork before this turn: the new conversation has everything up to
-        /// it, and the files go back to how they were then. `last` forks
-        /// before the most recent turn.
-        #[arg(long, value_name = "TURN|last", conflicts_with = "switch")]
+        /// Fork before this question, counted from 1 over what you asked,
+        /// whether it changed files or not. The files go back to how they
+        /// were before it, or stay as they are when nothing from it on changed
+        /// any. `last` forks before the most recent question.
+        #[arg(
+            long,
+            value_name = "N|last",
+            group = "point",
+            conflicts_with_all = ["switch", "compare"]
+        )]
+        question: Option<String>,
+
+        /// Fork before this turn, numbered as `taurus rewind` numbers them:
+        /// only turns that changed files. The new conversation has everything
+        /// up to it, and the files go back to how they were then. `last`
+        /// forks before the most recent turn.
+        #[arg(
+            long,
+            value_name = "TURN|last",
+            group = "point",
+            conflicts_with = "switch"
+        )]
         at: Option<String>,
 
         /// Ask the forked turn's question again in the new conversation, on
         /// `--provider` and `--model` if given.
-        #[arg(long, requires = "at")]
+        #[arg(long, requires = "point")]
         resend: bool,
 
         /// Ask this in the new conversation instead of the forked turn's
         /// question: the same request worded differently, or with what a
         /// review of the first attempt found. Implies `--resend`.
-        #[arg(long, value_name = "TEXT", requires = "at", conflicts_with = "resend")]
+        #[arg(
+            long,
+            value_name = "TEXT",
+            requires = "point",
+            conflicts_with = "resend"
+        )]
         ask: Option<String>,
 
         /// What the resent turn may do without asking, as for `taurus run`.
@@ -562,6 +586,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Fork {
             session,
             id,
+            question,
             at,
             resend,
             ask,
@@ -571,18 +596,14 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             dry_run,
         } => {
             let runtime = build_host(&session, Policy::from(&policy), servers).await?;
-            let action = match (&at, switch) {
-                (Some(turn), _) => fork_cmd::Action::At {
-                    turn,
-                    resend,
-                    ask: ask.as_deref(),
-                },
-                (None, true) => fork_cmd::Action::Switch,
-                (None, false) if compare.is_some() => fork_cmd::Action::Compare {
-                    other: compare.as_deref().expect("checked just above"),
-                },
-                (None, false) => fork_cmd::Action::List,
-            };
+            let action = fork_cmd::Action::from_flags(
+                question.as_deref(),
+                at.as_deref(),
+                resend,
+                ask.as_deref(),
+                switch,
+                compare.as_deref(),
+            );
             let (code, again) =
                 fork_cmd::run(&runtime.host, id.as_deref(), action, dry_run).await?;
             match again {

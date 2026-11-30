@@ -902,6 +902,55 @@ mod tests {
         assert_eq!(world.store.away(&id).unwrap(), Some(original));
     }
 
+    /// What `taurus fork --question` does with a conversation that only read
+    /// and answered: a question has no checkpoint, and nothing does.
+    #[tokio::test]
+    async fn a_question_in_a_conversation_that_changed_no_files_can_be_forked() {
+        let world = World::new();
+        world.write("a.txt", "mine");
+        let mut talk = Talk::start(&world);
+        talk.turn(&world, "t1", "what's in a?", &[]).await;
+        talk.turn(&world, "t2", "and why?", &[]).await;
+        let original = talk.session.id.clone();
+        assert!(world.store.turns(&original).unwrap().is_empty());
+
+        let asked = sessions::questions(&original).unwrap();
+        assert_eq!(asked.len(), 2);
+        let second = &asked[1];
+        assert_eq!((second.number, second.asked.as_str()), (2, "and why?"));
+
+        // A dry run says the same and makes nothing.
+        let dry = fork_before(&world.store, &world.ws, &original, &second.turn, true).unwrap();
+        assert_eq!(dry.id, None);
+        assert!(dry.restored.is_empty(), "{:?}", dry.restored);
+
+        let forked = fork_before(&world.store, &world.ws, &original, &second.turn, false).unwrap();
+        let id = forked.id.clone().unwrap();
+        assert_eq!(forked.prompt, "and why?");
+        assert_eq!((forked.turn, forked.read_only), (1, true));
+        assert!(forked.restored.is_empty(), "{:?}", forked.restored);
+        assert_eq!(
+            world.read("a.txt").as_deref(),
+            Some("mine"),
+            "nothing changed a file, so nothing is written"
+        );
+
+        let said: Vec<String> = sessions::load(&id)
+            .unwrap()
+            .session
+            .messages
+            .iter()
+            .map(|m| m.text())
+            .collect();
+        assert_eq!(said, ["what's in a?", "done"]);
+        assert_eq!(sessions::questions(&id).unwrap().len(), 1);
+        // Still one branch with the workspace, and the other a switch away.
+        assert_eq!(world.store.away(&original).unwrap(), Some(id.clone()));
+        switch(&world.store, &world.ws, &original, false).unwrap();
+        assert_eq!(world.read("a.txt").as_deref(), Some("mine"));
+        assert_eq!(world.store.away(&id).unwrap(), Some(original));
+    }
+
     #[tokio::test]
     async fn a_fork_inside_a_continued_turn_cuts_both_logs_where_the_request_began() {
         let world = World::new();

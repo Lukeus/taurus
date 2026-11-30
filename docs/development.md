@@ -591,6 +591,12 @@ taurus fork -w $W --at last --ask "Rewrite plan.txt as two lines: alpha, then ga
 # The two side by side, without switching: gamma against beta, and plan.txt
 # still gamma afterwards.
 taurus fork -w $W --id <the fork> --compare <the original>
+# A question that only read forks too, by its number among the questions:
+# the listing shows it with no turn number, and the fork leaves plan.txt as
+# it is, since nothing from that question on changed it.
+taurus run -w $W -m ornith-1.5:9b --resume -q "What does plan.txt say?"
+taurus fork -w $W                    # the newest question has no turn number
+taurus fork -w $W --question last
 
 # The terminal dock's shell integration: your own shell, started with your
 # real startup files and Taurus's hooks, two commands run in it, and a model

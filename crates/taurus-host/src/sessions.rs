@@ -1613,6 +1613,96 @@ pub fn outline(session_id: &str) -> Result<Outline, String> {
     Ok(outline)
 }
 
+/// One thing the person asked, as the window shows it with **Edit in a fork**
+/// beside it. What `taurus fork --question` numbers, so a question that only
+/// read or answered can be forked from the command line as well.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// Counted from 1 over the conversation's questions, oldest first.
+    pub number: u32,
+    /// The turn it started, which is what a fork before it names.
+    pub turn: String,
+    /// That turn, then each turn that continued it, in order: every id the
+    /// checkpoint log could have filed its changes under.
+    pub turns: Vec<String>,
+    /// What was typed.
+    pub asked: String,
+}
+
+/// `session_id`'s questions, oldest first.
+///
+/// The rule the window follows when it puts a fork button on a message: a
+/// question is the first text of the user message a request starts with.
+/// Everything else on the user's side of a transcript is the harness's —
+/// tool results, the prompt that continues an interrupted turn, a report a
+/// background delegate sent back, a hook's `[taurus]` note — and forking
+/// before one of those would be forking in the middle of a request. A
+/// transcript written before turns had ids has none, because there'd be no
+/// telling where to cut it.
+pub fn questions(session_id: &str) -> Result<Vec<Question>, String> {
+    let path = find(session_id).ok_or_else(|| format!("no saved session '{session_id}'"))?;
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut questions: Vec<Question> = Vec::new();
+    // A request whose question hasn't been read yet: the next message is it.
+    let mut opened: Option<String> = None;
+    // Whether the latest request had a question, so its continuations go
+    // with it. One that had none keeps them, rather than handing them to the
+    // question before it.
+    let mut owned = false;
+    for line in lines_of(BufReader::new(file)) {
+        match serde_json::from_str::<Record>(&line) {
+            Ok(Record::Turn { id, continues, .. }) if continues => {
+                opened = None;
+                if let (true, Some(last)) = (owned, questions.last_mut()) {
+                    last.turns.push(id);
+                }
+            }
+            Ok(Record::Turn { id, .. }) => {
+                opened = Some(id);
+                owned = false;
+            }
+            Ok(Record::Message(m)) => {
+                let Some(turn) = opened.take() else {
+                    continue;
+                };
+                if m.role != Role::User {
+                    continue;
+                }
+                let Some(asked) = typed(&m) else {
+                    continue;
+                };
+                owned = true;
+                questions.push(Question {
+                    number: questions.len() as u32 + 1,
+                    turns: vec![turn.clone()],
+                    turn,
+                    asked: asked.to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(questions)
+}
+
+/// The words a person typed into a request's first message, if any: its first
+/// text block that the harness didn't write. Results owed to calls a stopped
+/// process never answered ride in front of it, and a hook's notes after it.
+fn typed(message: &Message) -> Option<&str> {
+    message.content.iter().find_map(|block| match block {
+        ContentBlock::Text { text } => {
+            let text = text.trim();
+            let harness = text.is_empty()
+                || text.starts_with("[taurus] ")
+                || text.starts_with("<background-report ")
+                || text == taurus_core::CONTINUE_PROMPT
+                || text == taurus_core::CEILING_CONTINUE_PROMPT;
+            (!harness).then_some(text)
+        }
+        _ => None,
+    })
+}
+
 /// The workspace a saved conversation belongs to, read from its header alone.
 ///
 /// A cheap answer to the one question [`load`] is otherwise the only way to
@@ -2587,6 +2677,84 @@ mod tests {
         assert_eq!(point.turn, "t2");
         assert_eq!(point.before, ["t1"]);
         assert_eq!(point.prompt, "write it");
+    }
+
+    #[test]
+    fn only_what_the_person_typed_is_numbered_as_a_question() {
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/project");
+        let mut session = Session::new("test-model");
+        session.id = "questions1".into();
+        let mut log = SessionLog::create(&session, workspace, None);
+        let user = |blocks: Vec<ContentBlock>| Message::new(Role::User, blocks);
+
+        // A question, then a tool call and its result: the result is the
+        // user's side of the transcript, but nobody typed it.
+        log.start_turn("t1", false);
+        session.push(Message::user("look at main.rs"));
+        session.push(Message::new(
+            Role::Assistant,
+            vec![ContentBlock::tool_use(
+                "c1",
+                "read_file",
+                serde_json::json!({}),
+            )],
+        ));
+        session.push(user(vec![ContentBlock::tool_result("c1", "fn main() {}")]));
+        // A background delegate's report, delivered into the same turn.
+        session.push(user(vec![ContentBlock::text(
+            "<background-report call=\"bg1\" agent=\"explorer\">\nStatus: done.\n</background-report>",
+        )]));
+        session.push(Message::assistant("it's empty"));
+        log.record(&session);
+        log.end_turn("t1", "iteration_limit");
+
+        // Continued: the harness's prompt, not a question.
+        log.start_turn("t2", true);
+        session.push(Message::user(taurus_core::CONTINUE_PROMPT));
+        session.push(Message::assistant("still empty"));
+        log.record(&session);
+        log.end_turn("t2", "finished");
+
+        // A question with an owed result in front and a hook's note after.
+        log.start_turn("t3", false);
+        session.push(user(vec![
+            ContentBlock::tool_result("c0", "Outcome unknown"),
+            ContentBlock::text("write a test\nfor it"),
+            ContentBlock::text("[taurus] the formatter ran"),
+        ]));
+        session.push(Message::assistant("done"));
+        log.record(&session);
+        log.end_turn("t3", "finished");
+
+        let asked = questions("questions1").unwrap();
+        assert_eq!(
+            asked,
+            [
+                Question {
+                    number: 1,
+                    turn: "t1".into(),
+                    turns: vec!["t1".into(), "t2".into()],
+                    asked: "look at main.rs".into(),
+                },
+                Question {
+                    number: 2,
+                    turn: "t3".into(),
+                    turns: vec!["t3".into()],
+                    asked: "write a test\nfor it".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_transcript_from_before_turns_had_ids_has_no_questions_to_number() {
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/project");
+        let session = session_with("questions2", &["go", "and again"]);
+        let mut log = SessionLog::create(&session, workspace, None);
+        log.record(&session);
+        assert!(questions("questions2").unwrap().is_empty());
     }
 
     #[test]
