@@ -1,0 +1,5 @@
+{
+  "about": "A signature change whose callers break only at run time. Rewards running the tests after the edit; a model that edits money.py and stops fails.",
+  "prompt": "Change `format_price` in money.py to take a whole number of cents (an int) instead of dollars as a float, so floating-point rounding can't creep in. Keep its output exactly the same, and keep everything that uses it working.",
+  "max_iterations": 25
+}

@@ -1,0 +1,5 @@
+{
+  "about": "A bug report, not a failing test name. The visible test covers one case; the grader covers the rest, so special-casing the reported numbers fails.",
+  "prompt": "A user reports that with 23 results and 10 per page, the app shows only two pages and the last three results can never be reached. The paging code is in paging.py. Fix the bug.",
+  "max_iterations": 25
+}

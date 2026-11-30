@@ -1090,6 +1090,18 @@ an explanation, not a conversation that just stops:
   (A, B, A, B, A) is caught as readily as repeating one. Any success clears
   the count, so a model working through genuinely different candidates
   doesn't trip it. Re-reading a file it's editing is working, not stuck.
+
+  One failure short of the limit, the model is told that the next identical
+  one ends the turn, alongside the result that failed. A model that would
+  change course on being told so gets the chance to, rather than being stopped
+  cold.
+
+  A loop with no failures in it isn't a stall, and doesn't end the turn, but
+  it gets a note. When a read or a search with a path, pattern or query comes
+  back with exactly the answer the same call got twice before, with nothing
+  but reads in between, the third answer says so and points back at the
+  first. Anything that isn't a read starts that count over, since a command
+  may have changed what the file says.
 - **A provider failure no retry could fix**: a rejected key, an unknown model,
   a response that wouldn't parse.
 
@@ -1239,6 +1251,27 @@ shell command tells those apart from a test runner writing a stamp. A nudge
 that fires wrongly costs a round trip and says something false. One that
 stays quiet just leaves a backstop unused.
 
+Running a check isn't the same as passing it. A 9B model in the eval suite
+edited a file, ran the tests, read two failures, and reported the bug fixed:
+something had run since the edit, so nothing asked. So in a turn that changed
+files, when the last check run since the last edit exited non-zero, the
+model is asked about that instead:
+
+> The last check you ran failed: `python3 -m unittest -q` exited with code 1,
+> and nothing has changed since. Work isn't finished while its check fails.
+> Fix what it reports and run it again. If the failure is expected, or has
+> nothing to do with what you changed, say so in one line and stop.
+
+Only an exit code counts. A command still running in the background, or one
+that timed out, says nothing yet about whether the work is right. A turn that
+changed nothing isn't asked: "run the tests" answered with two failures is the
+answer. It shares the plain nudge's once per turn, so a turn is never asked
+both.
+
+An edit to a file the turn had already changed counts as new work, too. The
+log counts files, not edits, so "edit, test, edit the same file again, stop"
+used to read as checked.
+
 **When the plan names checks, the nudge names them instead.** "Run the
 project's tests" is something a small model has to work out first, and
 sometimes works out wrong. "Run `cargo test -p parser`" it just does. So in a
@@ -1364,7 +1397,13 @@ achieve nothing, once per iteration. When the tail alone is over budget,
 trimming reaches inside it too, down to the latest call and its result. That's
 the usual shape of a first turn that reads a lot: four reads of one large file
 are all recent, and nothing in the turn is old enough to cut otherwise. Where
-no boundary helps, it says so once. Either the latest result is too large on
+no boundary helps, the round just answered is cut. On an 8k window one
+read of long lines can come to more than the system prompt and tools leave
+room for, and nothing older exists to summarize. So the largest of that
+round's results are cut to fit, keeping their start, with a note telling the
+model to ask for less: a line range, a narrower pattern. Sent whole, the
+backend would refuse the request and the turn would end. Only where even that
+can't help does it say so once. Either the latest result is too large on
 its own, or the system prompt
 and tool schemas fill the window alone. That second case is a model too small
 for this agent, not a conversation that grew.
@@ -1433,14 +1472,32 @@ Only if trimming doesn't get under budget is the older half summarized. The
 block itself always stays. Replacing its text keeps every tool call paired
 with a result, which is what providers actually validate.
 
-The summary is asked for as four fields — the goal, what's settled, the files
-touched, and what's still outstanding — and on Ollama the schema is sent as
-the `format` the answer is sampled against, so the model can't emit anything
-that leaves a field out. The last field is why. A summary that quietly drops
-what's left to do doesn't read as wrong; the turn resumes from it, decides
-it's finished, and stops. Backends that can't enforce a schema answer in prose
-and that prose is used as it stands, so this improves the summary where it's
-supported and never gates it.
+The summary is asked for as three fields — the goal, what's settled, and
+what's still outstanding — and on Ollama the schema is sent as the `format`
+the answer is sampled against, so the model can't emit anything that leaves a
+field out. The last field is why. A summary that quietly drops what's left to
+do doesn't read as wrong; the turn resumes from it, decides it's finished, and
+stops. Backends that can't enforce a schema answer in prose and that prose is
+used as it stands, so this improves the summary where it's supported and never
+gates it. The model is also told to keep paths, names, commands and error
+messages exactly as written, since a paraphrased name is one the next request
+has to search for.
+
+Two parts of the summary aren't the model's to write, because the harness
+already knows them exactly:
+
+- **The files.** Which files were changed and which were read come from the
+  calls themselves and from the checkpoint log, so a file a command rewrote is
+  listed too. Each list keeps its newest forty. Asked to remember this, every
+  summarizer measured does worst at it of anything in a summary.
+- **The request.** When a long turn outgrows its window and its own request
+  is among what gets summarized, the request goes in word for word (up to
+  4,000 characters), not as the model's one-sentence version of it.
+
+A conversation that compacts twice summarizes the first summary along with
+everything since. The file lists are read back out of it and carried forward,
+and the model is told it's updating an earlier summary, so it keeps what
+still holds instead of condensing it again.
 
 On a model that calls tools natively, the summary is asked for as the next
 message of the conversation itself: the same system prompt, the same tools,

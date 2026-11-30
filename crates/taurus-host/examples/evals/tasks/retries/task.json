@@ -1,0 +1,5 @@
+{
+  "about": "A question, graded on the reply. The constant named RETRIES is overridden by the settings the client actually reads, so answering from the first match is wrong. Nothing should be edited.",
+  "prompt": "How many times does the fetcher retry a failed download by default, and in which file is that number actually decided? Answer in one or two sentences. Don't change any files.",
+  "max_iterations": 20
+}

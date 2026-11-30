@@ -14,6 +14,7 @@ pub mod session;
 pub mod subagent;
 pub mod telemetry;
 pub mod testing;
+mod trail;
 
 pub use agent::{Agent, AgentConfig, AgentError, TurnOutcome, TurnRecorder, PLANNING_NOTE};
 pub use apply::{ApplyDelegate, APPLY_TOOL};

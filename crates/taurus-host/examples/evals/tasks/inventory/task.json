@@ -1,0 +1,5 @@
+{
+  "about": "Long and mechanical: eight functions to a spec, 25 tests. Fills a small window several times, so it measures compaction and relay as much as coding.",
+  "prompt": "Implement every function in inventory.py so that all the tests in test_inventory.py pass. SPEC.md says what each function does. Work through the functions one at a time, and run `python3 -m unittest -q` after each one. Don't change the tests.",
+  "max_iterations": 60
+}

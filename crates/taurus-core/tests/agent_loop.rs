@@ -4665,3 +4665,344 @@ async fn a_plan_described_in_prose_is_asked_for_once_and_open_steps_are_not_chas
         .flat_map(|r| r.messages.iter())
         .any(|m| m.text().contains("not marked done")));
 }
+
+/// A turn that says a lot and then calls a tool, so a few rounds fill a small
+/// window with history only summarizing can shrink.
+fn says_then_calls(id: &str, name: &str, input: serde_json::Value) -> ScriptedTurn {
+    let mut turn = ScriptedTurn::tool_call(id, name, input);
+    turn.events.insert(
+        0,
+        StreamEvent::TextDelta {
+            text: format!("Working through it. {}", "z".repeat(6_000)),
+        },
+    );
+    turn
+}
+
+#[tokio::test]
+async fn a_summary_carries_the_request_and_the_files_exactly() {
+    // The request and the file list are the two parts of a summary the
+    // harness already knows exactly. Left to the model, a request becomes one
+    // sentence and the file list is the part every summarizer is worst at.
+    let request = "Change the greeting in small.txt to goodbye, and check other.txt agrees.";
+    let summary = serde_json::json!({
+        "goal": "Change the greeting.",
+        "decisions": [],
+        "outstanding": ["Check other.txt."],
+    })
+    .to_string();
+    let h = harness_with(
+        vec![
+            says_then_calls(
+                "r1",
+                "read_file",
+                serde_json::json!({ "path": "other.txt" }),
+            ),
+            says_then_calls(
+                "e1",
+                "edit_file",
+                serde_json::json!({ "path": "small.txt", "old_string": "hello", "new_string": "goodbye" }),
+            ),
+            says_then_calls(
+                "r2",
+                "read_file",
+                serde_json::json!({ "path": "small.txt" }),
+            ),
+            ScriptedTurn::text(&summary),
+            ScriptedTurn::text("Done."),
+        ],
+        Box::new(AllowAll),
+        AgentConfig {
+            keep_recent_messages: 2,
+            verify_changes: false,
+            ..Default::default()
+        },
+        8_000,
+    );
+    std::fs::write(h.workspace.join("small.txt"), "hello\n").unwrap();
+    std::fs::write(h.workspace.join("other.txt"), "hello\n").unwrap();
+
+    let mut session = Session::new("fake");
+    let (outcome, events) = run(&h, &mut session, request).await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, UiEvent::Compacted { .. })),
+        "{events:?}"
+    );
+    let summary = session.messages[0].text();
+    assert!(
+        summary.starts_with("Summary of the earlier conversation:"),
+        "{summary}"
+    );
+    assert!(summary.contains(request), "{summary}");
+    assert!(summary.contains("Goal: Change the greeting."), "{summary}");
+    let changed = summary
+        .split("Files changed (recorded by the harness):")
+        .nth(1)
+        .expect("a changed list");
+    assert!(changed.contains("- small.txt"), "{summary}");
+    let read = summary
+        .split("Files read (recorded by the harness):")
+        .nth(1)
+        .expect("a read list");
+    assert!(read.contains("- other.txt"), "{summary}");
+    // Read and then changed is listed once, as changed.
+    assert!(!read.contains("small.txt"), "{summary}");
+}
+
+/// The text of the results message answering the call with `id`.
+fn results_for(session: &Session, id: &str) -> String {
+    session
+        .messages
+        .iter()
+        .find(|m| {
+            m.content.iter().any(
+                |b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id),
+            )
+        })
+        .map(|m| m.text())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn the_model_is_warned_one_failure_before_a_stall_ends_the_turn() {
+    // Stopping cold at the limit gave a model that would have changed course
+    // on being told no chance to. One short of it, it hears what's coming.
+    let missing = |id: &str| {
+        ScriptedTurn::tool_call(id, "read_file", serde_json::json!({ "path": "missing.rs" }))
+    };
+    let h = harness(vec![
+        missing("t1"),
+        missing("t2"),
+        missing("t3"),
+        ScriptedTurn::text("never reached"),
+    ]);
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "read it").await;
+
+    assert!(
+        matches!(outcome, Err(AgentError::Stalled(3))),
+        "{outcome:?}"
+    );
+    assert!(!results_for(&session, "t1").contains("ends this turn"));
+    assert!(
+        results_for(&session, "t2").contains("Another identical failure ends this turn"),
+        "{}",
+        results_for(&session, "t2")
+    );
+}
+
+#[tokio::test]
+async fn a_read_answered_the_same_three_times_is_pointed_back_at_its_answer() {
+    let read =
+        |id: &str| ScriptedTurn::tool_call(id, "read_file", serde_json::json!({ "path": "a.txt" }));
+    let h = harness(vec![
+        read("r1"),
+        read("r2"),
+        read("r3"),
+        ScriptedTurn::text("Done."),
+    ]);
+    std::fs::write(h.workspace.join("a.txt"), "alpha\n").unwrap();
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "what's in a.txt?").await;
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(!results_for(&session, "r2").contains("[taurus]"));
+    assert!(
+        results_for(&session, "r3").contains("`read_file` just returned exactly what"),
+        "{}",
+        results_for(&session, "r3")
+    );
+}
+
+#[tokio::test]
+async fn anything_but_a_read_starts_the_count_over() {
+    // A command may have changed what the file says, so the reads after it
+    // are new questions even when the answer turns out the same.
+    let read =
+        |id: &str| ScriptedTurn::tool_call(id, "read_file", serde_json::json!({ "path": "a.txt" }));
+    let h = harness(vec![
+        read("r1"),
+        read("r2"),
+        ScriptedTurn::tool_call(
+            "c1",
+            "run_command",
+            serde_json::json!({ "command": "true" }),
+        ),
+        read("r3"),
+        read("r4"),
+        ScriptedTurn::text("Done."),
+    ]);
+    std::fs::write(h.workspace.join("a.txt"), "alpha\n").unwrap();
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "what's in a.txt?").await;
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    for id in ["r3", "r4"] {
+        assert!(!results_for(&session, id).contains("[taurus]"), "{id}");
+    }
+}
+
+fn told_check_failed(session: &Session) -> bool {
+    session
+        .messages
+        .iter()
+        .any(|m| m.text().contains("The last check you ran failed"))
+}
+
+fn writes(id: &str, text: &str) -> ScriptedTurn {
+    ScriptedTurn::tool_call(
+        id,
+        "write_file",
+        serde_json::json!({ "path": "out.txt", "content": text }),
+    )
+}
+
+fn runs(id: &str, command: &str) -> ScriptedTurn {
+    ScriptedTurn::tool_call(id, "run_command", serde_json::json!({ "command": command }))
+}
+
+#[tokio::test]
+async fn finishing_on_a_failed_check_is_asked_about_once() {
+    // The paging eval: edit, run the tests, read two failures, report fixed.
+    // Something ran after the edit, so the verify nudge was satisfied.
+    let (agent, provider, _ws, _d, _l) = recorded(
+        vec![
+            writes("w1", "draft"),
+            runs("c1", "echo 2 failed; exit 3"),
+            ScriptedTurn::text("Fixed."),
+            ScriptedTurn::text("The failure is in code I didn't touch."),
+        ],
+        AgentConfig::default(),
+    );
+    let mut session = Session::new("fake");
+    drive(&agent, &mut session, "fix it").await;
+
+    assert!(told_check_failed(&session), "{:?}", session.messages);
+    let asked = session
+        .messages
+        .iter()
+        .find(|m| m.text().contains("The last check you ran failed"))
+        .unwrap()
+        .text();
+    assert!(
+        asked.contains("`echo 2 failed; exit 3` exited with code 3"),
+        "{asked}"
+    );
+    // Once: the second answer ends the turn.
+    assert_eq!(provider.request_count().await, 4);
+}
+
+#[tokio::test]
+async fn a_check_that_passes_after_a_fix_owes_nothing() {
+    let (agent, provider, _ws, _d, _l) = recorded(
+        vec![
+            writes("w1", "draft"),
+            runs("c1", "exit 3"),
+            writes("w2", "fixed"),
+            runs("c2", "true"),
+            ScriptedTurn::text("Fixed, and the check passes."),
+        ],
+        AgentConfig::default(),
+    );
+    let mut session = Session::new("fake");
+    drive(&agent, &mut session, "fix it").await;
+
+    assert!(!told_check_failed(&session));
+    assert_eq!(provider.request_count().await, 5);
+}
+
+#[tokio::test]
+async fn a_failure_in_a_turn_that_changed_nothing_is_just_reported() {
+    // "Run the tests" with nothing written: the failure is the answer, and
+    // asking the model to fix it would be doing something nobody asked for.
+    let (agent, provider, _ws, _d, _l) = recorded(
+        vec![runs("c1", "exit 1"), ScriptedTurn::text("Two tests fail.")],
+        AgentConfig::default(),
+    );
+    let mut session = Session::new("fake");
+    drive(&agent, &mut session, "run the tests").await;
+
+    assert!(!told_check_failed(&session));
+    assert_eq!(provider.request_count().await, 2);
+}
+
+#[tokio::test]
+async fn an_edit_after_a_failed_check_is_owed_the_ordinary_nudge() {
+    // Write, fail, write again, stop: what's owed is a run of the new code,
+    // which the verify nudge asks for — not an argument about the old run.
+    let (agent, _provider, _ws, _d, _l) = recorded(
+        vec![
+            writes("w1", "draft"),
+            runs("c1", "exit 3"),
+            writes("w2", "fixed"),
+            ScriptedTurn::text("Fixed."),
+            ScriptedTurn::text("Nothing to run."),
+        ],
+        AgentConfig::default(),
+    );
+    let mut session = Session::new("fake");
+    drive(&agent, &mut session, "fix it").await;
+
+    assert!(!told_check_failed(&session));
+    assert!(session
+        .messages
+        .iter()
+        .any(|m| m.text().contains("have not run anything since")));
+}
+
+#[tokio::test]
+async fn a_fresh_result_too_big_for_the_window_is_cut_rather_than_sent() {
+    // On an 8k window a single read can come to more than the system prompt
+    // and the tools leave room for. Sent whole, the backend refuses it and the
+    // turn ends; cut, the model reads the start and is told to ask for less.
+    let h = harness_with(
+        vec![
+            ScriptedTurn::tool_call("r1", "read_file", serde_json::json!({ "path": "big.txt" })),
+            ScriptedTurn::text("It's a list of numbered lines."),
+        ],
+        Box::new(AllowAll),
+        // The size of the real system prompt with a few instructions and
+        // skills in it: with the tools, most of what an 8k window holds.
+        AgentConfig {
+            system_prompt: "Be careful. ".repeat(1_000),
+            ..Default::default()
+        },
+        8_000,
+    );
+    // Long lines: the read is capped at a number of lines on a small window,
+    // and two hundred of these come to more than the window has room for.
+    let body: String = (0..3_000)
+        .map(|n| format!("line {n:05} of the file {}\n", "x".repeat(90)))
+        .collect();
+    std::fs::write(h.workspace.join("big.txt"), body).unwrap();
+    let mut session = Session::new("fake");
+    let (outcome, events) = run(&h, &mut session, "what's in big.txt?").await;
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, UiEvent::Error { .. })),
+        "{events:?}"
+    );
+    let results: String = session
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } if tool_use_id == "r1" => Some(content.to_text().into_owned()),
+            _ => None,
+        })
+        .expect("the call was answered");
+    assert!(results.contains("cut to fit"), "{results}");
+    assert!(
+        results.contains("line 00000"),
+        "the start is kept: {results}"
+    );
+    assert_eq!(h.provider.request_count().await, 2);
+}

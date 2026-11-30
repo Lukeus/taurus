@@ -158,13 +158,13 @@ the backlog, and they're the minority.
   stopped or broken off partway is counted for what the backend reported
   before it ended: on Anthropic, which reports a request's input as its stream
   opens, that's the input; elsewhere it's usually nothing.
-- **Tool output is capped per call, not per round.** Each call's answer is
-  held to a share of the window, with a floor so a small window still gets a
-  useful answer. Six reads side by side on an 8k model can each sit at the
-  floor, and a round's own results are the one part compaction can't cut, so
-  the turn reports a window too small for its latest results. Splitting the
-  share across the round's calls doesn't get under the floors; a second pass
-  that shortens the largest results once a round passes its share would.
+- **A round's results can still outgrow a tiny window.** Each call's answer
+  is held to a share of the window, and when a round's own results still
+  don't fit beside the system prompt and the tools, the largest are cut to the
+  room that's left, keeping their start, with a note telling the model to ask
+  for less. Each keeps at least 400 characters, so a round of many calls on a
+  window too small for even that is reported as not fitting rather than cut to
+  nothing.
 - **A harness notice can follow a user message.** The stall notice and the
   check asked for after `finish` go in as messages of their own after a round
   of results, so two user messages can sit side by side. Every hosted API

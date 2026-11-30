@@ -551,6 +551,29 @@ cargo run -p taurus-core --example e2e -- qwen3.6:27b
 # MaxTokens in its second round at 12k under either strategy.
 cargo run -p taurus-host --example relay -- ornith-1.5:9b 2 20480
 
+# The eval suite: nine tasks, each graded on its outcome by a script the
+# model never sees, each aimed at a known failure (stopping without running
+# the tests, a blind find-and-replace, an answer taken from the first match,
+# an edit that rewrites a file's line endings, a window outgrown, a second
+# bug behind a green test, a clause of the request dropped). A 9B model
+# passes the first six nearly every time at its full window; two-bugs,
+# compat-config and deep-file at --window 8192 are where it doesn't, and so
+# where a harness change can show up. --check
+# grades every task's untouched seed and its reference solution, with no
+# model: each grader has to fail the first and pass the second. A run appends
+# one JSON line per trial to target/evals/, tagged with the commit, and prints
+# pass@1 and how many tasks passed every trial. --compare puts two result
+# files side by side. Hosted providers read their key from the environment,
+# never the keychain. Run it before and after a harness change; below about
+# fifteen trials a side, a few points either way is noise.
+cargo run -p taurus-host --example evals -- --check
+cargo run -p taurus-host --example evals -- --model ornith-1.5:9b --trials 3
+cargo run -p taurus-host --example evals -- --window 8192 \
+  --task two-bugs --task compat-config --task deep-file --trials 5
+ANTHROPIC_API_KEY=… cargo run -p taurus-host --example evals -- \
+  --provider anthropic --model claude-sonnet-5-5
+cargo run -p taurus-host --example evals -- --compare before.jsonl after.jsonl
+
 # Forking, end to end through the real CLI, under a throwaway TAURUS_HOME so
 # your own last-workspace setting isn't touched. Two turns, a fork before the
 # second, a different second turn on the fork, the original refusing a turn,
