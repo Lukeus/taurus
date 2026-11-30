@@ -10,6 +10,7 @@ mod ask;
 mod data_cmd;
 mod delegates_cmd;
 mod doctor_cmd;
+mod embeddings_cmd;
 mod fork_cmd;
 mod hooks_cmd;
 mod key_cmd;
@@ -261,6 +262,14 @@ enum Command {
     /// Check everything a run depends on: config files, providers, MCP
     /// servers and language servers. Changes nothing.
     Doctor {
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+    /// List and download the embedding models Taurus runs itself, for
+    /// semantic search with no model server.
+    Embeddings {
+        #[command(subcommand)]
+        command: embeddings_cmd::EmbeddingsCommand,
         #[command(flatten)]
         session: SessionArgs,
     },
@@ -638,6 +647,11 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             data_cmd::run(&runtime.host, command).await
         }
 
+        Command::Embeddings { command, session } => {
+            let host = build_host(&session, Policy::default(), servers).await?.host;
+            embeddings_cmd::run(&host, command).await
+        }
+
         Command::Key { command, session } => {
             let host = build_host(&session, Policy::default(), servers).await?.host;
             key_cmd::run(&host, command).await
@@ -805,6 +819,7 @@ impl Servers {
             | Command::Notes { .. }
             | Command::Agents { .. }
             | Command::Data { .. }
+            | Command::Embeddings { .. }
             | Command::Key { .. }
             | Command::Models { .. } => Self::Leave,
         }

@@ -1727,6 +1727,20 @@ The other choice is `nomic-embed-text-v1.5`, which makes the same vectors as
 Ollama's `nomic-embed-text`. `search_code` stays off until the chosen model is
 downloaded, and **Problems** says so instead of the first search failing.
 
+**The CLI downloads and deletes them too.** It's the same download, into the same folder,
+so a model fetched either way serves both:
+
+```bash
+taurus embeddings list                 # each model, its size, and whether it's here
+taurus embeddings download             # the one search is set to, else CodeRankEmbed
+taurus embeddings download --use       # and set search to run it, as the app's picker does
+taurus embeddings download nomic-embed-text-v1.5
+taurus embeddings delete nomic-embed-text-v1.5
+```
+
+Progress is one line rewritten in place at a terminal, and a line per tenth
+when piped. Ctrl-C stops it and removes the half-written file.
+
 It finds more and costs more time. On this repository's fifteen-question gate,
 CodeRankEmbed ranked the answering file first for 10 questions, against 5 for
 Ollama's `nomic-embed-text`. It runs on the CPU, though, where Ollama uses the

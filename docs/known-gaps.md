@@ -1482,11 +1482,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   mentions a marker further down isn't generated. And as with git, a `!`
   line can't bring back one file inside a folder that's left out: `!vendor/`
   then `vendor/big/` is how to keep part of it.
-- `backlog` **Only the app downloads a built-in model.** `taurus run` uses one that's
-  already downloaded, but the CLI has no command to fetch it, so a machine
-  that only has the CLI can't turn built-in search on. Copying the folder
-  from `~/.taurus/models/embeddings` on another machine works, since the
-  check is each file's size.
 - `limit` **Stopping a built-in index finishes the batch in flight.** Stop is raced
   against each request, so the index stops at once. But the embedding thread
   can't be interrupted mid-batch, so the CPU stays busy for the few seconds

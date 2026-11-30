@@ -50,7 +50,10 @@ pub enum EmbedError {
         catalog::known_ids()
     )]
     UnknownModel { name: String },
-    #[error("{0} isn't downloaded yet. Download it under Settings → Search.")]
+    #[error(
+        "{0} isn't downloaded yet. Download it under Settings → Search, or with \
+         `taurus embeddings download {0}`."
+    )]
     ModelMissing(String),
     #[error("couldn't load {path}: {reason}. Delete the model under Settings → Search and download it again.")]
     Load { path: String, reason: String },
