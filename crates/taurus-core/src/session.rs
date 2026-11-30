@@ -841,7 +841,15 @@ pub fn output_chars(output: &taurus_provider::ToolOutput) -> usize {
 /// What a single block costs, on the same basis.
 pub fn estimate_block(block: &ContentBlock) -> u32 {
     match block {
-        ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => estimate_tokens(text),
+        ContentBlock::Text { text } => estimate_tokens(text),
+        // As in `estimate_message`: unsigned reasoning isn't resent.
+        ContentBlock::Thinking { text, signature } => {
+            if signature.is_some() {
+                estimate_tokens(text)
+            } else {
+                0
+            }
+        }
         ContentBlock::ToolResult { content, .. } => (output_chars(content) / 4) as u32,
         ContentBlock::ToolUse { name, input, .. } => {
             estimate_tokens(name) + (json_len(input) / 4) as u32
@@ -863,7 +871,22 @@ pub fn estimate_message(message: &Message) -> u32 {
         .content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => text.len(),
+            ContentBlock::Text { text } => text.len(),
+            // Only signed thinking goes back on every request (Anthropic and
+            // Gemini, which require it). Unsigned reasoning is never sent by
+            // those, and the chat-completions and Ollama adapters replay it for
+            // the turn in progress only, so counted forever it grew the
+            // estimate by a local thinking model's whole reasoning: compaction
+            // for context that was never in any request. The current turn's
+            // replay is left to calibration, which corrects upward from what
+            // the provider reports.
+            ContentBlock::Thinking { text, signature } => {
+                if signature.is_some() {
+                    text.len()
+                } else {
+                    0
+                }
+            }
             ContentBlock::ToolResult { content, .. } => output_chars(content),
             ContentBlock::ToolUse { name, input, .. } => name.len() + json_len(input),
             ContentBlock::Image { .. } => 4000,

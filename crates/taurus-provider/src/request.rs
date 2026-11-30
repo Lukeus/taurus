@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::message::Message;
+use crate::message::{ContentBlock, Message, Role};
 
 /// A tool as advertised to the model. `input_schema` is a JSON Schema object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,5 +83,82 @@ impl ChatRequest {
     pub fn with_response_schema(mut self, schema: serde_json::Value) -> Self {
         self.response_schema = Some(schema);
         self
+    }
+
+    /// Where the turn in progress begins: just past the last message a person
+    /// wrote, as opposed to one carrying tool results.
+    ///
+    /// For adapters that replay this turn's reasoning and nothing older. The
+    /// [`Self::volatile_tail`] is left out of the last message, because the
+    /// live plan rides there on every request of a planned turn: counted, it
+    /// made every round's results look like a person's new message, so this
+    /// turn's reasoning was never replayed, and the prompt changed shape at
+    /// the first `update_plan`, a prefix-cache miss on backends that match
+    /// one. A message that carries a tool result is mid-turn whatever else
+    /// rides with it.
+    pub fn turn_starts(&self) -> usize {
+        let last = self.messages.len().saturating_sub(1);
+        self.messages
+            .iter()
+            .enumerate()
+            .rposition(|(at, m)| {
+                if m.role != Role::User {
+                    return false;
+                }
+                let blocks = if at == last {
+                    &m.content[..m.content.len().saturating_sub(self.volatile_tail)]
+                } else {
+                    &m.content[..]
+                };
+                !blocks.is_empty()
+                    && !blocks
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            })
+            .map_or(0, |at| at + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn results() -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result("1", "ok")],
+        }
+    }
+
+    #[test]
+    fn the_plan_on_a_round_of_results_does_not_start_a_turn() {
+        let mut last = results();
+        last.content.push(ContentBlock::text("the plan"));
+        let mut request = ChatRequest::new(
+            "m",
+            vec![Message::user("do it"), Message::assistant("calling"), last],
+        );
+        request.volatile_tail = 1;
+        assert_eq!(request.turn_starts(), 1);
+        // Without the tail it would still be mid-turn: it carries a result.
+        request.volatile_tail = 0;
+        assert_eq!(request.turn_starts(), 1);
+    }
+
+    #[test]
+    fn a_persons_message_starts_a_turn() {
+        let mut request = ChatRequest::new(
+            "m",
+            vec![
+                Message::user("first"),
+                Message::assistant("a"),
+                Message::user("second"),
+            ],
+        );
+        assert_eq!(request.turn_starts(), 3);
+        // The plan appended to that same message doesn't change it.
+        request.messages[2].content.push(ContentBlock::text("plan"));
+        request.volatile_tail = 1;
+        assert_eq!(request.turn_starts(), 3);
     }
 }

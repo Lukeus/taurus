@@ -337,8 +337,12 @@ impl Default for AgentConfig {
             max_tokens: None,
             keep_recent_messages: 8,
             allowed_tools: Vec::new(),
-            max_transient_retries: 3,
-            retry_backoff: Duration::from_millis(500),
+            // 1, 2, 4 and 8 seconds: about fifteen in all. Three retries from
+            // half a second gave up after three and a half, shorter than an
+            // ordinary overload (a 529) lasts, and an errored turn can't be
+            // continued.
+            max_transient_retries: 4,
+            retry_backoff: Duration::from_secs(1),
             stall_limit: 3,
             verify_changes: true,
             turn_hooks: true,
@@ -653,6 +657,11 @@ pub struct Agent {
     /// What a reply that failed partway had already put on screen, held for
     /// the turn to write down. See [`Agent::keep_cut_off`].
     cut_off: std::sync::Mutex<Option<Message>>,
+    /// What requests that failed part-way had already been billed for. Kept
+    /// so the turn can count it: Anthropic reports a request's input when the
+    /// stream opens, and a request that dies after that is paid for whether
+    /// or not it answered.
+    lost_usage: std::sync::Mutex<TokenUsage>,
 }
 
 /// What a completed turn produced.
@@ -680,6 +689,7 @@ impl Agent {
             overhead: std::sync::OnceLock::new(),
             planning: false,
             cut_off: std::sync::Mutex::new(None),
+            lost_usage: std::sync::Mutex::new(TokenUsage::default()),
         }
     }
 
@@ -877,6 +887,12 @@ impl Agent {
         }
         // Whatever a delegate stopped above managed to spend before it went.
         session.add_spend(&take_spent(&spent));
+        // And what requests that failed part-way were billed for.
+        let lost = std::mem::take(&mut *self.lost_usage.lock().unwrap_or_else(|e| e.into_inner()));
+        if lost != TokenUsage::default() {
+            let model = session.model.clone();
+            session.add_usage(self.provider.id(), &model, lost);
+        }
         match &outcome {
             Ok(finished) => {
                 crate::telemetry::record_usage(&span, &finished.usage);
@@ -1496,6 +1512,14 @@ impl Agent {
         // Capped so a large `max_transient_retries` cannot turn into a wait
         // measured in hours.
         let computed = self.config.retry_backoff * 2u32.saturating_pow(attempt.min(6) - 1);
+        // Up to a quarter longer, so conversations that failed together don't
+        // all come back in the same instant. From the clock rather than a
+        // random source: spread is all this needs.
+        let spread = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos())
+            % 1_000;
+        let computed = computed + computed.mul_f64(f64::from(spread) / 4_000.0);
         let delay = asked.map_or(computed, |asked| asked.max(computed));
         if delay.is_zero() {
             return !self.tools.cancel.is_cancelled();
@@ -1663,6 +1687,10 @@ impl Agent {
         let stop = match joined {
             Ok(stop) => stop,
             Err(error) => {
+                self.lost_usage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .add(&acc.usage());
                 // What reached the screen, held so the turn can write it down:
                 // never retried, it was otherwise in nobody's history but the
                 // person's. Text only, since a call that was being written
@@ -2812,18 +2840,42 @@ impl Agent {
         request: ChatRequest,
         spent: &mut TokenUsage,
     ) -> Result<String, Unanswered> {
-        let (tx, mut rx) = mpsc::channel(64);
-        let provider = self.provider.clone();
-        let cancel = self.tools.cancel.clone();
-        let handle = tokio::spawn(async move { provider.stream(request, tx, cancel).await });
+        // Retried on a transient failure, as a turn's own requests are. One
+        // 429 or 529 here used to cost the turn its compaction outright: the
+        // summary is "not tried again this turn", and the turn carried an
+        // over-budget history for every round after. Nothing of this request
+        // reaches the screen, so there is no half-shown answer to repeat.
+        let mut attempt = 1;
+        let (message, outcome) = loop {
+            let (tx, mut rx) = mpsc::channel(64);
+            let provider = self.provider.clone();
+            let cancel = self.tools.cancel.clone();
+            let sent = request.clone();
+            let handle = tokio::spawn(async move { provider.stream(sent, tx, cancel).await });
 
-        let mut acc = StreamAccumulator::new();
-        while let Some(event) = rx.recv().await {
-            acc.push(event);
-        }
-        let outcome = handle.await;
-        let (message, usage, _) = acc.finish();
-        spent.add(&usage);
+            let mut acc = StreamAccumulator::new();
+            while let Some(event) = rx.recv().await {
+                acc.push(event);
+            }
+            let outcome = handle.await;
+            let (message, usage, _) = acc.finish();
+            spent.add(&usage);
+            if let Ok(Err(error)) = &outcome {
+                let asked = error.retry_after();
+                if error.is_transient()
+                    && attempt <= self.config.max_transient_retries
+                    && asked.is_none_or(|wait| wait <= LONGEST_REQUESTED_WAIT)
+                    && !self.tools.cancel.is_cancelled()
+                {
+                    info!(attempt, %error, "retrying a transient failure of a side request");
+                    if self.backoff(attempt, asked).await {
+                        attempt += 1;
+                        continue;
+                    }
+                }
+            }
+            break (message, outcome);
+        };
         match outcome {
             Err(e) => Err(Unanswered {
                 reason: format!("the request could not be run: {e}"),

@@ -37,16 +37,7 @@ pub fn messages_to_wire(request: &ChatRequest) -> Vec<WireMessage> {
     let mut out = Vec::new();
 
     // Everything after the last message a person wrote is the turn in progress.
-    let turn_starts = request
-        .messages
-        .iter()
-        .rposition(|m| {
-            m.role == taurus_provider::Role::User
-                && m.content
-                    .iter()
-                    .any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-        })
-        .map_or(0, |at| at + 1);
+    let turn_starts = request.turn_starts();
 
     if let Some(system) = request.system.as_ref().filter(|s| !s.trim().is_empty()) {
         out.push(WireMessage {

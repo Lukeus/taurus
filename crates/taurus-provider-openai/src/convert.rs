@@ -56,16 +56,7 @@ pub fn messages_with_reasoning(request: &ChatRequest, replay: bool) -> Vec<serde
 
     // The last message a person wrote, as opposed to one carrying tool
     // results. Everything after it is the turn in progress.
-    let turn_starts = request
-        .messages
-        .iter()
-        .rposition(|m| {
-            m.role == taurus_provider::Role::User
-                && m.content
-                    .iter()
-                    .any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-        })
-        .map_or(0, |at| at + 1);
+    let turn_starts = request.turn_starts();
 
     if let Some(system) = request.system.as_ref().filter(|s| !s.trim().is_empty()) {
         out.push(serde_json::json!({ "role": "system", "content": system }));

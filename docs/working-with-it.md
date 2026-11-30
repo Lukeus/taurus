@@ -1094,8 +1094,11 @@ an explanation, not a conversation that just stops:
   a response that wouldn't parse.
 
 Rate limits and 5xx errors aren't in that last group. They're retried up to
-three times with a doubling backoff, and the wait is reported, because an
-unexplained pause looks like a hang. When the backend says how long to wait
+four times, waiting 1, 2, 4 and then 8 seconds (each up to a quarter longer,
+so conversations that failed together don't all retry at once), and the wait
+is reported, because an unexplained pause looks like a hang. The summary a
+long turn asks for when it compacts, and the notes it asks for when it hands
+over, are retried the same way. When the backend says how long to wait
 (a `Retry-After` header, or the `RetryInfo` Gemini puts in its error body),
 the wait is that or the backoff, whichever is longer, and the notice says so.
 

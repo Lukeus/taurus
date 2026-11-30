@@ -154,7 +154,10 @@ the backlog, and they're the minority.
   and sub-agents are counted in the conversation that caused them. Reviews,
   agent drafts, embeddings, and reranking aren't in any transcript, so they
   aren't in any total. A delegate still running when its turn is stopped
-  counts only what it spent before the turn stops waiting for it.
+  counts only what it spent before the turn stops waiting for it. A request
+  stopped or broken off partway is counted for what the backend reported
+  before it ended: on Anthropic, which reports a request's input as its stream
+  opens, that's the input; elsewhere it's usually nothing.
 - **Tool output is capped per call, not per round.** Each call's answer is
   held to a share of the window, with a floor so a small window still gets a
   useful answer. Six reads side by side on an 8k model can each sit at the

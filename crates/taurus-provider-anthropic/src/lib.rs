@@ -463,6 +463,12 @@ impl Provider for AnthropicProvider {
                         // somebody can explain and a number that just went up.
                         usage.cache_read_input_tokens = u.cache_read_input_tokens;
                         usage.cache_creation_input_tokens = u.cache_creation_input_tokens;
+                        // Sent now as well as at the end. The input is billed
+                        // from here on, and a request stopped or broken off
+                        // later never reaches the end: without this, every Stop
+                        // press on a long conversation was a paid request that
+                        // counted as nothing. The end's report replaces it.
+                        send(&tx, StreamEvent::Usage { usage }).await?;
                     }
                 }
 
@@ -804,6 +810,7 @@ mod tests {
                         // somebody can explain and a number that just went up.
                         usage.cache_read_input_tokens = u.cache_read_input_tokens;
                         usage.cache_creation_input_tokens = u.cache_creation_input_tokens;
+                        send(&tx, StreamEvent::Usage { usage }).await.unwrap();
                     }
                 }
                 StreamFrame::ContentBlockStart {
