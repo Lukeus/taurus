@@ -79,12 +79,7 @@ impl Engine {
         hint: &str,
         abort: Arc<AtomicBool>,
     ) -> Result<String, VoiceError> {
-        if audio.peak == 0.0 {
-            return Err(VoiceError::NoSignal);
-        }
-        if audio.voiced_seconds() < MIN_VOICED_SECONDS {
-            return Err(VoiceError::NothingHeard);
-        }
+        check(audio)?;
 
         let context = self.context(path)?;
         let mut state = context
@@ -140,6 +135,18 @@ impl Engine {
         }
         Ok(text)
     }
+}
+
+/// Refuses a recording with nothing in it to transcribe, before any engine is
+/// given it.
+pub(crate) fn check(audio: &Captured) -> Result<(), VoiceError> {
+    if audio.peak == 0.0 {
+        return Err(VoiceError::NoSignal);
+    }
+    if audio.voiced_seconds() < MIN_VOICED_SECONDS {
+        return Err(VoiceError::NothingHeard);
+    }
+    Ok(())
 }
 
 fn threads() -> i32 {

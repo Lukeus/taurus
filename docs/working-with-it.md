@@ -191,6 +191,15 @@ It's the same agent as the app and the CLI, on the same host:
   is Taurus's own "always allow here", kept in the workspace's
   `permissions.json`, and it's offered only where Taurus would offer it, so
   not in a workspace you haven't trusted.
+- **You can paste a picture.** An image in the editor's prompt goes to the
+  model ahead of your words, checked first as it is in the app: if the model
+  can't read images, or the file isn't the image it says it is, the editor's
+  panel says so and nothing is sent.
+- **The plan shows up in the editor.** Each time the model writes or updates
+  its checklist, the editor gets the whole list, with each step pending, in
+  progress or done. A finished plan is cleared when your next message starts,
+  as the app's pinned panel does. You can't edit it from the editor; that's
+  the app's panel only.
 - **Every conversation is a Taurus conversation.** It has a transcript and an
   undo record, so `taurus sessions` lists it, `taurus rewind` undoes it, and
   the app can open it.
@@ -484,6 +493,12 @@ plan, and you're asked for a reply. Answering keeps it planning; Enter stops.
 Without a terminal, or with `--json`, it plans and stops, and prints the
 `taurus run --resume` line that carries the plan out.
 
+In `taurus repl`, `/plan split the parser in two` plans that one request and
+asks the same question. Whatever the answer, the conversation goes back to
+doing afterwards, so your next message isn't planned too. A plan you stop, or
+one interrupted with Ctrl-C, is dropped rather than left for the model to
+pick up as unfinished work.
+
 **While planning, nothing that changes anything is offered.** The tools that
 write, run commands, or apply a delegate's work aren't refused, they're absent
 from the request. A small model offered `write_file` and refused it spends the
@@ -617,10 +632,10 @@ replaces it, which is how you correct a word the model misheard.
 ### It runs on this computer
 
 Transcription is [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
-built into Taurus. The audio stays in memory between the press and the
-transcript, then it's dropped. It's never written to disk and never sent
-anywhere, and there's no wake word: the microphone is open only while the mic
-is on.
+built into Taurus, unless you [pick a service](#transcribing-on-a-service)
+instead. The audio stays in memory between the press and the transcript, then
+it's dropped. It's never written to disk and never sent anywhere, and there's
+no wake word: the microphone is open only while the mic is on.
 
 The model isn't in the installer, because most people would pay for a 60 MB
 download they never use. The first press asks first:
@@ -634,7 +649,8 @@ download they never use. The first press asks first:
 ![The first press of the mic: the offer to download the speech model, above
 the box it will type into](screenshots/dictation.png)
 
-That download is the only network request voice makes. It comes from the
+That download is the only network request dictation on this computer
+makes. It comes from the
 whisper.cpp model repository on Hugging Face, pinned to one revision, and is
 checked against its SHA-256 before it's used. A file that doesn't match is
 deleted, not loaded. If the download fails, the message names the URL and the
@@ -674,12 +690,40 @@ dictation, and that pass costs as much as the rest: forced to English,
 `large-v3-turbo` took 350–450 ms on the same sentences instead of 660–760 ms.
 The `.en` models only hear English and ignore it.
 
+### Transcribing on a service
+
+A machine too slow for the built-in models can send dictation somewhere else.
+**Settings › Voice › Transcribed by** chooses between **This computer**, the
+default, and **OpenAI or a compatible server**: OpenAI's
+`/v1/audio/transcriptions`, or any server with the same shape, such as
+Speaches or LocalAI running locally, or an Azure deployment
+([which may need a key header](configuration.md#reading-replies-aloud-through-the-same-gateway)).
+Set its address, up to and including `/v1`, and its model: `whisper-1` by
+default, which is the name most servers of that shape answer to.
+
+Each recording is sent as a WAV file when you finish it, with the model, the
+language if you've named one under **Language**, and [your project's
+words](#your-projects-words). Nothing else from the conversation is. No speech
+model needs downloading while a service is chosen, so the mic doesn't offer
+one, and the models you've downloaded stay for when you switch back.
+
+The key goes in the OS keychain, as a provider's does, under its own entry:
+not the one reading aloud uses, even when both point at OpenAI, so each
+service is only ever sent its own key. Like reading aloud's service, it reads
+no environment variable unless you name one. `OPENAI_API_KEY` is usually
+exported for a model provider, and reading it here would send it to whatever
+address this one points at.
+
+This setting is read from your own settings only. A project's
+`.taurus/settings.json` can't choose where your voice, or your key, is sent.
+
 ### Your project's words
 
 Whisper spells a word it doesn't know the way it sounds. In testing, "taurus
 core" came back as "TorisCore". So each dictation primes the model with the
 workspace's folder name and the names at its top level (crates, packages,
-docs, scripts), and it reaches for those spellings instead.
+docs, scripts), and it reaches for those spellings instead. A service is sent
+the same names, as the request's `prompt`.
 
 ### When it doesn't hear you
 
@@ -695,6 +739,10 @@ docs, scripts), and it reaches for those spellings instead.
   sound, not just this one.
 - **Five minutes** is the longest recording. The composer finishes it for
   you at 5:00, so nothing is cut off silently.
+- **A service that refuses or can't be reached** says why above the box: a
+  key it didn't accept, an address that doesn't answer at
+  `/audio/transcriptions` (most servers want it to end in `/v1`), or no
+  answer within three minutes. Escape stops waiting for it.
 
 ## Hearing replies read aloud
 
@@ -753,7 +801,8 @@ and the key in the keychain](screenshots/speech.png)
 | OpenAI or a compatible server | OpenAI's `/v1/audio/speech`, or any server with the same shape, such as Kokoro-FastAPI running locally or an Azure deployment behind APIM ([which needs a key header](configuration.md#reading-replies-aloud-through-the-same-gateway)). Set its address, model and voice. | Each sentence, to the address you set |
 
 Only the sentence being spoken is sent, never the rest of the conversation.
-Keys go in the OS keychain, as provider keys do. ElevenLabs also reads
+Keys go in the OS keychain, as provider keys do, from here or with
+`taurus key set elevenlabs --speech` (or `openai`). ElevenLabs also reads
 `ELEVENLABS_API_KEY` if it's set. The OpenAI-shaped service reads no
 environment variable unless you name one. `OPENAI_API_KEY` is usually
 exported for a model provider, and reading it here would send it to whatever
@@ -1090,6 +1139,18 @@ an explanation, not a conversation that just stops:
   (A, B, A, B, A) is caught as readily as repeating one. Any success clears
   the count, so a model working through genuinely different candidates
   doesn't trip it. Re-reading a file it's editing is working, not stuck.
+
+  One failure short of the limit, the model is told that the next identical
+  one ends the turn, alongside the result that failed. A model that would
+  change course on being told so gets the chance to, rather than being stopped
+  cold.
+
+  A loop with no failures in it isn't a stall, and doesn't end the turn, but
+  it gets a note. When a read or a search with a path, pattern or query comes
+  back with exactly the answer the same call got twice before, with nothing
+  but reads in between, the third answer says so and points back at the
+  first. Anything that isn't a read starts that count over, since a command
+  may have changed what the file says.
 - **A provider failure no retry could fix**: a rejected key, an unknown model,
   a response that wouldn't parse.
 
@@ -1239,6 +1300,27 @@ shell command tells those apart from a test runner writing a stamp. A nudge
 that fires wrongly costs a round trip and says something false. One that
 stays quiet just leaves a backstop unused.
 
+Running a check isn't the same as passing it. A 9B model in the eval suite
+edited a file, ran the tests, read two failures, and reported the bug fixed:
+something had run since the edit, so nothing asked. So in a turn that changed
+files, when the last check run since the last edit exited non-zero, the
+model is asked about that instead:
+
+> The last check you ran failed: `python3 -m unittest -q` exited with code 1,
+> and nothing has changed since. Work isn't finished while its check fails.
+> Fix what it reports and run it again. If the failure is expected, or has
+> nothing to do with what you changed, say so in one line and stop.
+
+Only an exit code counts. A command still running in the background, or one
+that timed out, says nothing yet about whether the work is right. A turn that
+changed nothing isn't asked: "run the tests" answered with two failures is the
+answer. It shares the plain nudge's once per turn, so a turn is never asked
+both.
+
+An edit to a file the turn had already changed counts as new work, too. The
+log counts files, not edits, so "edit, test, edit the same file again, stop"
+used to read as checked.
+
 **When the plan names checks, the nudge names them instead.** "Run the
 project's tests" is something a small model has to work out first, and
 sometimes works out wrong. "Run `cargo test -p parser`" it just does. So in a
@@ -1364,7 +1446,13 @@ achieve nothing, once per iteration. When the tail alone is over budget,
 trimming reaches inside it too, down to the latest call and its result. That's
 the usual shape of a first turn that reads a lot: four reads of one large file
 are all recent, and nothing in the turn is old enough to cut otherwise. Where
-no boundary helps, it says so once. Either the latest result is too large on
+no boundary helps, the round just answered is cut. On an 8k window one
+read of long lines can come to more than the system prompt and tools leave
+room for, and nothing older exists to summarize. So the largest of that
+round's results are cut to fit, keeping their start, with a note telling the
+model to ask for less: a line range, a narrower pattern. Sent whole, the
+backend would refuse the request and the turn would end. Only where even that
+can't help does it say so once. Either the latest result is too large on
 its own, or the system prompt
 and tool schemas fill the window alone. That second case is a model too small
 for this agent, not a conversation that grew.
@@ -1433,14 +1521,32 @@ Only if trimming doesn't get under budget is the older half summarized. The
 block itself always stays. Replacing its text keeps every tool call paired
 with a result, which is what providers actually validate.
 
-The summary is asked for as four fields — the goal, what's settled, the files
-touched, and what's still outstanding — and on Ollama the schema is sent as
-the `format` the answer is sampled against, so the model can't emit anything
-that leaves a field out. The last field is why. A summary that quietly drops
-what's left to do doesn't read as wrong; the turn resumes from it, decides
-it's finished, and stops. Backends that can't enforce a schema answer in prose
-and that prose is used as it stands, so this improves the summary where it's
-supported and never gates it.
+The summary is asked for as three fields — the goal, what's settled, and
+what's still outstanding — and on Ollama the schema is sent as the `format`
+the answer is sampled against, so the model can't emit anything that leaves a
+field out. The last field is why. A summary that quietly drops what's left to
+do doesn't read as wrong; the turn resumes from it, decides it's finished, and
+stops. Backends that can't enforce a schema answer in prose and that prose is
+used as it stands, so this improves the summary where it's supported and never
+gates it. The model is also told to keep paths, names, commands and error
+messages exactly as written, since a paraphrased name is one the next request
+has to search for.
+
+Two parts of the summary aren't the model's to write, because the harness
+already knows them exactly:
+
+- **The files.** Which files were changed and which were read come from the
+  calls themselves and from the checkpoint log, so a file a command rewrote is
+  listed too. Each list keeps its newest forty. Asked to remember this, every
+  summarizer measured does worst at it of anything in a summary.
+- **The request.** When a long turn outgrows its window and its own request
+  is among what gets summarized, the request goes in word for word (up to
+  4,000 characters), not as the model's one-sentence version of it.
+
+A conversation that compacts twice summarizes the first summary along with
+everything since. The file lists are read back out of it and carried forward,
+and the model is told it's updating an earlier summary, so it keeps what
+still holds instead of condensing it again.
 
 On a model that calls tools natively, the summary is asked for as the next
 message of the conversation itself: the same system prompt, the same tools,
@@ -1528,7 +1634,7 @@ run `cargo run -p taurus-host --example relay` from
 
 **Nothing is advertised that the prompt can't explain.** Every tool schema
 goes out on every iteration of every turn, not once per session, so it's the
-one part of the prompt that's pure overhead. Three things keep it down.
+one part of the prompt that's pure overhead. Four things keep it down.
 
 Schemas are slimmed on the way out: `$schema`, the Rust struct name
 `schemars` leaves in `title`, `"default": null`, and integer-width formats are
@@ -1554,6 +1660,31 @@ A disabled tool isn't registered at all, so skills and sub-agents can't reach
 it either. A tool hidden from the model but still callable would be a
 permission gap posing as a token saving. A name matching nothing is reported,
 because otherwise a typo looks exactly like a tool that's quietly still on.
+
+**MCP tools wait to be loaded when they'd crowd the window.** Nothing in the
+prompt says when to reach for a server's tools, and a few servers can bring
+more schema than the system prompt itself: four of them came to 23 tools and
+about 4,400 tokens on every request in one workspace. When the tools that can
+wait would take more than a tenth of the model's window, they're left out of
+the request, and one small tool, `load_tools`, lists each by name and one line
+in its place. The model calls `load_tools` with the names it needs, or just
+calls one of them, and from its next step that tool's whole definition goes
+out with every request for the rest of the conversation. On a 32k local model
+that took the fixed part of each request from about 10,500 tokens to about
+6,500. On a 200k hosted window the same tools are under a tenth, so nothing
+changes there.
+
+The tenth is a trade against the cache. Tools lead every request, so a load
+changes the start of every request after it, and a hosted backend's cached
+prefix is spent once per load. A large window comes out ahead sending
+everything; a small one comes out ahead by a long way deferring. What's been
+loaded is read from the conversation itself, so it holds across turns and
+restarts, and a history compacted past the load offers the tool by name again.
+
+`defer_tools` in `settings.json` picks the rule: `auto` (the default), `always`
+to defer on any window, or `never` to send every tool every time. A project's
+file can set it too. Only MCP tools wait. Built-in tools are explained by the
+prompt, and a sub-agent given a fixed set of tools gets all of them.
 
 You can also name eight tools a turn adds for itself, though `taurus tools`
 doesn't list them. Settings › Tools does, marked "per turn" because they
@@ -1589,7 +1720,12 @@ Two numbers on it are worth acting on:
   tool schema. It's not in the transcript. It goes out on every iteration of
   every turn whether or not anything is called, and it's why a conversation
   worth a thousand tokens can bill twenty. The heaviest schemas are named,
-  and the panel links to Settings › Tools, where you switch them off.
+  and the panel links to Settings › Tools, where you switch them off. On a
+  window where MCP tools wait to be loaded (see above), they're left out of this figure and listed beneath it as **loaded on
+  demand**, decided the way the agent decides it for the model's window
+  (the open conversation's model, or for the workspace view the one a new
+  conversation would start on). A tool the conversation has already loaded
+  goes out with every request after that, so it's counted with the rest.
 
 That half is read from the live configuration, not a transcript, so it
 describes the *next* request. It's worth opening even where nothing has run
@@ -1629,6 +1765,20 @@ The other choice is `nomic-embed-text-v1.5`, which makes the same vectors as
 Ollama's `nomic-embed-text`. `search_code` stays off until the chosen model is
 downloaded, and **Problems** says so instead of the first search failing.
 
+**The CLI downloads and deletes them too.** It's the same download, into the same folder,
+so a model fetched either way serves both:
+
+```bash
+taurus embeddings list                 # each model, its size, and whether it's here
+taurus embeddings download             # the one search is set to, else CodeRankEmbed
+taurus embeddings download --use       # and set search to run it, as the app's picker does
+taurus embeddings download nomic-embed-text-v1.5
+taurus embeddings delete nomic-embed-text-v1.5
+```
+
+Progress is one line rewritten in place at a terminal, and a line per tenth
+when piped. Ctrl-C stops it and removes the half-written file.
+
 It finds more and costs more time. On this repository's fifteen-question gate,
 CodeRankEmbed ranked the answering file first for 10 questions, against 5 for
 Ollama's `nomic-embed-text`. It runs on the CPU, though, where Ollama uses the
@@ -1637,6 +1787,13 @@ three times the size measured above) took about 29 minutes on an M4 Max,
 against 9 through Ollama. After that, only changed files are embedded, and a
 search embeds one short question. The model holds about 550 MB of memory
 while it's in use and is let go after five idle minutes.
+
+On Windows and Linux it embeds on half the cores, so the rest of the
+machine stays usable through a first index. On a test machine, half took no
+longer than all of them. `"embedding_threads"` in `settings.json` changes
+that, and `0` means half. On macOS the heavy work goes through Apple's
+Accelerate, which keeps about one core busy on its own, and the setting
+does nothing there.
 
 **Questions and passages are prefixed the way the model was trained.**
 `nomic-embed-text` expects `search_query: ` before a question and
@@ -1774,6 +1931,14 @@ Heaviest tool schemas
 The gap between the first two figures is the point. A transcript holding
 1,407 tokens billed 20,440, and the bottom half shows where it went: ~1,982
 tokens of fixed overhead on each of seven requests.
+
+Where MCP tools wait to be loaded on the model's window, they're left out of
+that figure and printed under it as `N loaded on demand`, with their own
+list. The model is the one the conversation's next request would go to,
+which `taurus run --resume` would pick with the same `-p` and `-m` (for
+`--all`, the one a new conversation would start on). When its backend can't be reached to say what its window is, every
+tool is counted as sent, which is what a turn that never learns its window
+does.
 
 Per-tool numbers are estimates, but they use the same arithmetic that drives
 compaction, so the report and the trigger can't disagree. They're read back
@@ -2140,10 +2305,16 @@ What draws:
 - `flowchart` and `graph`, in any direction, though the picture is always
   laid out left to right and says so underneath if you asked for another.
   Direction in Mermaid is presentational, so only the axis is lost.
-- Every node shape, though all of them draw as rectangles.
+- Every node shape, drawn as that shape: a diamond `{}`, a cylinder `[()]`, a
+  stadium `([])`, a subroutine `[[]]`, a circle `(())` and a double circle
+  `((()))` (both drawn as ellipses as wide as the label), a hexagon `{{}}`, the
+  two parallelograms and two trapezoids, and the flag `>]`. `[]` and `()` both
+  draw as the app's own rounded box. A diamond is made wider so its label
+  fits inside it.
 - Every arrow (`-->`, `---`, `-.->`, `==>`, `--o`, `--x`, `<-->`), with labels
   in both `-->|like this|` and `-- like this -->` spellings, chains, and `&`
-  fans.
+  fans. `--o` ends in a dot, `--x` in a cross, and `---` in no head at all.
+  Thick and dotted lines draw as ordinary ones.
 - `subgraph`s, which become the columns. A run of nodes outside one becomes a
   column of its own. That's what makes a diagram copied out of a `show_flow`
   card come back looking the same.

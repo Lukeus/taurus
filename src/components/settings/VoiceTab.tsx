@@ -6,13 +6,15 @@ import { megabytes, useVoice } from "../../state/voice";
 import { DICTATE_SHORTCUT } from "../Mic";
 import { Problem } from "../Problem";
 import { Field, FromProject } from "./Field";
+import { DictationSection } from "./DictationSection";
 import { SpeechSection } from "./SpeechSection";
 import { Select } from "../Select";
 import { Intro } from "../Drawer";
 
 /**
- * The Voice tab: which speech model the mic uses and the language it
- * expects, the files on disk, and reading replies aloud.
+ * The Voice tab: where the mic's recordings are transcribed, which speech
+ * model it uses and the language it expects, the files on disk, and reading
+ * replies aloud.
  *
  * Downloads go through the same store the composer's prompt does, so one
  * started here shows its progress there too, and the mic knows the moment the
@@ -44,11 +46,14 @@ export function VoiceTab() {
   return (
     <>
       <Intro>
-        Press the mic in the composer, or {DICTATE_SHORTCUT}, and talk. Speech
-        is turned into text on this computer by whisper.cpp; the audio is never
-        saved or sent anywhere. The text lands in the box for you to check
-        before sending.
+        Press the mic in the composer, or {DICTATE_SHORTCUT}, and talk.{" "}
+        {status?.dictation === "openai"
+          ? "Speech is sent to the transcription service below to be turned into text; the audio isn't saved."
+          : "Speech is turned into text on this computer by whisper.cpp; the audio is never saved or sent anywhere."}{" "}
+        The text lands in the box for you to check before sending.
       </Intro>
+
+      <DictationSection keychain={keychain} />
 
       <section className="section">
         <span className="micro">Speech model</span>
@@ -121,8 +126,9 @@ export function VoiceTab() {
           </ul>
         )}
         <p className="hint">
-          A model you pick but haven't downloaded is offered for download the
-          next time you press the mic.
+          {status?.dictation === "openai"
+            ? "Used when dictation is transcribed on this computer. While a service is chosen, nothing here is needed."
+            : "A model you pick but haven't downloaded is offered for download the next time you press the mic."}
         </p>
         <FromProject field="voice_model" />
       </section>

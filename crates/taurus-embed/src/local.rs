@@ -2,6 +2,7 @@
 //! search tool use them exactly as they use Ollama.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,12 +32,51 @@ struct Loaded {
 ///
 /// One model is loaded at a time, on first use, and dropped after [`IDLE`].
 /// Embedding runs on a blocking thread, one request at a time: the network
-/// already uses every core, so a second request beside it would only make
-/// both slower and double the memory for activations.
+/// already spreads across the cores it is given, so a second request beside
+/// it would only make both slower and double the memory for activations.
+///
+/// # How many cores
+///
+/// A first index runs for many minutes, and while it does the rest of the
+/// machine (the editor, the chat, a build) should still have room. So on
+/// Windows and Linux the work runs inside a thread pool of
+/// [`Local::threads`] threads, half the cores by default. What that pool can
+/// and can't reach is decided by how candle 0.11 spreads its work, read from
+/// its source:
+///
+/// - Matrix multiplies on Windows and Linux are `gemm`'s, which hands its
+///   pieces to whichever rayon pool it is called from, and so do the few
+///   other parallel loops, like the rotary embedding. Outside a pool that is
+///   rayon's global one, a thread per logical core. Inside this one they
+///   share its threads.
+/// - Element-wise operations go to a pool of candle's own, sized once per
+///   process to the physical cores. Nothing reaches it but environment
+///   variables read when it starts, and setting those from a running
+///   program races every other thread reading the environment. On a machine
+///   with two threads per core it is half the cores already.
+/// - On macOS the multiplies are Accelerate's, outside rayon. It keeps about
+///   one core busy on its own, so there is nothing to cap, and running it
+///   inside this pool made it slower, not cooler. macOS gets no pool.
+///
+/// Measured with `time_a_fixed_batch` on an M5 Max (18 cores) built without
+/// Accelerate, which is the Windows and Linux path: with no pool, 18 threads
+/// busy and 425–435 s of CPU for 57–74 s of wall time; with 9, 9 threads
+/// busy and 288–355 s of CPU for 49–76 s. Half the cores loses nothing,
+/// because past that the extra threads mostly spin. Four took 77–128 s.
 pub struct Local {
     models: Models,
     loaded: Arc<Mutex<Option<Loaded>>>,
     running: tokio::sync::Semaphore,
+    threads: AtomicUsize,
+    pool: Mutex<Option<Arc<rayon::ThreadPool>>>,
+}
+
+/// Half the cores, and at least one.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get() / 2)
+        .unwrap_or(1)
+        .max(1)
 }
 
 impl Local {
@@ -45,7 +85,52 @@ impl Local {
             models: Models::new(dir),
             loaded: Arc::default(),
             running: tokio::sync::Semaphore::new(1),
+            threads: AtomicUsize::new(default_threads()),
+            pool: Mutex::default(),
         }
+    }
+
+    /// How many threads embedding may use on Windows and Linux. See the
+    /// type's header for what that does and doesn't bound, and why macOS
+    /// ignores it.
+    pub fn threads(&self) -> usize {
+        self.threads.load(Ordering::Relaxed)
+    }
+
+    /// Changes [`Local::threads`]; zero means [`default_threads`]. Takes hold
+    /// at the next request, not in the middle of one.
+    pub fn set_threads(&self, threads: usize) {
+        let threads = if threads == 0 {
+            default_threads()
+        } else {
+            threads
+        };
+        if self.threads.swap(threads, Ordering::Relaxed) != threads {
+            *self.pool.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// The pool embedding runs in, built for the current [`Local::threads`]
+    /// on first use and kept: its threads sleep when there is nothing to do.
+    /// None on macOS. See the type's header for why.
+    fn pool(&self) -> Result<Option<Arc<rayon::ThreadPool>>, ProviderError> {
+        if cfg!(target_os = "macos") {
+            return Ok(None);
+        }
+        let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = slot.as_ref() {
+            return Ok(Some(Arc::clone(pool)));
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.threads())
+            .thread_name(|i| format!("taurus-embed-{i}"))
+            .build()
+            .map(Arc::new)
+            .map_err(|e| {
+                ProviderError::Protocol(format!("couldn't start embedding threads: {e}"))
+            })?;
+        *slot = Some(Arc::clone(&pool));
+        Ok(Some(pool))
     }
 
     /// The downloaded files: what to download, delete, or check for.
@@ -163,12 +248,18 @@ impl Provider for Local {
             .acquire()
             .await
             .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+        let pool = self.pool()?;
         let dir = self.models.dir().to_path_buf();
         let loaded = Arc::clone(&self.loaded);
         let inputs = inputs.to_vec();
         let vectors = tokio::task::spawn_blocking(move || {
             let embedder = Local::embedder(&dir, &loaded, spec)?;
-            embedder.embed(&inputs)
+            // Inside the pool, so `gemm` divides the multiplies among its
+            // threads rather than rayon's global pool, which has one per core.
+            match pool {
+                Some(pool) => pool.install(|| embedder.embed(&inputs)),
+                None => embedder.embed(&inputs),
+            }
         })
         .await
         .map_err(|e| ProviderError::Protocol(format!("embedding failed to run: {e}")))?
@@ -213,6 +304,17 @@ mod tests {
         assert!(local.embed("anything", &[]).await.unwrap().is_empty());
     }
 
+    #[test]
+    fn threads_default_to_half_and_zero_means_the_default() {
+        let (local, _dir) = local();
+        assert!(default_threads() >= 1);
+        assert_eq!(local.threads(), default_threads());
+        local.set_threads(3);
+        assert_eq!(local.threads(), 3);
+        local.set_threads(0);
+        assert_eq!(local.threads(), default_threads());
+    }
+
     #[tokio::test]
     async fn only_downloaded_models_are_listed() {
         let (local, _dir) = local();
@@ -243,5 +345,48 @@ mod tests {
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
         assert_eq!(vectors[0].len(), 768);
         assert!(dot(&vectors[0], &vectors[1]) > dot(&vectors[0], &vectors[2]));
+    }
+
+    /// Times a fixed batch: 256 passages of this crate's own source, 30 lines
+    /// each, cycled. The numbers behind the thread cap's default come from
+    /// running this under `/usr/bin/time -l`.
+    #[tokio::test]
+    #[ignore = "needs a downloaded model; set TAURUS_EMBED_MODELS"]
+    async fn time_a_fixed_batch() {
+        let dir = std::env::var("TAURUS_EMBED_MODELS").expect("TAURUS_EMBED_MODELS");
+        let source = [
+            include_str!("lib.rs"),
+            include_str!("local.rs"),
+            include_str!("models.rs"),
+            include_str!("catalog.rs"),
+        ];
+        let chunks: Vec<String> = source
+            .iter()
+            .flat_map(|text| {
+                let lines: Vec<&str> = text.lines().collect();
+                lines.chunks(30).map(|c| c.join("\n")).collect::<Vec<_>>()
+            })
+            .collect();
+        let inputs: Vec<String> = chunks.iter().cycle().take(256).cloned().collect();
+        let local = Local::new(dir.into());
+        if let Some(threads) = std::env::var("TAURUS_EMBED_THREADS")
+            .ok()
+            .and_then(|t| t.parse().ok())
+        {
+            local.set_threads(threads);
+        }
+        // Once to load the model, so the timing is embedding alone.
+        local
+            .embed(catalog::DEFAULT_MODEL, &inputs[..1])
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let vectors = local.embed(catalog::DEFAULT_MODEL, &inputs).await.unwrap();
+        eprintln!(
+            "embedded {} passages in {} ms on {} threads",
+            vectors.len(),
+            started.elapsed().as_millis(),
+            local.threads()
+        );
     }
 }

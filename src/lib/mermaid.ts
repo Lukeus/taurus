@@ -38,7 +38,14 @@
  * `pie`, and the rest — is named and refused.
  */
 
-import type { FlowEdgeIn, FlowInput, FlowNodeIn, FlowStageIn } from "./flow";
+import type {
+  FlowEdgeIn,
+  FlowEnd,
+  FlowInput,
+  FlowNodeIn,
+  FlowShape,
+  FlowStageIn,
+} from "./flow";
 import type { MessageIn, ParticipantIn, SequenceInput } from "./sequence";
 import { plural } from "./format";
 
@@ -193,7 +200,13 @@ function splitOutside(text: string, sep: string): string[] {
 // --------------------------------------------------------------- flowcharts
 
 /** A node as the source declared it, before it is put in a column. */
-export type Node = { key: string; label: string; note: string | null; order: number };
+export type Node = {
+  key: string;
+  label: string;
+  note: string | null;
+  shape: FlowShape;
+  order: number;
+};
 
 /**
  * The directions that are not the one this draws, and how to say so.
@@ -254,6 +267,7 @@ function flow(lines: Line[], title: string, direction: string): Read {
       if (ref.label !== null) {
         existing.label = ref.label;
         existing.note = ref.note;
+        existing.shape = ref.shape;
       }
       return existing;
     }
@@ -261,6 +275,7 @@ function flow(lines: Line[], title: string, direction: string): Read {
       key: ref.key,
       label: ref.label ?? ref.key,
       note: ref.note,
+      shape: ref.shape,
       order: nodes.size,
     };
     nodes.set(ref.key, node);
@@ -310,9 +325,13 @@ function flow(lines: Line[], title: string, direction: string): Read {
       if (previous && step.link) {
         for (const from of previous) {
           for (const to of step.refs) {
-            edges.push({ from: from.key, to: to.key, label: step.link.label });
+            const { label, end } = step.link;
+            // An ordinary arrowhead is left unsaid, so an edge read from a
+            // fence looks like one a `show_flow` payload gave.
+            const head = end === "arrow" ? {} : { end };
+            edges.push({ from: from.key, to: to.key, label, ...head });
             if (step.link.both) {
-              edges.push({ from: to.key, to: from.key, label: step.link.label });
+              edges.push({ from: to.key, to: from.key, label, ...head });
             }
           }
         }
@@ -366,7 +385,9 @@ function flow(lines: Line[], title: string, direction: string): Read {
 }
 
 function asNode(node: Node): FlowNodeIn {
-  return { key: node.key, label: node.label, note: node.note };
+  // A plain box is left unsaid, for the reason an ordinary arrowhead is.
+  const shape = node.shape === "box" ? {} : { shape: node.shape };
+  return { key: node.key, label: node.label, note: node.note, ...shape };
 }
 
 /**
@@ -466,10 +487,10 @@ export function layer(nodes: Node[], edges: FlowEdgeIn[]): Node[][] {
 // ------------------------------------------------------- flowchart statements
 
 /** A node as one statement referred to it. */
-type Ref = { key: string; label: string | null; note: string | null };
+type Ref = { key: string; label: string | null; note: string | null; shape: FlowShape };
 
 /** What joins two node references. */
-type Link = { label: string | null; both: boolean };
+type Link = { label: string | null; both: boolean; end: FlowEnd };
 
 type Step = { refs: Ref[]; link: Link | null };
 
@@ -510,28 +531,32 @@ export function statement(text: string): Step[] | null {
 }
 
 /**
- * The shapes a node's text can be wrapped in, and what closes each.
+ * The shapes a node's text can be wrapped in, what closes each, and what it
+ * draws as.
  *
- * All of them draw as a rectangle. A diamond for a decision and a cylinder for
- * a store are a real loss and they are written down as one — but reading the
- * text out of them is not optional, because `A{Is it cached?}` with the shape
- * unparsed is a box labelled `A`.
+ * Longest opener first, so `((` is not read as `(` with a label starting `(`.
+ * Two that open alike are told apart by their close: `[/` is a parallelogram
+ * when it closes `/]` and a trapezoid when it closes `\]`.
+ *
+ * `[ ]` and `( )` both draw as the app's own box. Mermaid's square corners
+ * against its rounded ones is a distinction the app's box, already rounded,
+ * has no room for, and nobody reads a flowchart for it.
  */
-const SHAPES: [open: string, close: string][] = [
-  ["(((", ")))"],
-  ["((", "))"],
-  ["([", "])"],
-  ["[[", "]]"],
-  ["[(", ")]"],
-  ["[/", "/]"],
-  ["[\\", "\\]"],
-  ["{{", "}}"],
-  ["[/", "\\]"],
-  ["[\\", "/]"],
-  ["[", "]"],
-  ["(", ")"],
-  ["{", "}"],
-  [">", "]"],
+const SHAPES: [open: string, close: string, shape: FlowShape][] = [
+  ["(((", ")))", "double-circle"],
+  ["((", "))", "circle"],
+  ["([", "])", "stadium"],
+  ["[[", "]]", "subroutine"],
+  ["[(", ")]", "cylinder"],
+  ["[/", "/]", "lean-right"],
+  ["[\\", "\\]", "lean-left"],
+  ["{{", "}}", "hexagon"],
+  ["[/", "\\]", "trapezoid"],
+  ["[\\", "/]", "trapezoid-alt"],
+  ["[", "]", "box"],
+  ["(", ")", "box"],
+  ["{", "}", "diamond"],
+  [">", "]", "flag"],
 ];
 
 /**
@@ -547,17 +572,17 @@ function reference(text: string): { ref: Ref; rest: string } | null {
   if (!id) return null;
   let rest = text.slice(id[0].length);
 
-  for (const [open, close] of SHAPES) {
+  for (const [open, close, shape] of SHAPES) {
     if (!rest.startsWith(open)) continue;
     const end = closing(rest, open.length, close);
     if (end === -1) continue;
     const inside = rest.slice(open.length, end);
     rest = rest.slice(end + close.length);
     const { label, note } = split(inside);
-    return { ref: { key: id[1], label, note }, rest };
+    return { ref: { key: id[1], label, note, shape }, rest };
   }
 
-  return { ref: { key: id[1], label: null, note: null }, rest };
+  return { ref: { key: id[1], label: null, note: null, shape: "box" }, rest };
 }
 
 /** Where `close` sits, skipping any inside quotes. */
@@ -614,6 +639,10 @@ function unquote(text: string): string {
  * rule keeps `--x` and `--o` arrowheads out of it. Inside the label a single
  * dash or equals sign is text, so `-- non-blocking -->` is a label rather than
  * a node called `non-blocking`.
+ *
+ * The head is kept: `>` an arrow, `o` a dot, `x` a cross, and none at all for
+ * `---`, which Mermaid draws as a bare line. Thick and dotted lines are still
+ * drawn as ordinary ones.
  */
 export function connector(text: string): { link: Link; rest: string } | null {
   const middle =
@@ -622,7 +651,7 @@ export function connector(text: string): { link: Link; rest: string } | null {
     );
   if (middle && middle[2].trim() !== "") {
     return {
-      link: { label: middle[2].trim(), both: middle[1] === "<" },
+      link: { label: middle[2].trim(), both: middle[1] === "<", end: ending(middle[3]) },
       rest: text.slice(middle[0].length),
     };
   }
@@ -633,9 +662,16 @@ export function connector(text: string): { link: Link; rest: string } | null {
     link: {
       label: plain[3] === undefined ? null : unquote(plain[3]) || null,
       both: plain[1] === "<",
+      end: ending(plain[2]),
     },
     rest: text.slice(plain[0].length),
   };
+}
+
+function ending(head: string | undefined): FlowEnd {
+  if (head === "o") return "circle";
+  if (head === "x") return "cross";
+  return head === ">" ? "arrow" : "none";
 }
 
 // ---------------------------------------------------------- sequence diagrams

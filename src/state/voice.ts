@@ -16,7 +16,8 @@
  *   the first time it's the permission dialog.
  * - **listening** — recording. Ends with a second press, a release after a
  *   hold, ⌘⇧D, or Escape to throw it away.
- * - **transcribing** — whisper.cpp is running on what was said.
+ * - **transcribing** — whisper.cpp is running on what was said, or the
+ *   transcription service picked in Settings › Voice is.
  */
 import { create } from "zustand";
 
@@ -111,7 +112,9 @@ export const useVoice = create<Voice>((set, get) => ({
     if (!status || mine !== attempt) return;
     const chosen = status.models.find((m) => m.id === status.model);
     if (!chosen) return;
-    if (!chosen.installed) {
+    // A transcription service needs no model here, so there's nothing to
+    // offer. Asking for 60 MB somebody has chosen not to use would be wrong.
+    if (status.dictation === "local" && !chosen.installed) {
       // A download already running is the answer to this press, not a
       // second question.
       if (!get().download) set({ phase: { kind: "offer", model: chosen } });

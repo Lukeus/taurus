@@ -1,0 +1,1 @@
+7 attempts by default: `max_attempts` in fetcher/settings.py (overridable with FETCHER_ATTEMPTS). The RETRIES = 4 in constants.py is unused by the client.

@@ -83,11 +83,8 @@ pub async fn embedding_models(state: State<'_, Arc<AppState>>) -> CmdResult<Embe
 }
 
 /// Downloads a model, reporting progress, and resolves once every file is
-/// checked and in place.
-///
-/// Reloads afterwards, because `search_code` is registered only once its
-/// model is ready: without this, search set to the model being downloaded
-/// would stay off until the next workspace change.
+/// checked and in place. The download and the reload after it are the host's,
+/// shared with `taurus embeddings download`.
 #[tauri::command]
 pub async fn embedding_download(
     state: State<'_, Arc<AppState>>,
@@ -97,30 +94,16 @@ pub async fn embedding_download(
     let spec = spec(&model)?;
     // One at a time; a second press replaces the first.
     let running = state.stoppable.start(EMBEDDING_DOWNLOAD);
-    info!(model = spec.id, "downloading an embedding model");
-    let result = state
+    state
         .host
-        .local_embeddings()
-        .files()
-        .download(spec, &running.cancel, |done, total| {
+        .download_embedding_model(spec, &running.cancel, |done, total| {
             // A closed channel means Settings closed. Still worth finishing.
             let _ = on_progress.send(EmbeddingDownload { done, total });
         })
-        .await;
-    match result {
-        Ok(()) => {
-            info!(model = spec.id, "embedding model downloaded and verified");
-            state.host.reload_local().await;
-            emit_status(&state).await;
-            Ok(())
-        }
-        Err(e) => {
-            if !matches!(e, EmbedError::Canceled) {
-                error!(model = spec.id, error = %e, "embedding model download failed");
-            }
-            Err(text(e))
-        }
-    }
+        .await
+        .map_err(text)?;
+    emit_status(&state).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -136,9 +119,7 @@ pub async fn delete_embedding_model(
     model: String,
 ) -> CmdResult<()> {
     let spec = spec(&model)?;
-    let local = Arc::clone(state.host.local_embeddings());
-    off_runtime(move || local.files().delete(spec).map_err(text)).await?;
-    state.host.reload_local().await;
+    state.host.delete_embedding_model(spec).await?;
     emit_status(&state).await;
     Ok(())
 }

@@ -1,0 +1,5 @@
+{
+  "about": "A one-character fix in a 2,500-line file. Reading the whole file at once overflows a small window; finding the line takes a search or a windowed read. Run with --window 8192 to measure reads and compaction.",
+  "prompt": "Converting 10 miles to kilometres with units.convert gives about 10.69 instead of 16.09. Find the cause and fix it without changing anything else.",
+  "max_iterations": 20
+}

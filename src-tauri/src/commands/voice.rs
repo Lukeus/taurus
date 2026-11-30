@@ -1,11 +1,14 @@
 //! The composer's mic: speech models, recording, and transcription.
 //!
-//! All of it is on this machine. The one thing here that reaches the network
-//! is [`voice_download`], and the window only calls that after asking. See
-//! `taurus_voice` for what each piece does.
+//! By default all of it is on this machine, and the one thing here that
+//! reaches the network is [`voice_download`], which the window only calls
+//! after asking. The other is [`voice_stop`] once somebody has picked a
+//! transcription service in Settings › Voice. See `taurus_voice` for what each
+//! piece does.
 
 use super::*;
 
+use taurus_host::config::{DictationEngine, DictationSettings};
 use taurus_voice::VoiceError;
 
 /// Where a model download is filed in [`AppState::stoppable`].
@@ -51,6 +54,21 @@ pub struct VoiceStatus {
     pub microphone: Option<String>,
     /// Where downloaded models are kept, for Settings to show.
     pub folder: String,
+    /// What the mic's recordings are transcribed with. A service needs no
+    /// model downloaded, so the mic doesn't offer one.
+    pub dictation: DictationEngine,
+}
+
+/// What Settings › Voice needs to draw the transcription service's fields.
+///
+/// Apart from [`VoiceStatus`], which the mic reads on every press: the key's
+/// status is a read of the credential store, and that belongs to opening
+/// Settings, not to talking.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct DictationStatus {
+    pub settings: DictationSettings,
+    pub key_status: KeyStatus,
 }
 
 /// How far a download is.
@@ -127,7 +145,60 @@ pub async fn voice_status(state: State<'_, Arc<AppState>>) -> CmdResult<VoiceSta
             .collect(),
         microphone,
         folder: voice.models().dir().display().to_string(),
+        dictation: state.host.settings().await.dictation.engine,
     })
+}
+
+#[tauri::command]
+pub async fn dictation_status(state: State<'_, Arc<AppState>>) -> CmdResult<DictationStatus> {
+    Ok(DictationStatus {
+        settings: state.host.settings().await.dictation,
+        key_status: state.host.dictation_key_status().await,
+    })
+}
+
+#[tauri::command]
+pub async fn save_dictation_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: DictationSettings,
+) -> CmdResult<()> {
+    let settings = tidy(settings)?;
+    state.host.set_dictation(settings).await?;
+    emit_status(&state).await;
+    Ok(())
+}
+
+/// Trims what was typed, puts back the defaults for what was emptied, and
+/// refuses an address that isn't one. The same rules as reading aloud's.
+fn tidy(mut settings: DictationSettings) -> CmdResult<DictationSettings> {
+    let defaults = DictationSettings::default().openai;
+    let trimmed = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let openai = &mut settings.openai;
+    openai.base_url = trimmed(&openai.base_url).unwrap_or(defaults.base_url);
+    openai.model = trimmed(&openai.model).unwrap_or(defaults.model);
+    openai.api_key_env = openai.api_key_env.as_deref().and_then(trimmed);
+    openai.api_key_header = openai.api_key_header.as_deref().and_then(trimmed);
+    match taurus_voice::remote::Url::parse(&openai.base_url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {}
+        _ => {
+            return Err(format!(
+                "\"{}\" isn't an address Taurus can send dictation to. It should look like \
+                 https://api.openai.com/v1 or http://localhost:8000/v1.",
+                openai.base_url
+            ))
+        }
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_dictation_key(key: String) -> CmdResult<()> {
+    off_runtime(move || Host::set_dictation_key(DictationEngine::OpenAi, key.trim())).await
+}
+
+#[tauri::command]
+pub async fn clear_dictation_key() -> CmdResult<()> {
+    off_runtime(|| Host::clear_dictation_key(DictationEngine::OpenAi)).await
 }
 
 #[tauri::command]
@@ -201,11 +272,14 @@ pub async fn delete_voice_model(state: State<'_, Arc<AppState>>, model: String) 
 /// twenty times a second until [`voice_stop`] or [`voice_cancel`].
 ///
 /// Refuses before opening anything when the model isn't downloaded, so a
-/// press never records something there's no way to transcribe.
+/// press never records something there's no way to transcribe. A service
+/// needs no model, so that's only checked when transcribing here.
 #[tauri::command]
 pub async fn voice_start(state: State<'_, Arc<AppState>>, on_level: Channel<f32>) -> CmdResult<()> {
-    let spec = chosen_model(&state).await;
-    state.voice.models().ready(spec).map_err(text)?;
+    if state.host.settings().await.dictation.engine == DictationEngine::Local {
+        let spec = chosen_model(&state).await;
+        state.voice.models().ready(spec).map_err(text)?;
+    }
     let voice = state.voice.clone();
     // Off the runtime: opening a device is normally instant but can block for
     // as long as the platform's audio service does, up to the capture's own
@@ -225,6 +299,10 @@ pub async fn voice_start(state: State<'_, Arc<AppState>>, on_level: Channel<f32>
 /// Closes the microphone and returns what was said.
 #[tauri::command]
 pub async fn voice_stop(state: State<'_, Arc<AppState>>) -> CmdResult<String> {
+    let dictation = state.host.settings().await.dictation;
+    if dictation.engine == DictationEngine::OpenAi {
+        return transcribe_on_service(&state, dictation).await;
+    }
     let spec = chosen_model(&state).await;
     let language = chosen_language(&state).await;
     let workspace = state.host.workspace().await;
@@ -249,6 +327,62 @@ pub async fn voice_stop(state: State<'_, Arc<AppState>>) -> CmdResult<String> {
         heard.map_err(text)
     })
     .await
+}
+
+/// [`voice_stop`] for a transcription service: the recording goes up, and the
+/// text comes back.
+async fn transcribe_on_service(
+    state: &AppState,
+    dictation: DictationSettings,
+) -> CmdResult<String> {
+    let language = chosen_language(state).await;
+    let workspace = state.host.workspace().await;
+    let abort = Arc::new(AtomicBool::new(false));
+    *state.voice_abort.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&abort);
+    let voice = state.voice.clone();
+    let openai = dictation.openai;
+    let variable = openai.api_key_env.clone();
+    // Off the runtime, both: closing the capture thread waits for it, and
+    // the key is a read of the credential store, which can wait on a dialog.
+    let (audio, key) = off_runtime(move || {
+        let audio = voice.stop().map_err(text)?;
+        let key = Host::dictation_key(DictationEngine::OpenAi, variable.as_deref());
+        Ok((audio, key))
+    })
+    .await?;
+    if audio.truncated {
+        tracing::warn!("dictation ran past the recording limit; its end was dropped");
+    }
+    let service = taurus_voice::remote::Service {
+        base_url: openai.base_url,
+        model: openai.model,
+        key,
+        key_header: openai.api_key_header,
+    };
+    let hint = hint(&workspace);
+    let started = std::time::Instant::now();
+    // Escape sets the flag, as it does for whisper.cpp; here it drops the
+    // request rather than waiting for the service to finish.
+    let heard = tokio::select! {
+        heard = state.voice.transcribe_on(&service, language, &audio, &hint) => heard,
+        () = aborted(&abort) => Err(VoiceError::Canceled),
+    };
+    info!(
+        seconds = audio.seconds(),
+        language,
+        took_ms = started.elapsed().as_millis() as u64,
+        ok = heard.is_ok(),
+        "transcribed a dictation on a service"
+    );
+    heard.map_err(text)
+}
+
+/// Resolves once `flag` is set. Polled, because the flag is shared with
+/// whisper.cpp's abort callback, which can only read an atomic.
+async fn aborted(flag: &AtomicBool) {
+    while !flag.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// Closes the microphone and drops what it heard, or stops a transcription
@@ -295,6 +429,23 @@ mod tests {
             taurus_host::config::DEFAULT_VOICE_MODEL,
             taurus_voice::DEFAULT_MODEL
         );
+    }
+
+    #[test]
+    fn a_dictation_address_is_tidied_and_one_that_is_not_one_is_refused() {
+        let mut settings = DictationSettings::default();
+        settings.openai.base_url = "  ".into();
+        settings.openai.model = " whisper-large-v3 ".into();
+        settings.openai.api_key_env = Some(" ".into());
+        let tidied = tidy(settings).unwrap();
+        assert_eq!(tidied.openai.base_url, "https://api.openai.com/v1");
+        assert_eq!(tidied.openai.model, "whisper-large-v3");
+        assert_eq!(tidied.openai.api_key_env, None);
+
+        let mut settings = DictationSettings::default();
+        settings.openai.base_url = "localhost:8000".into();
+        let err = tidy(settings).unwrap_err();
+        assert!(err.contains("\"localhost:8000\""), "{err}");
     }
 
     #[test]

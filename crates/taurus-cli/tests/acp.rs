@@ -23,15 +23,25 @@ struct Editor {
 
 impl Editor {
     async fn start(server: &MockServer) -> Self {
+        Self::start_with(server, json!({})).await
+    }
+
+    /// Started against a model with `overrides` on top of the usual config,
+    /// such as one that can't read images.
+    async fn start_with(server: &MockServer, overrides: Value) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
+        let mut model = json!({ "id": "scripted", "native_tools": true, "context_length": 32000 });
+        for (key, value) in overrides.as_object().unwrap() {
+            model[key] = value.clone();
+        }
         std::fs::write(
             home.path().join("providers.json"),
             json!([{
                 "id": "fake",
                 "kind": "open_ai_compatible",
                 "base_url": server.uri(),
-                "models": [{ "id": "scripted", "native_tools": true, "context_length": 32000 }]
+                "models": [model]
             }])
             .to_string(),
         )
@@ -391,4 +401,164 @@ async fn the_agent_exits_when_the_editor_goes_even_mid_question() {
         exited.is_ok(),
         "taurus acp was still running after its editor went"
     );
+}
+
+/// A PNG as far as anything checks: the signature, then bytes.
+const PNG: &str = "iVBORw0KGgphbmQgdGhlbiBzb21lIHBpeGVscw==";
+
+#[tokio::test]
+async fn an_image_in_the_prompt_reaches_the_model() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(says("A screenshot."))
+        .mount(&server)
+        .await;
+    let mut editor = Editor::start(&server).await;
+    let init = editor
+        .call(
+            0,
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        )
+        .await;
+    assert_eq!(
+        init["result"]["agentCapabilities"]["promptCapabilities"]["image"], true,
+        "{init}"
+    );
+    let cwd = editor.workspace.clone();
+    let session = editor.open_in(1, &cwd).await;
+
+    let done = editor
+        .call(
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "mimeType": "image/png", "data": PNG},
+            ]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert_eq!(editor.said(), "A screenshot.");
+
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let user = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+    let parts = user["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{user}"));
+    // Where the picture sits among the parts is the OpenAI adapter's choice,
+    // so only that both arrived is asserted here.
+    let image = parts
+        .iter()
+        .find(|p| p["type"] == "image_url")
+        .unwrap_or_else(|| panic!("no image in {user}"));
+    assert_eq!(
+        image["image_url"]["url"],
+        format!("data:image/png;base64,{PNG}")
+    );
+    assert!(
+        parts.iter().any(|p| p["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("what is this?"))),
+        "{user}"
+    );
+}
+
+#[tokio::test]
+async fn an_image_for_a_model_that_cannot_see_is_said_and_nothing_is_sent() {
+    let server = MockServer::start().await;
+    let mut editor = Editor::start_with(&server, json!({"vision": false})).await;
+    let session = editor.open().await;
+    let done = editor
+        .call(
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "image", "mimeType": "image/png", "data": PNG},
+            ]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert!(
+        editor.said().contains("cannot read images"),
+        "{}",
+        editor.said()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_plan_reaches_the_editor_and_a_finished_one_is_cleared_next_turn() {
+    let server = MockServer::start().await;
+    let arguments = json!({"steps": [
+        {"text": "Read the parser", "state": "done"},
+        {"text": "Add the token type", "state": "done"},
+    ]})
+    .to_string();
+    let call = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+        "index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "update_plan", "arguments": arguments}
+    }]}}]});
+    let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(&[call, stop]))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(says("Done."))
+        .mount(&server)
+        .await;
+    let mut editor = Editor::start(&server).await;
+    let session = editor.open().await;
+
+    let done = editor
+        .call(
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "add a token"}]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let plans: Vec<&Value> = editor
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "plan")
+        .collect();
+    assert_eq!(plans.len(), 1, "{:?}", editor.updates);
+    assert_eq!(
+        plans[0]["entries"],
+        json!([
+            {"content": "Read the parser", "priority": "medium", "status": "completed"},
+            {"content": "Add the token type", "priority": "medium", "status": "completed"},
+        ])
+    );
+
+    // The next turn starts without it, in Taurus and in the editor.
+    editor.updates.clear();
+    let done = editor
+        .call(
+            3,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "thanks"}]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let first_plan = editor
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "plan")
+        .expect("the finished plan is cleared");
+    assert_eq!(first_plan["entries"], json!([]));
 }

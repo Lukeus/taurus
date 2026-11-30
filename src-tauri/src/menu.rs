@@ -60,7 +60,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     // said "About taurus-app" and "Quit taurus-app" — the binary's name, which
     // is what macOS reads when an item brings no text of its own, and which the
     // bundle keeps — so every item that names the app is given the name here.
-    let name = config.product_name.clone().unwrap_or_else(|| pkg.name.clone());
+    let name = config
+        .product_name
+        .clone()
+        .unwrap_or_else(|| pkg.name.clone());
     let about = AboutMetadata {
         name: Some(name.clone()),
         version: Some(pkg.version.to_string()),
@@ -151,7 +154,12 @@ mod tests {
 
     #[test]
     fn every_id_is_unique() {
-        let mut ids: Vec<&str> = APP.iter().chain(FILE).chain(VIEW).map(|(id, ..)| *id).collect();
+        let mut ids: Vec<&str> = APP
+            .iter()
+            .chain(FILE)
+            .chain(VIEW)
+            .map(|(id, ..)| *id)
+            .collect();
         ids.push("docs");
         let count = ids.len();
         ids.sort_unstable();

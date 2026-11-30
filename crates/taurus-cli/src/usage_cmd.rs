@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use taurus_host::usage::{self, UsageReport};
+use taurus_host::usage::{self, SchemaCost, UsageReport};
 
 pub use taurus_host::usage::Fixed;
 
@@ -161,32 +161,44 @@ fn print_fixed(report: &UsageReport) {
         format!("{} tool schemas", report.schemas.len()),
         thousands(report.schema_tokens())
     );
-
-    if report.schemas.is_empty() {
-        return;
+    // Beside the total rather than in it: on this model's window these go out
+    // by name until the conversation loads one, so adding them in would
+    // overstate every request by exactly what deferring them saves.
+    if !report.on_demand.is_empty() {
+        println!(
+            "  {:<26} {:>6}  not counted until loaded",
+            format!("{} loaded on demand", report.on_demand.len()),
+            thousands(report.on_demand_tokens())
+        );
     }
-    println!("\nHeaviest tool schemas");
-    for schema in report.schemas.iter().take(SCHEMAS_LISTED) {
+
+    if !report.schemas.is_empty() {
+        println!("\nHeaviest tool schemas");
+        print_schemas(&report.schemas);
+    }
+    if !report.on_demand.is_empty() {
+        println!("\nLoaded on demand");
+        print_schemas(&report.on_demand);
+    }
+    if !report.schemas.is_empty() || !report.on_demand.is_empty() {
+        println!(
+            "\nTurn off what this workspace does not use with `disabled_tools` in settings.json."
+        );
+    }
+}
+
+/// The first few of `schemas`, and what the rest add up to.
+fn print_schemas(schemas: &[SchemaCost]) {
+    for schema in schemas.iter().take(SCHEMAS_LISTED) {
         println!("  {:<26} {:>6}", schema.name, thousands(schema.tokens));
     }
     // Said rather than left implied: a list that stops without saying so
     // reads as the whole list, and the tools it hid are exactly the ones
     // somebody deciding what to turn off would want to know about.
-    if let Some(rest) = report
-        .schemas
-        .len()
-        .checked_sub(SCHEMAS_LISTED)
-        .filter(|n| *n > 0)
-    {
-        let hidden: u32 = report
-            .schemas
-            .iter()
-            .skip(SCHEMAS_LISTED)
-            .map(|s| s.tokens)
-            .sum();
+    if let Some(rest) = schemas.len().checked_sub(SCHEMAS_LISTED).filter(|n| *n > 0) {
+        let hidden: u32 = schemas.iter().skip(SCHEMAS_LISTED).map(|s| s.tokens).sum();
         println!("  {:<26} {:>6}", format!("{rest} more"), thousands(hidden));
     }
-    println!("\nTurn off what this workspace does not use with `disabled_tools` in settings.json.");
 }
 
 /// `1234567` as `1,234,567`. Token counts are read, not computed with, and the

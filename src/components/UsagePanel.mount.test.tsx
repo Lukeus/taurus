@@ -38,6 +38,7 @@ const report = (patch: Partial<UsageReport> = {}): UsageReport => ({
   repeat_tokens: 0,
   system_prompt: 3_400,
   schemas: [{ name: "run_command", tokens: 900 }],
+  on_demand: [],
   ...patch,
 });
 
@@ -194,6 +195,23 @@ describe("the context account", () => {
     );
     const ui = await mount();
     expect(ui.text()).toContain("4 more");
+  });
+
+  it("keeps tools that wait to be loaded out of what every request carries", async () => {
+    // On a window where MCP tools are offered by name, adding them to the
+    // fixed cost would overstate every request by what deferring saves.
+    invoke.mockResolvedValue(
+      report({ on_demand: [{ name: "mcp__web__search", tokens: 4_000 }] }),
+    );
+    const ui = await mount();
+    expect(ui.text()).toContain("1 loaded on demand");
+    expect(ui.text()).toContain("mcp__web__search");
+    expect(ui.text()).toContain("Sent again with every request~4.3k");
+  });
+
+  it("says nothing about loading on demand when nothing waits", async () => {
+    invoke.mockResolvedValue(report());
+    expect((await mount()).text()).not.toContain("loaded on demand");
   });
 
   it("reports a backend that could not answer rather than staying blank", async () => {

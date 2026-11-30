@@ -69,7 +69,7 @@ cargo install --path crates/taurus-cli
 taurus repl                                     # interactive
 taurus run "summarize the modules in src/"      # one-shot
 taurus run --json "count the rust files" | jq   # for scripts
-taurus run --plan "split the parser in two"     # plan first, approve, then do it
+taurus run --plan "split the parser in two"     # plan first, approve, then do it (/plan in the REPL)
 taurus acp                                      # inside Zed or a JetBrains IDE, over ACP
 taurus rewind --to last                         # undo what the last turn wrote
 taurus fork --at last                           # try it again, keeping the first try
@@ -418,7 +418,7 @@ crates/
   taurus-watch/             Workspace file watching that says what changed or admits it can't
   taurus-lsp/               Language-server diagnostics for what the file tools just wrote
   taurus-data/              Reading, profiling, and transforming tabular files, behind one engine trait
-  taurus-voice/             Dictation: microphone capture, whisper.cpp transcription
+  taurus-voice/             Dictation: microphone capture, whisper.cpp or a service transcribing it
   taurus-speech/            Reading aloud: the speakable-text filter, voices, playback
   taurus-webshot/           A picture of the app's webview, for looking at a preview (macOS)
   taurus-core/              Session state, the agent loop, sub-agents

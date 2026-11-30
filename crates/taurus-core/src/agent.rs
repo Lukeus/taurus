@@ -5,6 +5,7 @@
 //! about Ollama, Tauri, or React: it drives [`Provider`] and [`ToolRegistry`]
 //! and reports progress on a channel.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use taurus_tools::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn, Instrument};
 
+use crate::deferred::DeferTools;
 use crate::event::{truncate_for_ui, ResultImage, UiEvent};
 use crate::session::{split_for_compaction, Session, TrimRules};
 
@@ -206,6 +208,8 @@ pub struct AgentConfig {
     /// 200k costs a fifth of that. It also sizes what one tool answer may take
     /// (see [`OutputBudget`]), for the same reason.
     pub context_limit: Option<u32>,
+    /// When a tool that can wait to be loaded does. See [`crate::deferred`].
+    pub defer_tools: DeferTools,
 }
 
 /// Asked once per turn, when the model stops having changed files it never
@@ -230,6 +234,23 @@ fn checks_nudge(checks: &[String]) -> String {
         "You changed files, and your plan says how to check them. These haven't been run since \
          your last change:\n{list}\nRun them now. If one can't be run here, say why in one line \
          and stop."
+    )
+}
+
+/// Asked once per turn, when the model stops having changed files and the
+/// last check it ran since then failed.
+///
+/// The verify nudge asks whether anything ran after the last edit, and a test
+/// run that failed is something that ran. Measured on the eval suite's paging
+/// task: a 9B model edited, ran the tests, read two failures, and reported the
+/// bug fixed. Same way out as the others — a failure that's expected, or in
+/// code the turn didn't touch, is the model's to explain, not to chase.
+fn failed_check_nudge(command: &str, code: i32) -> String {
+    format!(
+        "The last check you ran failed: `{command}` exited with code {code}, and nothing has \
+         changed since. Work isn't finished while its check fails. Fix what it reports and run \
+         it again. If the failure is expected, or has nothing to do with what you changed, say \
+         so in one line and stop."
     )
 }
 
@@ -349,6 +370,7 @@ impl Default for AgentConfig {
             capture: crate::telemetry::Capture::MetadataOnly,
             context_strategy: crate::relay::ContextStrategy::Compact,
             context_limit: None,
+            defer_tools: DeferTools::Auto,
         }
     }
 }
@@ -648,8 +670,12 @@ pub struct Agent {
     /// A `OnceLock` rather than a field set in [`Agent::new`] because it is
     /// worth nothing to an agent whose turns never fill a window, and
     /// answering it means rendering every tool schema to a string. See
-    /// [`Agent::request_overhead`].
-    overhead: std::sync::OnceLock<u32>,
+    /// [`Agent::request_overhead`]. The system prompt's, and each offered
+    /// tool's by name.
+    overhead: std::sync::OnceLock<(u32, BTreeMap<String, u32>)>,
+    /// The deferrable tools that wait to be loaded, decided once the window
+    /// is known. See [`Agent::settle_deferral`].
+    deferred: std::sync::OnceLock<BTreeSet<String>>,
     /// The conversation is planning: [`PLANNING_NOTE`] rides on every request,
     /// and the nudges about unverified writes and open steps give way to one
     /// about a missing plan. See [`Agent::with_planning`].
@@ -664,6 +690,18 @@ pub struct Agent {
     lost_usage: std::sync::Mutex<TokenUsage>,
 }
 
+/// The part of a model's window of `model_window` a turn works in, under
+/// [`AgentConfig::context_limit`] `limit`.
+///
+/// Public because the usage report needs the same window the agent decides
+/// deferral on, and the two must not work it out differently.
+pub fn working_window(model_window: u32, limit: Option<u32>) -> u32 {
+    match limit {
+        Some(limit) if limit > 0 && model_window > 0 => model_window.min(limit),
+        _ => model_window,
+    }
+}
+
 /// What a completed turn produced.
 #[derive(Debug)]
 pub struct TurnOutcome {
@@ -675,10 +713,18 @@ pub struct TurnOutcome {
 impl Agent {
     pub fn new(
         provider: Arc<dyn Provider>,
-        registry: ToolRegistry,
+        mut registry: ToolRegistry,
         tools: ToolContext,
         config: AgentConfig,
     ) -> Self {
+        // Registered whenever there is something it could load, and offered
+        // only once that is decided — see `Agent::settle_deferral`. Not for an
+        // agent given a fixed set: what it was given is what it needs.
+        if config.allowed_tools.is_empty() && config.defer_tools != DeferTools::Never {
+            if let Some(load) = crate::deferred::LoadTools::for_registry(&registry) {
+                registry.register(Arc::new(load));
+            }
+        }
         Self {
             provider,
             registry,
@@ -687,6 +733,7 @@ impl Agent {
             plan: None,
             recorder: None,
             overhead: std::sync::OnceLock::new(),
+            deferred: std::sync::OnceLock::new(),
             planning: false,
             cut_off: std::sync::Mutex::new(None),
             lost_usage: std::sync::Mutex::new(TokenUsage::default()),
@@ -1037,6 +1084,9 @@ impl Agent {
         // would see every round differ from the one before it. Bounded by the
         // iteration ceiling, since anything succeeding clears it.
         let mut failures: Vec<Vec<FailedCall>> = Vec::new();
+        // The other way to go round in circles: asking a question already
+        // answered. Nothing fails, so `failures` never sees it.
+        let mut rereads = Rereads::default();
 
         // Whether this turn has changed files without running anything since.
         // See `verify_nudge`.
@@ -1053,6 +1103,9 @@ impl Agent {
         // The commands run since the last write, which is what a plan step's
         // `check` is held against. See `PlanBoard::unrun_checks`.
         let mut ran: Vec<String> = Vec::new();
+        // The last check run since the last write, when it exited non-zero:
+        // the command and its code. See `failed_check_nudge`.
+        let mut failed_check: Option<(String, i32)> = None;
         // A summarization that failed will fail again on the next iteration for
         // the same reason — the provider, the model, or the shape of the
         // request — and a session over budget asks on every one of them. One
@@ -1150,7 +1203,7 @@ impl Agent {
                     let counted = error.overflowing_tokens().unwrap_or(window).max(window);
                     let estimated = session
                         .calibrated(session.estimated_tokens())
-                        .saturating_add(self.request_overhead());
+                        .saturating_add(self.request_overhead(&session.messages));
                     let shrink = (estimated as f32 / counted as f32).clamp(0.05, 1.0);
                     summarizing = self
                         .compact_if_needed(
@@ -1177,7 +1230,7 @@ impl Agent {
             // Before the answer is pushed: what the provider counted is what
             // was sent, and the estimate it is paired with has to be of the
             // same messages. See `Session::record_request`.
-            session.record_request(usage.input_tokens, self.request_overhead());
+            session.record_request(usage.input_tokens, self.request_overhead(&session.messages));
             session.add_usage(self.provider.id(), &session.model.clone(), usage);
 
             let has_tools = assistant.has_tool_use();
@@ -1263,6 +1316,7 @@ impl Agent {
                     unverified,
                     &ran,
                     captured > started_with,
+                    failed_check.as_ref(),
                     &mut nudged,
                     &mut plan_nudged,
                 ) {
@@ -1358,16 +1412,28 @@ impl Agent {
                 // model was told it had not run anything since — one line after
                 // it ran the tests and reported them passing.
                 let checked = self.checked_with_nothing_written_after(&assistant);
+                let (rewrote, commands) = self.commands_after_last_write(&assistant);
+                // `wrote` is the count of files the log has seen, and a second
+                // edit to a file the turn already changed doesn't move it — so
+                // edit, test, edit the same file again, stop, was never asked
+                // to check. A file tool's own write counts too, once the log
+                // has seen the turn change something.
                 if checked {
                     unverified = false;
-                } else if wrote {
+                } else if wrote || (rewrote && now > started_with) {
                     unverified = true;
                 }
-                let (rewrote, commands) = self.commands_after_last_write(&assistant);
                 if rewrote || (wrote && !checked) {
                     ran.clear();
                 }
                 ran.extend(commands);
+                if let Some(outcome) = self.last_check_outcome(&assistant, &results) {
+                    failed_check = outcome;
+                } else if wrote {
+                    // A command that wrote, with no exit code to read: whatever
+                    // failed before has been worked on since.
+                    failed_check = None;
+                }
             }
 
             // Checked before the results are pushed, so the transcript ends on
@@ -1400,42 +1466,75 @@ impl Agent {
                 relay.observe_round(&assistant, repeats, &|name| self.is_read(name));
             }
 
+            // One short of the limit, the model hears what the next identical
+            // failure will do. Stopping cold at the limit, as this used to,
+            // left a model that would have changed course on being told no
+            // chance to — and a turn that ends on the stall notice is one the
+            // person has to restart by hand.
+            if let Some(warning) = stall_warning(repeats, self.config.stall_limit) {
+                results.push(ContentBlock::text(warning));
+            }
+            let asked_again = rereads.observe(&assistant, &results, &|name| self.is_read(name));
+            if !asked_again.is_empty() {
+                results.push(ContentBlock::text(reread_note(&asked_again)));
+            }
+
+            // "The same failure", not "the same call": what is counted is a
+            // round arriving at an outcome it has already reached, which a
+            // reworded retry of one call does as surely as sending it twice.
+            // See `FailedCall::repeats`.
+            let stalled =
+                (self.config.stall_limit > 0 && repeats >= self.config.stall_limit).then(|| {
+                    format!(
+                        "Stopped after the same failure came back {repeats} times with nothing \
+                         succeeding in between. Nothing about it will succeed on a further \
+                         attempt; a different approach is needed, or the obstacle needs \
+                         reporting."
+                    )
+                });
+            // A tool that ends the turn — a delegate's `finish` — ends it
+            // here, with its result on record. The nudges a plain answer would
+            // have met still apply: a delegate that reports done on work it
+            // never ran gets asked to check it, and reports again.
+            let nudge = if ended && stalled.is_none() {
+                self.owed_nudge(
+                    unverified,
+                    &ran,
+                    captured > started_with,
+                    failed_check.as_ref(),
+                    &mut nudged,
+                    &mut plan_nudged,
+                )
+            } else {
+                None
+            };
+            // Both ride in the round's results rather than following them as a
+            // message of their own: two user messages side by side is a shape
+            // a strict chat template can refuse. Decided before the push,
+            // because the transcript only appends, and a message changed after
+            // it's written is changed in memory alone. The stop notice is
+            // recorded so a resumed session can see why it stopped rather than
+            // finding a turn that simply ends.
+            if let Some(message) = &stalled {
+                results.push(ContentBlock::text(message.clone()));
+            }
+            if let Some(nudge) = nudge.clone() {
+                results.push(ContentBlock::text(nudge));
+            }
+
             session.push(Message::new(Role::User, results));
             // Once a round, so a long delegation that dies half way through
             // leaves the rounds it did finish rather than nothing at all.
             self.persist(session).await;
 
-            if self.config.stall_limit > 0 && repeats >= self.config.stall_limit {
-                // "The same failure", not "the same call": what is counted is a
-                // round arriving at an outcome it has already reached, which a
-                // reworded retry of one call does as surely as sending it
-                // twice. See `FailedCall::repeats`.
-                let message = format!(
-                    "Stopped after the same failure came back {repeats} times with nothing \
-                     succeeding in between. Nothing about it will succeed on a further attempt; a \
-                     different approach is needed, or the obstacle needs reporting."
-                );
-                // Recorded in the transcript, so a resumed session can see why
-                // it stopped rather than finding a turn that simply ends.
-                session.push(Message::user(message.clone()));
+            if let Some(message) = stalled {
                 let _ = ui.send(UiEvent::Error { message }).await;
                 info!(repeats, "stopping a stalled turn");
                 return Err(AgentError::Stalled(repeats));
             }
 
-            // A tool that ends the turn — a delegate's `finish` — ends it
-            // here, with its result on record. The nudges a plain answer would
-            // have met still apply: a delegate that reports done on work it
-            // never ran gets asked to check it, and reports again.
             if ended {
-                if let Some(nudge) = self.owed_nudge(
-                    unverified,
-                    &ran,
-                    captured > started_with,
-                    &mut nudged,
-                    &mut plan_nudged,
-                ) {
-                    session.push(Message::user(nudge));
+                if nudge.is_some() {
                     continue;
                 }
                 let _ = ui
@@ -1745,7 +1844,18 @@ impl Agent {
     /// itself, and [`Agent::request_overhead`], which prices it. A budget
     /// computed over a different set than the one being sent is a budget for
     /// a request nobody made.
-    fn request_tools(&self) -> Vec<ToolDef> {
+    ///
+    /// Less the deferred tools `messages` hasn't loaded. See
+    /// [`crate::deferred`].
+    fn request_tools(&self, messages: &[Message]) -> Vec<ToolDef> {
+        let withheld = self.withheld(messages);
+        let mut tools = self.offered_tools();
+        tools.retain(|def| !withheld.contains(&def.name));
+        tools
+    }
+
+    /// Every tool this agent may call, deferred or not.
+    fn offered_tools(&self) -> Vec<ToolDef> {
         if self.config.allowed_tools.is_empty() {
             self.registry.definitions()
         } else {
@@ -1760,7 +1870,10 @@ impl Agent {
     /// as it stands on iteration nine, including the step it marked done on
     /// iteration eight.
     fn build_request(&self, session: &Session, vision: bool, window: Option<u32>) -> ChatRequest {
-        let tools = self.request_tools();
+        if let Some(window) = window {
+            self.settle_deferral(window);
+        }
+        let tools = self.request_tools(&session.messages);
 
         let mut messages = if vision {
             session.messages.clone()
@@ -1970,6 +2083,7 @@ impl Agent {
         unverified: bool,
         ran: &[String],
         wrote_this_turn: bool,
+        failed_check: Option<&(String, i32)>,
         nudged: &mut bool,
         plan_nudged: &mut bool,
     ) -> Option<String> {
@@ -2001,6 +2115,15 @@ impl Agent {
                 });
             }
         }
+        // Shares the verify nudge's once: both say the work isn't checked,
+        // and a model told so twice in one turn is being argued with.
+        if !*nudged && self.config.verify_changes && wrote_this_turn {
+            if let Some((command, code)) = failed_check {
+                *nudged = true;
+                info!(%command, code, "asking the model about the check that failed");
+                return Some(failed_check_nudge(command, *code));
+            }
+        }
         if !*plan_nudged && self.plan.as_ref().is_some_and(|b| b.unfinished()) {
             *plan_nudged = true;
             info!("asking the model to close the steps it left open");
@@ -2012,7 +2135,7 @@ impl Agent {
     /// The tool this turn offers that ends it, if there is one. See
     /// [`taurus_tools::Tool::ends_turn`].
     fn ending_tool(&self) -> Option<String> {
-        self.request_tools()
+        self.offered_tools()
             .into_iter()
             .map(|def| def.name)
             .find(|name| self.registry.get(name).is_some_and(|t| t.ends_turn()))
@@ -2103,6 +2226,47 @@ impl Agent {
             }
         }
         (wrote, commands)
+    }
+
+    /// How this round leaves the last check: `Some(Some(..))` when the last
+    /// thing it did was a check that exited non-zero, `Some(None)` when it was
+    /// a check that passed or a write, and `None` when it did neither, so the
+    /// state from earlier rounds stands.
+    ///
+    /// Only exit codes count. A command started in the background, or one that
+    /// timed out, says nothing about whether the work is right yet.
+    fn last_check_outcome(
+        &self,
+        assistant: &Message,
+        results: &[ContentBlock],
+    ) -> Option<Option<(String, i32)>> {
+        let mut outcome = None;
+        for (id, name, input) in assistant.tool_uses() {
+            let Some(tool) = self.registry.get(name) else {
+                continue;
+            };
+            if tool.checks_work() {
+                let Some(command) = input.get("command").and_then(|c| c.as_str()) else {
+                    continue;
+                };
+                let code = results.iter().find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error: false,
+                        content,
+                    } if tool_use_id == id => exit_code(&content.to_text()),
+                    _ => None,
+                });
+                match code {
+                    Some(0) => outcome = Some(None),
+                    Some(code) => outcome = Some(Some((command.to_string(), code))),
+                    None => {}
+                }
+            } else if tool.changes_files(input) {
+                outcome = Some(None);
+            }
+        }
+        outcome
     }
 
     fn checked_with_nothing_written_after(&self, assistant: &Message) -> bool {
@@ -2241,10 +2405,7 @@ impl Agent {
     /// The part of the model's window this turn works in. See
     /// [`AgentConfig::context_limit`].
     fn working_window(&self, model_window: u32) -> u32 {
-        match self.config.context_limit {
-            Some(limit) if limit > 0 && model_window > 0 => model_window.min(limit),
-            _ => model_window,
-        }
+        working_window(model_window, self.config.context_limit)
     }
 
     /// What the recent messages kept verbatim cost, calibrated: the part of
@@ -2309,6 +2470,7 @@ impl Agent {
             return summarizing;
         };
         let window = self.working_window(caps.context_length);
+        self.settle_deferral(window);
         // `shrink` is below one only when a request that was estimated to fit
         // didn't: the budget is cut by how far out the estimate was.
         let budget = (window.saturating_sub(self.reply_reserve(window)) as f32 * shrink) as u32;
@@ -2318,7 +2480,7 @@ impl Agent {
         // was quietly paying for them. It cannot: what they cost is a fact
         // about how much configuration a workspace has, and the headroom is a
         // fraction of a window.
-        let overhead = self.request_overhead();
+        let overhead = self.request_overhead(&session.messages);
         let used = session
             .calibrated(session.estimated_tokens())
             .saturating_add(overhead);
@@ -2472,6 +2634,44 @@ impl Agent {
             return summarizing;
         }
 
+        // When the newest round's own results are what won't fit, cut them to
+        // the room the rest leaves and tell the model to ask for less. Nothing
+        // below can: summarizing and handing over both keep the latest round
+        // whole, and with nothing older to work on they don't run at all — the
+        // usual shape of this, one early read on a small window. Sent whole,
+        // it's a request the backend refuses and the turn ends on. See
+        // `Session::fit_latest_results`.
+        let tail = self.tail_tokens(session, window, keep_tokens);
+        if tail.saturating_add(overhead) >= budget {
+            let latest = session.messages.last().map_or(0, |m| {
+                session.calibrated(crate::session::estimate_message(m))
+            });
+            let rest = tail.saturating_sub(latest);
+            // A twentieth short of the edge, for the estimate's own error.
+            let room = budget.saturating_sub(overhead).saturating_sub(rest);
+            let cut = session.fit_latest_results(room - room / 20);
+            if !cut.is_empty() {
+                info!(
+                    results = cut.results,
+                    tokens_saved = cut.tokens_saved,
+                    "cut this round's results to fit the window"
+                );
+                let _ = ui
+                    .send(UiEvent::ContextTrimmed {
+                        results: cut.results,
+                        tokens_saved: cut.tokens_saved,
+                    })
+                    .await;
+                if session
+                    .calibrated(session.estimated_tokens())
+                    .saturating_add(overhead)
+                    < budget
+                {
+                    return summarizing;
+                }
+            }
+        }
+
         // A handover can't fail the way a summary can: the parts of the brief
         // the harness writes don't need a model, and the tail the size check
         // below protects is dropped rather than kept.
@@ -2524,14 +2724,33 @@ impl Agent {
         }
 
         info!(drop_count, "compacting session history");
-        let older = fits_to_summarize(
-            session,
-            &session.messages[..drop_count],
-            budget.saturating_sub(overhead),
+        // Gathered from everything being replaced, not only the part the
+        // summarizer is shown: these cost no request, so nothing about the
+        // window limits them.
+        let replaced = &session.messages[..drop_count];
+        let changed_by_turn = match &self.tools.checkpoints {
+            Some(recorder) => recorder.changed_paths().await,
+            None => Vec::new(),
+        };
+        let trail = crate::trail::FileTrail::gather(
+            replaced,
+            &crate::trail::Judge {
+                reads: &|name| self.is_read(name),
+                writes: &|name| {
+                    self.registry
+                        .get(name)
+                        .is_some_and(|tool| tool.effect() == Effect::Write)
+                },
+                is_file: &|path| self.tools.workspace.join(path).is_file(),
+            },
+            &changed_by_turn,
         );
+        let request = crate::trail::request_section(relay.request.as_deref(), replaced);
+        let updating = crate::trail::updates_a_summary(replaced);
+        let older = fits_to_summarize(session, replaced, budget.saturating_sub(overhead));
         let mut asked = TokenUsage::default();
         let summary = self
-            .summarize(&session.model, &session.id, older, &mut asked)
+            .summarize(&session.model, &session.id, older, updating, &mut asked)
             .await;
         // Billed whether or not it worked, so counted either way. It used to be
         // counted never: the summary is not in the transcript, and neither was
@@ -2564,7 +2783,11 @@ impl Agent {
 
         session.summarize_front(
             drop_count,
-            Message::user(format!("Summary of the earlier conversation:\n\n{summary}")),
+            Message::user(format!(
+                "{}\n\n{request}{summary}{}",
+                crate::trail::SUMMARY_PREFIX,
+                trail.render()
+            )),
         );
 
         let _ = ui
@@ -2590,24 +2813,66 @@ impl Agent {
     /// a sub-agent is given a handful, and charging it for the whole registry
     /// would have it summarizing against a window it was never spending.
     ///
-    /// Memoized, because it is asked on every iteration and nothing it reads
-    /// changes within a turn — the system prompt is fixed at construction and
-    /// the registry is not edited while a turn runs — while `definitions()`
-    /// clones every schema to answer.
-    fn request_overhead(&self) -> u32 {
-        *self.overhead.get_or_init(|| {
+    /// And over the tools `messages` has loaded: a deferred tool costs nothing
+    /// until it is. See [`crate::deferred`].
+    ///
+    /// The prices are memoized, because they are asked on every iteration and
+    /// nothing they read changes within a turn — the system prompt is fixed at
+    /// construction and the registry is not edited while a turn runs — while
+    /// `definitions()` clones every schema to answer. Which of them are summed
+    /// is worked out per call, since a load changes that mid-turn.
+    fn request_overhead(&self, messages: &[Message]) -> u32 {
+        let (system, tools) = self.overhead.get_or_init(|| {
             let system = crate::session::estimate_tokens(&self.config.system_prompt);
-            let tools: u32 = self
-                .request_tools()
+            let tools = self
+                .offered_tools()
                 .iter()
-                .map(|tool| {
-                    crate::session::estimate_tokens(&tool.name)
-                        + crate::session::estimate_tokens(&tool.description)
-                        + crate::session::estimate_tokens(&tool.input_schema.to_string())
-                })
-                .sum();
-            system.saturating_add(tools)
-        })
+                .map(|def| (def.name.clone(), crate::deferred::definition_cost(def)))
+                .collect();
+            (system, tools)
+        });
+        let withheld = self.withheld(messages);
+        let tools: u32 = tools
+            .iter()
+            .filter(|(name, _)| !withheld.contains(*name))
+            .map(|(_, cost)| cost)
+            .sum();
+        system.saturating_add(tools)
+    }
+
+    /// Decides, once, which deferrable tools wait to be loaded. Called with
+    /// the window wherever one is first known, before anything is sent or
+    /// priced. An agent that never learns its window defers nothing.
+    fn settle_deferral(&self, window: u32) {
+        self.deferred.get_or_init(|| {
+            if self.registry.get(crate::deferred::LOAD_TOOLS).is_none() {
+                return BTreeSet::new();
+            }
+            let tools = crate::deferred::decide(&self.registry, self.config.defer_tools, window);
+            if tools.is_empty() {
+                return BTreeSet::new();
+            }
+            let cost: u32 = tools.values().sum();
+            info!(
+                tools = tools.len(),
+                tokens = cost,
+                window,
+                "offering tools by name until they're loaded"
+            );
+            tools.into_keys().collect()
+        });
+    }
+
+    /// The tools left out of a request over `messages`: the deferred ones it
+    /// hasn't loaded, or `load_tools` itself when nothing is deferred.
+    fn withheld(&self, messages: &[Message]) -> BTreeSet<String> {
+        match self.deferred.get().filter(|d| !d.is_empty()) {
+            Some(deferred) => {
+                let loaded = crate::deferred::loaded(messages, deferred);
+                deferred.difference(&loaded).cloned().collect()
+            }
+            None => BTreeSet::from([crate::deferred::LOAD_TOOLS.to_string()]),
+        }
     }
 
     /// Whether a repeat of this tool asks the same question twice.
@@ -2652,7 +2917,7 @@ impl Agent {
         // request that overflowed it is already cut by how far the estimate
         // was out. Sized from the whole window instead, the notes were asked
         // over the history that had just failed to fit, and overflowed too.
-        let room = budget.saturating_sub(self.request_overhead());
+        let room = budget.saturating_sub(self.request_overhead(&session.messages));
         let asked_over = fits_to_summarize(session, &messages, room);
         let mut asked = TokenUsage::default();
         let notes = self
@@ -2718,21 +2983,17 @@ impl Agent {
         model: &str,
         conversation: &str,
         messages: Vec<Message>,
+        updating: bool,
         spent: &mut TokenUsage,
     ) -> Result<String, String> {
+        let system = summary_instructions(updating);
         let text = self
             .ask_for_json(
                 model,
                 conversation,
                 messages,
                 Ask {
-                    system:
-                        "Summarize the conversation so far for your own future reference, as JSON \
-                     matching the schema. `goal` is what the user is trying to achieve, in one \
-                     sentence. `decisions` is what was settled and must not be reopened. `files` \
-                     names every file read or changed. `outstanding` is what is left to do — leave \
-                     it empty only if the work is genuinely finished. Drop pleasantries and \
-                     superseded detail. Keep each entry to a line.",
+                    system: &system,
                     instruction: "Write that summary now, as described above.",
                     schema: summary_schema(),
                 },
@@ -2798,7 +3059,7 @@ impl Agent {
                 model: model.to_string(),
                 system: Some(self.config.system_prompt.clone()).filter(|s| !s.trim().is_empty()),
                 messages: history,
-                tools: self.request_tools(),
+                tools: self.request_tools(&messages),
                 temperature: self.config.temperature,
                 response_schema: Some(schema.clone()),
                 volatile_tail,
@@ -2934,6 +3195,40 @@ struct Unanswered {
 /// Flat and small on purpose. A schema is a constraint on sampling, so an
 /// elaborate one spends the model's capacity on bookkeeping — which is the
 /// capacity this exists to protect.
+/// What the summarizer is told.
+///
+/// No `files` field, though there used to be one: which files were read and
+/// changed is recorded exactly, by [`crate::trail`], and asking a model to
+/// recall it was asking for the part every summarizer is measurably worst at.
+///
+/// Exact names are asked for because a paraphrased one is a dead end. "The
+/// parse function" sends the next leg searching; `parse_header` in
+/// `src/lex.rs` it can open.
+///
+/// A second summary summarizes the first along with what came after it, and
+/// left to itself a model treats the old summary as one more message —
+/// condensing it again, and dropping whichever outstanding item it read as
+/// stale. Told it is updating, it carries forward what still holds.
+fn summary_instructions(updating: bool) -> String {
+    let mut text = String::from(
+        "Summarize the conversation so far for your own future reference, as JSON matching the \
+         schema. `goal` is what the user is trying to achieve, in one sentence. `decisions` is \
+         what was settled and must not be reopened. `outstanding` is what is left to do — leave \
+         it empty only if the work is genuinely finished. Keep file paths, function names, \
+         commands and error messages exactly as written. The files read and changed are listed \
+         separately, so don't list them. Drop pleasantries and superseded detail. Keep each \
+         entry to a line.",
+    );
+    if updating {
+        text.push_str(
+            " The conversation opens with an earlier summary: carry forward everything in it \
+             that still holds, especially what is outstanding, and let anything newer override \
+             it.",
+        );
+    }
+    text
+}
+
 fn summary_schema() -> serde_json::Value {
     let lines = serde_json::json!({ "type": "array", "items": { "type": "string" } });
     serde_json::json!({
@@ -2941,10 +3236,9 @@ fn summary_schema() -> serde_json::Value {
         "properties": {
             "goal": { "type": "string" },
             "decisions": lines,
-            "files": lines,
             "outstanding": lines,
         },
-        "required": ["goal", "decisions", "files", "outstanding"],
+        "required": ["goal", "decisions", "outstanding"],
     })
 }
 
@@ -2997,7 +3291,6 @@ fn render_summary(text: &str) -> String {
 
     let mut out = format!("Goal: {}", goal.trim());
     out.push_str(&section("decisions", "Settled:", "- Nothing recorded."));
-    out.push_str(&section("files", "Files touched:", "- None."));
     // Spelled out when empty rather than left out. An absent section reads as
     // "not mentioned", and this is the one section that must never be mistaken
     // for "nothing left to do".
@@ -3072,6 +3365,124 @@ impl FailedCall {
         // *kind* of way, which is not evidence about either one.
         matches!((&self.answer, &prior.answer), (Some(a), Some(b)) if a == b)
     }
+}
+
+/// The code a command's result opens with — `Exit code 3` — which is how
+/// `run_command` reports every exit, zero included.
+fn exit_code(text: &str) -> Option<i32> {
+    text.lines()
+        .next()?
+        .strip_prefix("Exit code ")?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// What the model is told one identical failure short of the stall limit.
+///
+/// Only from the second repeat on: with a limit of two, the round before the
+/// limit is the first failure, and every first failure carrying a warning
+/// would make the warning noise.
+fn stall_warning(repeats: u32, limit: u32) -> Option<String> {
+    (limit > 2 && repeats == limit - 1).then(|| {
+        format!(
+            "[taurus] That is the same failure {repeats} times now, with nothing succeeding in \
+             between. Another identical failure ends this turn. Try a different approach, or \
+             stop and say what is blocking you."
+        )
+    })
+}
+
+/// How many identical answers to one read make the next note fire.
+///
+/// Two reads of one file is routine — once to plan an edit, once to check a
+/// line number. A third identical answer with nothing changed in between is
+/// the model no longer finding what it already has.
+const REREAD_LIMIT: u32 = 3;
+
+/// Reads answered identically, counted while nothing but reads happens.
+///
+/// Only calls that name a file, a directory, a pattern or a query: those are
+/// the questions whose answer can't change unless something writes. A call
+/// that polls — `check_command` on a build still running — legitimately gets
+/// the same answer until it doesn't, and is left alone.
+#[derive(Default)]
+struct Rereads {
+    /// By tool and exact arguments: a hash of the last answer, and how many
+    /// times running it has been given.
+    seen: std::collections::HashMap<(String, String), (u64, u32)>,
+}
+
+impl Rereads {
+    /// The tools in this round whose call has now been answered identically
+    /// [`REREAD_LIMIT`] times. Each fires once; a fourth and fifth time say
+    /// nothing new.
+    fn observe(
+        &mut self,
+        assistant: &Message,
+        results: &[ContentBlock],
+        is_read: &dyn Fn(&str) -> bool,
+    ) -> Vec<String> {
+        // Anything that isn't a read may have changed what a read would say,
+        // so every count starts over. Cheaper to clear than to work out what
+        // a command touched.
+        if assistant.tool_uses().any(|(_, name, _)| !is_read(name)) {
+            self.seen.clear();
+            return Vec::new();
+        }
+        let mut fired = Vec::new();
+        for (id, name, input) in assistant.tool_uses() {
+            if !["path", "pattern", "query", "file", "dir"]
+                .iter()
+                .any(|key| input.get(*key).is_some())
+            {
+                continue;
+            }
+            let Some(answer) = results.iter().find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error: false,
+                    content,
+                } if tool_use_id == id => Some(content.to_text()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let hash = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                answer.hash(&mut hasher);
+                hasher.finish()
+            };
+            let entry = self
+                .seen
+                .entry((name.to_string(), input.to_string()))
+                .or_insert((hash, 0));
+            if entry.0 == hash {
+                entry.1 += 1;
+            } else {
+                *entry = (hash, 1);
+            }
+            if entry.1 == REREAD_LIMIT {
+                fired.push(name.to_string());
+            }
+        }
+        fired
+    }
+}
+
+/// The note for [`Rereads`], naming the tools.
+fn reread_note(tools: &[String]) -> String {
+    let named = tools
+        .iter()
+        .map(|t| format!("`{t}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[taurus] {named} just returned exactly what the same call returned twice before, and \
+         nothing has changed since. The answer is already above: use it rather than asking \
+         again."
+    )
 }
 
 /// Whether `calls` is a round that has already happened.
@@ -3218,14 +3629,12 @@ mod tests {
             &serde_json::json!({
                 "goal": "Make the parser accept trailing commas.",
                 "decisions": ["Fix it in the lexer, not the grammar."],
-                "files": ["src/lex.rs", "src/parse.rs"],
                 "outstanding": ["Run the test suite."],
             })
             .to_string(),
         );
         assert!(rendered.starts_with("Goal: Make the parser"), "{rendered}");
         assert!(rendered.contains("- Fix it in the lexer"), "{rendered}");
-        assert!(rendered.contains("- src/parse.rs"), "{rendered}");
         assert!(rendered.contains("- Run the test suite."), "{rendered}");
     }
 

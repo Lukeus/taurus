@@ -590,6 +590,111 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Cuts the newest round's largest results until that round's message is
+    /// estimated at no more than `max_tokens`, keeping the start of each.
+    ///
+    /// Everything else that makes room works on older history, and the round
+    /// just answered is the one part of it nothing else will touch — which is
+    /// right almost always, since it's what the model is about to read. The
+    /// exception is a round whose own answer doesn't fit beside the system
+    /// prompt and the tools: on an 8k window, a 200-line read can be that on
+    /// its own. Sending it anyway is a request the backend refuses, and the
+    /// turn dies of it. Cut to fit, the model gets the start of what it asked
+    /// for and a note saying to ask for less.
+    ///
+    /// Largest first, so one huge result is cut before several reasonable
+    /// ones are each cut a little. A result already at its floor is left
+    /// alone; if every one is and the round still doesn't fit, nothing more
+    /// can be done here and the caller says so.
+    pub fn fit_latest_results(&mut self, max_tokens: u32) -> Trimmed {
+        let mut trimmed = Trimmed::default();
+        let Some(last) = self.messages.len().checked_sub(1) else {
+            return trimmed;
+        };
+        let names: HashMap<String, String> = self.messages[..last]
+            .iter()
+            .rev()
+            .find(|m| m.role == taurus_provider::Role::Assistant)
+            .map(|m| {
+                m.tool_uses()
+                    .map(|(id, name, _)| (id.to_string(), name.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        loop {
+            let cost = self.calibrated(estimate_message(&self.messages[last]));
+            if cost <= max_tokens {
+                return trimmed;
+            }
+            // The largest result that can still give something up.
+            let largest = self.messages[last]
+                .content
+                .iter()
+                .enumerate()
+                .filter_map(|(position, block)| match block {
+                    ContentBlock::ToolResult {
+                        content,
+                        tool_use_id,
+                        ..
+                    } => {
+                        let name = names.get(tool_use_id).map_or("tool", String::as_str);
+                        let size = output_chars(content);
+                        (size > FIT_FLOOR_BYTES + fit_note(name, size, size).len())
+                            .then_some((position, size))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(_, size)| size);
+            let Some((position, size)) = largest else {
+                return trimmed;
+            };
+            // Tokens over, back into characters at the rate this
+            // conversation has been measured at, plus the note's own cost.
+            let ratio =
+                (cost as f32 / estimate_message(&self.messages[last]).max(1) as f32).max(1.0);
+            let over_chars = (((cost - max_tokens) as f32 / ratio) * 4.0).ceil() as usize;
+            let ContentBlock::ToolResult {
+                content,
+                tool_use_id,
+                ..
+            } = &mut self.messages[last].content[position]
+            else {
+                return trimmed;
+            };
+            let name = names
+                .get(tool_use_id.as_str())
+                .map_or("tool", String::as_str);
+            let text = content.to_text();
+            let note_len = fit_note(name, size, size).len();
+            let keep = size
+                .saturating_sub(over_chars + note_len + 1)
+                .max(FIT_FLOOR_BYTES);
+            let head = head_lines(&text, keep);
+            let replacement = format!("{head}\n{}", fit_note(name, size - head.len(), size));
+            if replacement.len() >= size {
+                return trimmed;
+            }
+            trimmed.results += 1;
+            trimmed.tokens_saved += ((size - replacement.len()) / 4) as u32;
+            content.replace_with_text(replacement);
+        }
+    }
+}
+
+/// The least of a fresh result [`Session::fit_latest_results`] keeps: enough
+/// for the model to see what it got the start of, and so what to ask next.
+const FIT_FLOOR_BYTES: usize = 400;
+
+fn fit_note(name: &str, dropped: usize, total: usize) -> String {
+    format!(
+        "[cut to fit: this `{name}` result was {total} characters, more than the context window \
+         has room for, and the last {dropped} were dropped. Ask for less at once: a line range \
+         (`offset` and `limit`), a narrower pattern or path, or a command that filters its \
+         output.]"
+    )
+}
+
 /// What [`Session::trim_toward`] needs to know about tools, which a session
 /// can't know on its own.
 pub struct TrimRules<'a> {
@@ -1841,5 +1946,69 @@ mod tests {
             got.abs_diff(expected) <= 2,
             "the next request is the same size as the one measured: {got} vs {expected}"
         );
+    }
+
+    fn results_text(message: &Message) -> String {
+        message
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => Some(content.to_text().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_newest_round_is_cut_to_fit_largest_first() {
+        let mut session = Session::new("m");
+        session.push(Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::tool_use("big", "read_file", serde_json::json!({ "path": "a.rs" })),
+                ContentBlock::tool_use("small", "grep", serde_json::json!({ "pattern": "x" })),
+            ],
+        ));
+        session.push(Message::new(
+            Role::User,
+            vec![
+                ContentBlock::tool_result("big", "line\n".repeat(4_000)),
+                ContentBlock::tool_result("small", "hit\n".repeat(100)),
+            ],
+        ));
+        let trimmed = session.fit_latest_results(2_000);
+        assert_eq!(trimmed.results, 1, "only the big one needed cutting");
+        assert!(estimate_message(&session.messages[1]) <= 2_000);
+        let text = results_text(&session.messages[1]);
+        assert!(
+            text.contains("cut to fit: this `read_file` result"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&"hit\n".repeat(100)),
+            "the small result is whole"
+        );
+    }
+
+    #[test]
+    fn a_round_that_fits_is_left_alone() {
+        let mut session = Session::new("m");
+        session.push(call("c1", "read_file", "a.rs"));
+        session.push(result("c1", "short"));
+        assert!(session.fit_latest_results(2_000).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_cut_below_its_floor() {
+        // Too small a target for any result to meet: each is cut to its floor
+        // and no further, and the caller is left to say it doesn't fit.
+        let mut session = Session::new("m");
+        session.push(call("c1", "read_file", "a.rs"));
+        session.push(result("c1", &"x".repeat(5_000)));
+        session.fit_latest_results(1);
+        let again = session.fit_latest_results(1);
+        assert!(again.is_empty(), "a second pass finds nothing left to cut");
+        assert!(results_text(&session.messages[1]).len() < 1_000);
     }
 }

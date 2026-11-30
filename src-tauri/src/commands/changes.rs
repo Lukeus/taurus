@@ -395,9 +395,15 @@ pub async fn usage_report(
     state: State<'_, Arc<AppState>>,
     session_id: Option<String>,
 ) -> CmdResult<UsageReport> {
-    let fixed = usage::Fixed::new(
+    // Split the way the next request will send the tools: on a window where
+    // MCP tools wait to be loaded, counting them in the fixed cost would
+    // overstate it by exactly what deferring saves. The window is the open
+    // conversation's model's, or for the workspace view the model a new
+    // conversation would start on.
+    let window = usage_window(&state, session_id.as_deref()).await;
+    let fixed = usage::Fixed::offered(
         &state.host.system_prompt().await,
-        state.host.tool_definitions().await,
+        state.host.tool_offer(window).await,
     );
 
     // A conversation that is open answers from memory, which is what the
@@ -434,6 +440,22 @@ pub async fn usage_report(
 
 /// An open conversation's account, from memory — or `None` while a turn is
 /// running in it, for the caller to read off disk instead. See `usage_report`.
+/// The working window deferral is decided on for the usage account: the open
+/// conversation's model if `session_id` names one, else the model a new one
+/// would get. `None` when neither can be found or asked, which prices every
+/// tool as sent, as a turn that never learns its window sends them.
+async fn usage_window(state: &AppState, session_id: Option<&str>) -> Option<u32> {
+    let open = session_id.and_then(|id| state.session(id).ok());
+    let (provider_id, model) = match open {
+        Some(entry) => (
+            entry.provider_id.lock().await.clone(),
+            entry.model.lock().await.clone(),
+        ),
+        None => state.host.resolve_model(None, None).await.ok()?,
+    };
+    state.host.working_window(&provider_id, &model).await
+}
+
 pub(super) fn open_usage(entry: &SessionEntry, fixed: &usage::Fixed) -> Option<UsageReport> {
     let session = entry.session.try_lock().ok()?;
     Some(usage::of_session(&session, fixed))
