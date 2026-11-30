@@ -852,8 +852,10 @@ of them.
 
 Both frontends show the plan before they write, and neither will rewind
 unattended. A rewind discards whatever is in those files *now*, including edits
-you've made by hand since. Piped, it names the flag that would have allowed it,
-the same way a refused tool call does:
+you've made by hand since. The plan names those files (see
+[What a rewind cannot put back](#what-a-rewind-cannot-put-back)), so a save in
+the canvas or another editor isn't written over without a word. Piped, it names
+the flag that would have allowed it, the same way a refused tool call does:
 
 ```
 $ taurus rewind --to last < /dev/null
@@ -1034,10 +1036,12 @@ result.
 
 ### What a rewind cannot put back
 
-A rewind can only restore files, and three things routinely stop that from
-getting you all the way back. None of them can be recovered here. All three
-are knowable, though, so Taurus records them as they happen and reports them
-beside the plan, before you press the button, not after:
+A rewind can only restore files, and four things routinely stop that from
+getting you all the way back: git's state moved, a turn was committed, the
+branch changed, or you edited a file after its turn. None of them can be
+recovered here. All four are knowable, though, so Taurus records them as they
+happen and reports them beside the plan, before you press the button, not
+after:
 
 ```
 Rewinding to before turn 4 undoes 2 turns in ~/src/parser:
@@ -1057,10 +1061,33 @@ Rewinding to before turn 4 undoes 2 turns in ~/src/parser:
     pre-images came out of a tree that is no longer checked out, so a rewind
     writes them over main as it stands.
 
+  ! src/parse.rs was changed after the turn that wrote it ended: by hand, in
+    the canvas or another editor, or by another program. Rewinding writes the
+    older version over that change, so copy it somewhere first if you want to
+    keep it.
+
 Overwrite 2 file(s) with what was there before? [y/N]:
 ```
 
-The **Changes** drawer shows the same three, between the file list and the
+The last one is the only one about your work rather than git's. The log holds
+what each file was *before* a turn, so on its own it can't tell a file the turn
+last wrote from one you've edited since. So when a turn ends, Taurus also
+writes down a mark of each file it changed: a hash of the bytes for a file up
+to 1 MB, and the length and modification time for a larger one, which is a
+`stat` rather than a read of a file that may be gigabytes. The rewind compares
+each file with what its last turn left. Where two turns being undone touched
+the same file, it also compares what the first left with what the second
+found, which catches an edit made between them. Deleting the file counts as a
+change. The comparison is made before anything is written, so the plan and the
+rewind say the same thing. A turn recorded before marks existed has none, and
+the rewind says nothing about it rather than guess.
+
+It can fire on a change you didn't make by hand: a command still running in
+the background when its turn ended, or a large file whose modification time
+moved without its contents changing. Saying too much there costs a second look.
+Saying too little would cost the edit.
+
+The **Changes** drawer shows the same warnings, between the file list and the
 button, and again afterwards. A commit left pointing at a tree that's gone
 doesn't stop being a problem because the rewind finished.
 `taurus rewind`'s own listing carries a shorter version, under the turns it
@@ -1101,13 +1128,27 @@ often what you want is to try a turn again, a different way or on a different
 model, and still have the first attempt to go back to. That's a fork:
 
 ```bash
-taurus fork                                # turns you can fork before
-taurus fork --at last --dry-run            # what it would put back
-taurus fork --at 3                         # a new conversation from before turn 3
-taurus fork --at 3 --resend -m qwen3.6:27b # and ask turn 3 again, on another model
-taurus fork --at 3 --ask "Do it without a new dependency"   # or ask something else
+taurus fork                                # questions you can fork before
+taurus fork --question last --dry-run      # what it would put back
+taurus fork --question 5                   # a new conversation from before question 5
+taurus fork --question 5 --resend -m qwen3.6:27b   # and ask it again, on another model
+taurus fork --question 5 --ask "Do it without a new dependency"   # or ask something else
+taurus fork --at 3                         # before turn 3, as `taurus rewind` counts
 taurus fork --switch --id <ID>             # put that conversation's files back
 ```
+
+`--question` counts what you asked, from 1, whether it changed files or not:
+the questions the transcript shows with **Edit in a fork** beside them, not
+the tool results, continue prompts and delegate reports that also sit on your
+side of it. The listing gives each one's number and first line, and for a
+question that changed files, its turn number as well. That's the number
+`taurus rewind` and `--at` use, which count only turns that changed files, so
+`--at 3` is still the turn it always was. A fork before a question that
+changed nothing puts the files back the way **Edit in a fork** does: to before
+the next turn that changed something, which is how they were when you asked
+it. When nothing from that question on changed a file, they stay as they are,
+and the original is still set aside, so there's one branch with the workspace
+and the other a `--switch` away.
 
 In the desktop app it's **Fork here**, beside **Rewind to before this** on
 each turn in the **Changes** panel. The new conversation opens with that
@@ -1120,7 +1161,8 @@ starts over from just before that question, with the question in the box to
 change, and the original is kept whole. It works on any question, including
 one that only read or answered, which the **Changes** panel doesn't list. For
 one of those, the files go back to before the next turn that changed
-something, which is the state they were in when you asked it.
+something, which is the state they were in when you asked it. On the command
+line it's `taurus fork --question N`.
 
 From a review, it's **Fork with this** on a finding (see
 [Reading it back to somebody who didn't write it](#reading-it-back-to-somebody-who-did-not-write-it)).

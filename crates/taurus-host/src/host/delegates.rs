@@ -38,9 +38,15 @@ impl Host {
             // says why it can't; refused, the work couldn't be applied at all.
             None => store.begin_turn(session_id, &record.workspace, &prompt),
         };
-        self.worktrees
+        let applied = self
+            .worktrees
             .apply(run, Some(session_id), Some(&recorder), false)
-            .await
+            .await;
+        // No agent loop ends this turn, so its end is written here: without
+        // it, the turn's earlier mark for a file the apply changed would make
+        // the next rewind call the apply a hand edit.
+        recorder.record_left().await;
+        applied
     }
 
     /// Lets go of what delegate run `run` kept, without applying it.

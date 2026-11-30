@@ -1530,6 +1530,55 @@ async fn reconnect_restarts_a_server_whose_entry_did_not_change() {
 }
 
 #[tokio::test]
+async fn a_dead_servers_tools_leave_the_registry_until_a_reconnect() {
+    // The finding this closes: the panel learned the server was gone, but its
+    // tools stayed registered, so every later turn offered the model tools
+    // that could only fail. Now a death takes them out the way a disconnect
+    // does, and the reload Reconnect runs puts them back.
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, home) = host(&workspace);
+    write_mcp(
+        home.path(),
+        &[
+            ("notes", stand_in(&["search"])),
+            ("git", stand_in(&["log"])),
+        ],
+    );
+    host.reload_mcp().await;
+    let search = taurus_mcp::namespaced("notes", "search");
+    let log = taurus_mcp::namespaced("git", "log");
+    // What a turn under way holds: its own copy of the registry.
+    let turn = host.registry.read().await.clone();
+
+    // Every server's process, ended without the manager dropping a connection:
+    // what a crash looks like from here.
+    host.mcp.end_all_now();
+    let context = host.tool_context(CancellationToken::new()).await;
+    let error = turn
+        .get(&search)
+        .unwrap()
+        .execute(serde_json::json!({}), &context)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'notes' server"), "{error}");
+    assert!(!connected(&host, "notes").await);
+    assert!(
+        registered(&host, &search).await.is_none(),
+        "the next turn is still offered a dead server's tool"
+    );
+    assert!(
+        registered(&host, &log).await.is_some(),
+        "git's death has not been noticed yet, so its tools stay"
+    );
+
+    host.reload_mcp().await;
+    assert!(registered(&host, &search).await.is_some());
+    assert!(connected(&host, "notes").await);
+}
+
+#[tokio::test]
 async fn a_kept_servers_tool_follows_the_disabled_setting() {
     // A kept server's tools were registered by an earlier reload, under an
     // earlier reading of the settings. Switching one off must take it out
@@ -5297,7 +5346,7 @@ async fn a_planning_turn_is_offered_nothing_that_changes_anything() {
     let (host, _home) = host(&workspace);
     host.reload().await;
 
-    host.set_planning("s1", true).await;
+    host.set_planning("s1", true, None).await;
     let planning = turn_tools(&host).await;
     for gone in [
         "write_file",
@@ -5314,7 +5363,7 @@ async fn a_planning_turn_is_offered_nothing_that_changes_anything() {
     }
 
     // Approving is the next turn getting them back.
-    host.set_planning("s1", false).await;
+    host.set_planning("s1", false, None).await;
     assert!(turn_tools(&host).await.iter().any(|t| t == "write_file"));
 }
 
@@ -5323,7 +5372,7 @@ async fn planning_is_one_conversations_business() {
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
     let (host, _home) = host(&workspace);
-    host.set_planning("another", true).await;
+    host.set_planning("another", true, None).await;
     assert!(turn_tools(&host).await.iter().any(|t| t == "write_file"));
 }
 
@@ -5335,7 +5384,7 @@ async fn a_planning_turn_cannot_delegate_to_an_agent_that_writes() {
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
     let (host, _home) = host(&workspace);
-    host.set_planning("conversation1", true).await;
+    host.set_planning("conversation1", true, None).await;
 
     let provider = taurus_core::testing::FakeProvider::new(vec![
         taurus_core::testing::ScriptedTurn::tool_call(
@@ -5415,7 +5464,7 @@ async fn starting_to_plan_drops_the_plan_from_before() {
     let board = host.plan_board("s1").await;
     board.set(vec![step("Rename the widget")]);
 
-    host.set_planning("s1", true).await;
+    host.set_planning("s1", true, None).await;
     assert!(host.plan_steps("s1").await.is_empty());
 
     // Only on starting: a plan written while planning survives the
@@ -5423,8 +5472,62 @@ async fn starting_to_plan_drops_the_plan_from_before() {
     host.plan_board("s1")
         .await
         .set(vec![step("Read the widget")]);
-    host.set_planning("s1", true).await;
+    host.set_planning("s1", true, None).await;
     assert_eq!(host.plan_steps("s1").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_conversation_reopened_while_planning_is_still_planning() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, _home) = host(&workspace);
+    let mut session = taurus_core::Session::new("fake");
+    session.push(taurus_provider::Message::user("split the parser"));
+    let mut log = crate::sessions::SessionLog::create(&session, &workspace, None);
+    log.record(&session);
+    host.set_planning(&session.id, true, Some(&mut log)).await;
+    // The plan the planning turn wrote, which reopening mustn't drop the
+    // way starting to plan does.
+    let plan = serde_json::json!({ "steps": [{ "text": "Read the parser" }] });
+    session.push(taurus_provider::Message::new(
+        taurus_provider::Role::Assistant,
+        vec![taurus_provider::ContentBlock::tool_use(
+            "call1",
+            taurus_tools::builtin::plan::UPDATE_PLAN_TOOL,
+            plan,
+        )],
+    ));
+    session.push(taurus_provider::Message::new(
+        taurus_provider::Role::User,
+        vec![taurus_provider::ContentBlock::tool_result("call1", "ok")],
+    ));
+    log.record(&session);
+
+    // A restart: a host that has never heard of the conversation, under the
+    // same home so it finds the transcript.
+    let restarted = || {
+        Host::new(
+            workspace.clone(),
+            Arc::new(DenyingPrompts),
+            Arc::new(taurus_tools::Unattended),
+            Arc::new(NoProposals),
+            Arc::new(NoProposals),
+        )
+    };
+    let reopened = restarted();
+    reopened
+        .reopen(&crate::sessions::load(&session.id).unwrap())
+        .await;
+    assert!(reopened.is_planning(&session.id).await);
+    assert_eq!(reopened.plan_steps(&session.id).await.len(), 1);
+
+    // Approved, and reopened again.
+    host.set_planning(&session.id, false, Some(&mut log)).await;
+    let again = restarted();
+    again
+        .reopen(&crate::sessions::load(&session.id).unwrap())
+        .await;
+    assert!(!again.is_planning(&session.id).await);
 }
 
 #[tokio::test]

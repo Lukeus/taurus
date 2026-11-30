@@ -413,6 +413,40 @@ name to a new address. A
 sign-in saved before Taurus recorded the URL doesn't say where it's from, so
 it gets the same treatment once.
 
+**A server with a client of its own.** Some servers don't let an app register
+itself. They issue a client id ahead of time, through a developer console or
+in a plugin, and accept only that. An `oauth` block on the entry names it,
+spelled the way Claude Code's `.mcp.json` spells it:
+
+```json
+{
+  "mcpServers": {
+    "tracker": {
+      "url": "https://mcp.tracker.example/mcp",
+      "oauth": {
+        "clientId": "abc123",
+        "clientSecret": "${secret:tracker-oauth}",
+        "callbackPort": 8080
+      }
+    }
+  }
+}
+```
+
+With a `clientId`, **Sign in** uses that client and registers nothing. PKCE
+applies either way. `clientSecret` is only for a server that gave you one. It
+takes `${VAR}` or a [saved credential](#saved-credentials), as a header does,
+and stays in the entry, not in the sign-in. `callbackPort` is for a client
+registered with one fixed redirect URI: Taurus listens on that port and sends
+`http://localhost:<port>/callback`, which is what Claude Code sends, so a
+client registered for Claude Code works here too. Leave it out and the OS picks
+a port. The panel's form has no fields for `oauth`, so add it in the file. A
+save from the panel keeps it.
+
+A sign-in also belongs to the client it was made with, because a refresh token
+only works for the client it was issued to. If you add, change or remove the
+`clientId` after signing in, Taurus asks you to sign out and in again.
+
 Nothing starts that flow on its own. A browser window opening because a server
 answered 401 would be the app taking over your screen for something you didn't
 do. A server that needs an account says so and waits to be asked.
@@ -656,7 +690,9 @@ The panel also tells you, so you don't have to find out:
   program can't stall the reload the others are waiting for.
 - A server that **stops** answering partway through a session goes back to
   red with the reason, instead of staying listed as connected while every
-  call against it fails. Press **Reconnect** to start it again.
+  call against it fails. Its tools leave the model's list from the next turn
+  on, as if you'd disconnected it. Press **Reconnect** to start it again and
+  bring them back.
 
 ### What a call may take
 
@@ -941,14 +977,18 @@ skipped in silence:
 - Codex apps (`apps`, `.app.json`), and Copilot's rules and LSP servers.
 - Any hook event or hook type with nothing here to run it. See below.
 
-Two things the real plugins Claude Code ships turned up, both said on the
-plugin rather than left to fail:
+Two things the real plugins Claude Code ships turned up:
 
 - An MCP server with an empty `url` is a placeholder Claude Code fills in from
-  its own connectors. It isn't started.
-- A server that names its own `oauth` client. Taurus registers its own client
-  when you sign in, and a server that only accepts the named one will refuse
-  it.
+  its own connectors. It isn't started, and the plugin says so.
+- A server that names its own `oauth` client. Its `clientId` and
+  `callbackPort` are what **Sign in** uses (see
+  [Signing in](#signing-in)). Claude Code keeps a client's secret in its own
+  keychain, not in the plugin, so a server whose client needs one has to be
+  added to your own `mcp.json` with `clientSecret`. Claude Code's
+  `authServerMetadataUrl` and `scopes` aren't read, because Taurus discovers
+  the authorization server and scopes from the server itself. The plugin names
+  any server that sets them.
 
 **A project's plugins are project config.** They wait for the workspace to be
 trusted, like everything else in `.taurus/`, and the trust prompt names them.

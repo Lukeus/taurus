@@ -94,8 +94,10 @@ import type { McpValue } from "../bindings/McpValue";
 import type { Message } from "../bindings/Message";
 import type { MessageKind } from "../bindings/MessageKind";
 import type { ModelInfo } from "../bindings/ModelInfo";
+import type { FoundIn } from "../bindings/FoundIn";
 import type { Note } from "../bindings/Note";
 import type { Page } from "../bindings/Page";
+import type { PageHit } from "../bindings/PageHit";
 import type { PageKind } from "../bindings/PageKind";
 import type { PageRef } from "../bindings/PageRef";
 import type { PageSaved } from "../bindings/PageSaved";
@@ -305,8 +307,10 @@ export type {
   ModelRoute,
   ModelRoutes,
   ModelSpend,
+  FoundIn,
   Note,
   Page,
+  PageHit,
   PageKind,
   PageRef,
   PageSaved,
@@ -1533,6 +1537,26 @@ export const openDocument = (path: string) =>
 export const saveDocument = (path: string, text: string, fingerprint: string) =>
   invoke<Saved>("save_document", { path, text, fingerprint });
 
+/**
+ * Asks the host to watch a file the canvas has open, under `id`, until
+ * {@link unwatchDocument} lets go of the same id. Ids rather than paths
+ * because one file can be held twice for a moment, as a tab moves from one
+ * folder to the next, and letting go of the old hold mustn't drop the new.
+ *
+ * Never fails for a file that can't be watched: the canvas still looks again
+ * on focus, as it did before there was a watch.
+ */
+export const watchDocument = (id: string, path: string) =>
+  invoke<void>("watch_document", { id, path });
+
+export const unwatchDocument = (id: string) => invoke<void>("unwatch_document", { id });
+
+/** An open file changed on disk, named as the canvas asked for it. See
+ *  `src-tauri/src/canvas_watch.rs`. */
+export const EVENT_DOCUMENT_CHANGED = "taurus://document-changed";
+export const onDocumentChanged = (handler: (path: string) => void): Promise<UnlistenFn> =>
+  listen<string>(EVENT_DOCUMENT_CHANGED, (e) => handler(e.payload));
+
 /* --------------------------------------------------------------- notebook */
 
 /**
@@ -1547,6 +1571,14 @@ export const saveDocument = (path: string, text: string, fingerprint: string) =>
  * a remembered copy is wrong the moment anything else writes the file.
  */
 export const listPages = () => invoke<PageRef[]>("list_pages");
+
+/**
+ * The notes and sketches that mention `query` — in the name, the prose, a
+ * `mermaid` block, or the words on a sketch — each with the line it was found
+ * on. Read off disk per call, so it is asked once typing pauses, as
+ * `searchSessions` is.
+ */
+export const searchPages = (query: string) => invoke<PageHit[]>("search_pages", { query });
 
 /** One note, as it is on disk right now. */
 /**

@@ -58,6 +58,7 @@ use ts_rs::TS;
 
 use crate::config::{self, Scope};
 use crate::document;
+use crate::search;
 
 /// Where notes live inside either config directory.
 pub const NOTES_DIR_NAME: &str = "notes";
@@ -840,6 +841,186 @@ pub fn sketch_text(scene: &str) -> Vec<String> {
         }
     }
     labels
+}
+
+/// Where in a note or sketch a search found what it was looking for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FoundIn {
+    /// The name, which is the title in the list.
+    Name,
+    /// The prose of a note.
+    Text,
+    /// A diagram: a `mermaid` block in a note, the words written on a sketch
+    /// the note embeds, or the words written on a sketch itself.
+    Diagram,
+}
+
+/// One note or sketch that a search found, and the first place it found it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PageHit {
+    pub scope: Scope,
+    pub kind: PageKind,
+    pub name: String,
+    pub found_in: FoundIn,
+    /// The line around the hit, cut as a transcript search's is. Empty for a
+    /// hit on the name, which the row already shows.
+    pub excerpt: String,
+    /// Where the hit sits inside `excerpt`, in UTF-16 code units, for the same
+    /// reason [`crate::search::Match`]'s are.
+    pub from: u32,
+    pub to: u32,
+}
+
+/// Every note and sketch in both scopes that mentions `query`, in the order
+/// [`list`] gives them.
+///
+/// Read off disk on every call rather than from anything kept, which is the
+/// bargain the list makes: a remembered copy of a note is wrong as soon as
+/// anyone else writes it. A notebook is a few dozen files, and a note is at
+/// most [`MAX_NOTE_BYTES`], so reading them all per pause in typing is cheap.
+/// A sketch can be far bigger, mostly pictures, so its raw text is checked for
+/// the query's words before the scene is parsed at all.
+///
+/// A blank query finds nothing, as a transcript search's does.
+pub fn search(workspace: Option<&Path>, query: &str) -> Vec<PageHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    // Each sketch read once per search, however many notes embed it.
+    let mut labels: std::collections::BTreeMap<(Scope, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut labels_of = |scope: Scope, name: &str| -> Vec<String> {
+        labels
+            .entry((scope, name.to_string()))
+            .or_insert_with(|| sketch_labels(scope, workspace, name, &needle))
+            .clone()
+    };
+
+    let mut found = Vec::new();
+    for page in list(workspace) {
+        let hit = |found_in, (excerpt, from, to)| PageHit {
+            scope: page.scope,
+            kind: page.kind,
+            name: page.name.clone(),
+            found_in,
+            excerpt,
+            from,
+            to,
+        };
+        if page.name.to_lowercase().contains(&needle) {
+            found.push(hit(FoundIn::Name, (String::new(), 0, 0)));
+            continue;
+        }
+        let in_labels = |labels: &[String]| {
+            labels
+                .iter()
+                .find_map(|label| first_hit(label, &needle).map(|(at, len)| (label, at, len)))
+                .map(|(label, at, len)| search::around(label, at, len))
+        };
+        match page.kind {
+            PageKind::Note => {
+                let Ok(note) = read(page.scope, workspace, PageKind::Note, &page.name) else {
+                    continue;
+                };
+                if let Some((at, len)) = first_hit(&note.text, &needle) {
+                    let place = if in_diagram(&note.text, at) {
+                        FoundIn::Diagram
+                    } else {
+                        FoundIn::Text
+                    };
+                    found.push(hit(place, search::around(&note.text, at, len)));
+                    continue;
+                }
+                let embedded = embeds(&note.text)
+                    .iter()
+                    .find_map(|sketch| in_labels(&labels_of(page.scope, sketch)));
+                if let Some(around) = embedded {
+                    found.push(hit(FoundIn::Diagram, around));
+                }
+            }
+            PageKind::Sketch => {
+                if let Some(around) = in_labels(&labels_of(page.scope, &page.name)) {
+                    found.push(hit(FoundIn::Diagram, around));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Where `needle`, already lowercased, first appears in `text`, as a byte
+/// range of `text` itself rather than of its lowercasing.
+fn first_hit(text: &str, needle: &str) -> Option<(usize, usize)> {
+    let at = text.to_lowercase().find(needle)?;
+    let (start, end) = search::in_original(text, at, at + needle.len());
+    Some((start, end - start))
+}
+
+/// Whether a byte offset in a note is inside a `mermaid` block.
+///
+/// A line scan for the fence that opens a block and the fence that closes it,
+/// rather than a Markdown parser: a note that fools it has a hit labelled as
+/// prose when it was in a diagram, and is still found.
+///
+/// Every fence is followed, not only a diagram's, so a line reading
+/// ```` ```mermaid ```` inside a code block about Markdown isn't taken for one.
+fn in_diagram(note: &str, at: usize) -> bool {
+    // The fence character that opened the block the scan is in, and whether
+    // that block is a diagram.
+    let mut open: Option<(char, bool)> = None;
+    let mut offset = 0;
+    for line in note.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim();
+        let fence = ['`', '~']
+            .into_iter()
+            .find(|c| trimmed.starts_with(&c.to_string().repeat(3)));
+        match (open, fence) {
+            (None, Some(c)) => {
+                let info = trimmed.trim_start_matches(c);
+                open = Some((c, info.split_whitespace().next() == Some("mermaid")));
+            }
+            (Some((c, _)), Some(closing)) if closing == c && trimmed.trim_matches(c).is_empty() => {
+                open = None;
+            }
+            (Some((_, diagram)), _) if (start..offset).contains(&at) => return diagram,
+            _ => {}
+        }
+        if offset > at {
+            return false;
+        }
+    }
+    false
+}
+
+/// The words written on one sketch, for a search for `needle`.
+///
+/// Empty without parsing the scene when the file can't hold the query: every
+/// word of it has to appear in the raw JSON for any label to contain it, as
+/// long as the word is one JSON writes as typed. A word with a quote or a
+/// backslash in it is escaped in the file, so those take the slow path.
+fn sketch_labels(scope: Scope, workspace: Option<&Path>, name: &str, needle: &str) -> Vec<String> {
+    let Ok(sketch) = read(scope, workspace, PageKind::Sketch, name) else {
+        return Vec::new();
+    };
+    let raw = sketch.text.to_lowercase();
+    let absent = needle
+        .split_whitespace()
+        .filter(|word| {
+            !word
+                .chars()
+                .any(|c| matches!(c, '"' | '\\') || c.is_control())
+        })
+        .any(|word| !raw.contains(word));
+    if absent {
+        return Vec::new();
+    }
+    sketch_text(&sketch.text)
 }
 
 /// Writes one of somebody's notes.
@@ -1861,5 +2042,103 @@ mod tests {
         assert!(tool.diff(&input, w).await.is_none());
         assert!(tool.execute(input, &context(w)).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xFF, 0xFE, 0x00]);
+    }
+
+    /* ------------------------------------------------------------ search */
+
+    /// Writes a page of either kind with `text` in it.
+    fn write(w: &Path, kind: PageKind, name: &str, text: &str) {
+        let made = create(Scope::Workspace, Some(w), kind, name).unwrap();
+        save(
+            Scope::Workspace,
+            Some(w),
+            kind,
+            name,
+            text,
+            &made.fingerprint,
+        )
+        .unwrap();
+    }
+
+    /// What a search found, with the marked part of each excerpt cut out.
+    fn found(w: &Path, query: &str) -> Vec<(String, FoundIn, String)> {
+        search(Some(w), query)
+            .into_iter()
+            .map(|hit| {
+                let units: Vec<u16> = hit.excerpt.encode_utf16().collect();
+                let marked =
+                    String::from_utf16(&units[hit.from as usize..hit.to as usize]).unwrap();
+                (hit.name, hit.found_in, marked)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_finds_a_note_by_its_name_its_prose_and_its_diagram() {
+        isolated(|w| {
+            write(w, PageKind::Note, "Auth redesign", "Nothing about it here.");
+            write(w, PageKind::Note, "Plan", "We move the Token Store first.");
+            write(
+                w,
+                PageKind::Note,
+                "Flow",
+                "Before.\n\n```mermaid\nflowchart LR\n  A[Login page] --> B\n```\n",
+            );
+
+            assert_eq!(
+                found(w, "auth"),
+                [("Auth redesign".into(), FoundIn::Name, "".into())]
+            );
+            assert_eq!(
+                found(w, "token store"),
+                [("Plan".into(), FoundIn::Text, "Token Store".into())]
+            );
+            assert_eq!(
+                found(w, "login page"),
+                [("Flow".into(), FoundIn::Diagram, "Login page".into())]
+            );
+            assert!(found(w, "   ").is_empty());
+        });
+    }
+
+    #[test]
+    fn a_mermaid_line_inside_another_code_block_is_not_a_diagram() {
+        let note = "````md\n```mermaid\nA --> B\n```\n````\n";
+        assert!(!in_diagram(note, note.find("A -->").unwrap()));
+        let drawn = "~~~ mermaid\nA --> B\n~~~\nafter";
+        assert!(in_diagram(drawn, drawn.find("A -->").unwrap()));
+        assert!(!in_diagram(drawn, drawn.find("after").unwrap()));
+    }
+
+    #[test]
+    fn search_finds_the_words_on_a_sketch_and_the_note_that_embeds_it() {
+        isolated(|w| {
+            write(
+                w,
+                PageKind::Sketch,
+                "Auth flow",
+                r#"{"type":"excalidraw","elements":[{"type":"text","text":"Token\nstore"},{"type":"text","text":"Gone","isDeleted":true}]}"#,
+            );
+            write(
+                w,
+                PageKind::Note,
+                "Auth",
+                "# Auth\n\n![Auth flow](<Auth flow.excalidraw>)\n",
+            );
+
+            let mut hits = found(w, "token store");
+            hits.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                hits,
+                [
+                    ("Auth".into(), FoundIn::Diagram, "Token store".into()),
+                    ("Auth flow".into(), FoundIn::Diagram, "Token store".into()),
+                ]
+            );
+            // The scene's own keys, and a label that was deleted, are not
+            // words written on it.
+            assert!(found(w, "elements").is_empty());
+            assert!(found(w, "gone").is_empty());
+        });
     }
 }

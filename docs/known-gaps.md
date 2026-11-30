@@ -987,11 +987,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   beside **Edit**, and **Fork here** on a turn in the Changes panel, start a
   new conversation from before the question, with it back in the composer, and
   keep the original whole. See [Forking a turn](safety.md#forking-a-turn).
-- `backlog` **`taurus fork --at` reaches only turns that changed files.** It numbers
-  turns the way `taurus rewind` does, and a turn that only read or answered
-  isn't among them. The desktop's **Edit in a fork** reaches any question.
-  The CLI would need a way to name a question that has no number anywhere
-  else, and the lists it already prints don't show one.
 - `limit` **A conversation recorded before turns had ids can't be forked.** Its
   checkpoints can't be matched to its transcript, so there's no telling where
   to cut the copy. `taurus fork` says so, and `taurus rewind` still works on
@@ -1105,11 +1100,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   approving is switching back to Default and asking for the work in the next
   prompt. Taurus doesn't announce a mode change of its own, because it never
   makes one. See [Plan first](working-with-it.md#plan-first).
-- `backlog` **Planning isn't saved with the conversation.** It's held in memory, by
-  the CLI for the run and by the app until it quits. Resuming a conversation that was planning resumes it doing, which is
-  what the `--resume` line printed after an unattended plan relies on, but it
-  also means a planning conversation interrupted before you answered comes
-  back with every tool.
+- `limit` **A mode switched in an editor mid-turn is saved only when the turn
+  ends.** Over ACP the transcript belongs to the running turn, so a switch
+  to or from Plan made during one is written down once it finishes. A
+  process that dies before then reopens the conversation in the mode it
+  was in when the turn started.
 - `limit` **A planning turn can't run commands, read-only ones included.** `git log`
   or `cargo metadata` would often help a plan, and `explorer` goes without
   them for the same reason: a command can't be classified as harmless with
@@ -1295,9 +1290,24 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 
 ## MCP servers
 
-- `backlog` **An MCP server's own OAuth client isn't used.** Taurus registers its own
-  client when you sign in. A plugin server that names one in `oauth` and only
-  accepts it won't let Taurus sign in. The plugin says which servers name one.
+- `limit` **A plugin's OAuth client is signed in without a secret.** Taurus uses
+  the `clientId` and `callbackPort` a plugin's server names, as Claude Code
+  does. Claude Code keeps the client's secret in its own keychain rather than
+  in the plugin, so there's nothing in the plugin for Taurus to read. A server
+  whose client needs a secret is added to your own `mcp.json` with
+  `oauth.clientSecret`. See [Signing in](configuration.md#signing-in).
+- `backlog` **Claude Code's `authServerMetadataUrl` and `scopes` aren't read.**
+  Taurus finds the authorization server and scopes from the server itself. A
+  server that relies on being told either won't sign in. The plugin names any
+  server that sets them. Reading them means passing the metadata URL to
+  `AuthorizationManager::set_metadata` and the scopes to `begin`, in
+  `taurus_mcp::oauth`.
+- `unverified` **The fixed `localhost` callback has run only against a mock server.**
+  A client the entry names is sent back to `http://localhost:<port>/callback`,
+  which is what Claude Code registers, while Taurus listens on 127.0.0.1
+  only. A browser that resolves `localhost` to `::1` first should fall back.
+  The run it needs: a real plugin server with a fixed `callbackPort`, signed
+  in from Chrome, Safari and Firefox.
 - `limit` **The agent won't install an MCP server for you.** `draft_mcp_server` hands
   back an entry, and adding it is up to you, in the MCP panel or in the file.
   The command line is all a review could show, and it doesn't say what the
@@ -1329,13 +1339,13 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   resource in it is named, not attached. Roots are the one worth having next,
   because a filesystem server told once where it may look beats one told
   again on every call.
-- `backlog` **A dead server's tools stay callable until you reconnect.** The panel
-  updates the moment a call finds the server gone. But the tools were handed
-  to the tool registry, and nothing revokes them there. So the model can
-  still call one, and gets back a sentence saying the server isn't running
-  and Reconnect is the fix. Taurus doesn't restart it automatically. A server
-  that dies on startup would restart in a loop, and nobody has written a
-  policy for when a crash is worth retrying.
+- `limit` **A server that dies stays down until you press Reconnect.** The first
+  call that finds it gone marks it red in the panel and takes its tools out
+  of the model's list, as a disconnect would. A turn already under way keeps
+  the tools it started with, and a call to one says the server isn't running
+  and Reconnect is the fix. Taurus doesn't restart it automatically. A
+  server that dies on startup would restart in a loop, and nobody has
+  written a policy for when a crash is worth retrying.
 - `limit` **A server that hangs isn't marked dead, only the call is.** The line is
   drawn at the transport. A closed pipe or a dropped connection means the
   server is gone, and the panel says so. A server that ignores a request for
@@ -1355,10 +1365,9 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   specification prefers a Client ID Metadata Document instead, which is an
   HTTPS URL the authorization server fetches to learn about the client. A
   desktop application has nowhere to host one, so that route is closed until
-  Taurus has a published document to point at. A server that offers neither,
-  and expects a client id issued by hand through a developer console, can't
-  be signed in to. The panel says so instead of failing at the redirect. If
-  that server also issues a plain token, the HTTP form takes it.
+  Taurus has a published document to point at. A server that offers neither
+  takes a client id issued through its developer console as `oauth.clientId`
+  in `mcp.json`. If it also issues a plain token, the HTTP form takes it.
 - `limit` **Signing out is local.** It removes Taurus's copy of the tokens from the
   keychain. The grant itself lives at the authorization server. It stays
   there until you remove the application in that provider's own settings,
@@ -1413,10 +1422,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 
 ## Editors over ACP
 
-- `backlog` **In an editor, a conversation can't be reopened from the editor.**
-  `taurus acp` doesn't offer `session/load`, so the editor's history of a
-  Taurus conversation lasts as long as its panel. The transcript is kept, and
-  the app or `taurus repl --resume <id>` picks it up.
 - `limit` **The editor's MCP servers aren't started.** An editor can hand an agent MCP
   servers of its own in `session/new`. Taurus uses the ones in its own config
   and ignores those, rather than starting programs an editor named without
@@ -1435,11 +1440,14 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   a permission question still waiting is answered no, and anything that
   hasn't stopped ten seconds later is dropped where it is. A command a turn
   left running in the background is stopped with it.
-- `unverified` **Pasted images and the plan haven't been tried in a real editor.**
-  `taurus acp` accepts ACP image blocks and sends each accepted `update_plan`
-  list as a `plan` update, tested against a scripted editor only. It needs a
-  run in Zed with a vision model: paste a screenshot, and watch the plan view
-  fill and clear across two turns.
+- `unverified` **Pasted images, the plan and reopening a conversation haven't been tried in a real editor.**
+  `taurus acp` accepts ACP image blocks, sends each accepted `update_plan`
+  list as a `plan` update, and answers `session/load` by replaying the
+  conversation, tested against a scripted editor only. It needs a run in Zed
+  with a vision model: paste a screenshot, and watch the plan view fill and
+  clear across two turns, then restart Zed and reopen the thread from its
+  history, checking the earlier messages, tool cards and plan come back and
+  the next message carries on from them.
 - `limit` **Taurus doesn't host other agents.** It's an ACP agent, not an ACP client,
   so it can't run Claude Code, Codex or Goose inside its own window with its
   own undo record. That's the other half of the protocol, and the larger one.
@@ -1633,24 +1641,28 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   looks in the workspace. Personal skills and agents open from their drawers.
 - `backlog` **A canvas edit is invisible to the Changes panel and to rewind.** The
   drawer shows what this *conversation* changed and the way back from it.
-  Your own typing is neither, so git is the undo that covers it. The cost is
-  real: rewinding a turn restores the files that turn wrote. If you were also
-  typing in one of them, your typing gets restored over. Nothing warns you.
+  Your own typing is neither, so git is the undo that covers it. A rewind
+  does warn you now: each turn writes down a mark of the files it changed
+  when it ends, and the plan names any file that no longer matches, before
+  you press the button. What's missing is the other half: a canvas save
+  recorded as a change of its own, listed in the drawer with a diff and
+  undoable apart from the turns. That's a recorder for saves, and a place
+  in the log for changes no turn made. See
+  [What a rewind cannot put back](safety.md#what-a-rewind-cannot-put-back).
 - `limit` **Typing the canvas couldn't save lasts only as long as the window.** Closing
   a file during a conflict or after a failed save keeps your text and brings it
   back when you reopen the file, but it's held in memory. Closing the window
   loses it.
-- `backlog` **A file changing outside a turn goes unnoticed until something says to
-  look.** The canvas reloads when the running turn writes the file
-  (`files_changed` says so on the turn's own event stream), when its tab comes
-  to the front, when the window regains focus, and when a command in the
-  terminal dock finishes, so a `git checkout` there shows up as it ends. A
-  change made in the background while you stay in Taurus, by a build watcher
-  or a sync client, waits for the next of them. Saving is still
-  safe: it compares fingerprints and refuses instead of overwriting. The
-  watcher exists (`taurus-watch`, which the sweep uses), but nothing sends its
-  events to the window: that's an app-side watch on each open canvas file, and
-  a reload when it fires.
+- `unverified` **A file changed outside a turn is noticed through a folder watch
+  that has only run on macOS.** Each file open in the canvas has its folder
+  watched (`taurus_watch::Files`), and a change reloads the tab the way
+  returning to the window does: a clean buffer takes it, unsaved typing gets
+  the conflict bar, and the canvas's own saves change nothing. The folder is
+  watched rather than the file so an editor that saves by renaming a
+  temporary file over the original is still heard, which matters most on
+  Linux. That case, and Windows, need a run: open a file in the canvas, save
+  it from Vim and from a sync client, and see the tab update without leaving
+  the window. A tab behind another still waits until it's brought forward.
 - `limit` **Colors can be wrong in a file over 1 MB.** Up to that size the editor reads
   the whole file for every edit, so a comment or string that opens above the
   screen colors correctly. A larger file would lag on each keystroke (about 130 ms
@@ -1772,11 +1784,14 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 - `limit` **A note links only within its own notebook.** A project note can't link to
   a global one, or the other way round: the link is a path to a file beside
   the note, and the two notebooks are different folders.
-- `backlog` **A note's diagram isn't searchable and its text isn't indexed.** Transcript
-  search doesn't look in notes, and neither does the code index. A project
-  note is a Markdown file in `.taurus/`, which the index skips along with the
-  rest of that directory. You find a note by scanning the list, which is fine
-  at a dozen and not at a hundred.
+- `backlog` **A note's text isn't in the code index.** A project note is a
+  Markdown file in `.taurus/notes/`, and the index skips all of `.taurus`
+  so a transcript can't answer a search over the project. So the model's
+  code search doesn't find a design note next to the code it explains,
+  though `read_note` reads one by name and the Notes pane's search box
+  finds it by name, text or diagram. Covering it is an exception for
+  `.taurus/notes/*.md` in the index's walk, leaving sketches and the rest
+  of `.taurus` out.
 - `limit` **Chinese, Japanese and Korean text in a sketch isn't handwritten.**
   Excalidraw draws those scripts in Xiaolai, a 12 MB face. That's more than
   every other font, script and stylesheet in the app put together. It's left

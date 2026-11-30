@@ -138,6 +138,7 @@ impl Tool for DraftMcpServer {
             (None, Some(url)) => ServerConfig::Http {
                 url,
                 headers: placeholders(input.headers),
+                oauth: None,
                 disabled: false,
             },
             (Some(_), Some(_)) => {

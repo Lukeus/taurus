@@ -24,6 +24,19 @@ pub async fn list_pages(state: State<'_, Arc<AppState>>) -> CmdResult<Vec<PageRe
     Ok(state.host.notebook().await)
 }
 
+/// The notes and sketches that mention `query`, for the Notes pane's search
+/// box, with the line each was found on.
+///
+/// The list itself still carries no text: this reads the files when asked, and
+/// answers with where the words are rather than with the notes.
+#[tauri::command]
+pub async fn search_pages(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+) -> CmdResult<Vec<PageHit>> {
+    Ok(state.host.search_pages(&query).await)
+}
+
 /// The sketch editor's library, as `~/.taurus/sketch-library.excalidrawlib`
 /// holds it, or `None` before a shape has been added. See
 /// `Host::sketch_library`.
@@ -148,6 +161,47 @@ pub async fn save_document(
     fingerprint: String,
 ) -> CmdResult<Saved> {
     state.host.save_document(&path, &text, &fingerprint).await
+}
+
+/// Watches a file the canvas has open, under an id the canvas picked, until
+/// [`unwatch_document`] lets go of that id. A change sends
+/// `taurus://document-changed` with `path` as given. See `canvas_watch`.
+///
+/// Never an error to the window. A file that can't be watched is still open,
+/// and the canvas still looks again on focus and the rest, as it did before
+/// there was a watch to fail.
+#[tauri::command]
+pub async fn watch_document(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    path: String,
+) -> CmdResult<()> {
+    let file = match state.host.document_path(&path).await {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::debug!(%path, error = %e, "not watching a canvas file");
+            return Ok(());
+        }
+    };
+    // Off the runtime: starting a watcher and adding a folder to it are system
+    // calls, and FSEvents restarts its stream for each folder.
+    let held = state.inner().clone();
+    let watched = off_runtime(move || Ok(held.canvas_watch.watch(id, path, file))).await?;
+    if let Err(e) = watched {
+        tracing::info!(error = %e, "not watching a canvas file");
+    }
+    Ok(())
+}
+
+/// Lets go of what [`watch_document`] held under `id`.
+#[tauri::command]
+pub async fn unwatch_document(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<()> {
+    let held = state.inner().clone();
+    off_runtime(move || {
+        held.canvas_watch.unwatch(&id);
+        Ok(())
+    })
+    .await
 }
 
 /// Drops one note and answers with what is left, so the drawer redraws from the

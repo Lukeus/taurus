@@ -345,6 +345,10 @@ mod tests {
             ("EVENT_CHANGED", EVENT_CHANGED),
             ("EVENT_SPEECH", crate::commands::EVENT_SPEECH),
             ("EVENT_PREVIEW_LOOK", crate::preview::EVENT_PREVIEW_LOOK),
+            (
+                "EVENT_DOCUMENT_CHANGED",
+                crate::canvas_watch::EVENT_DOCUMENT_CHANGED,
+            ),
         ] {
             let line = format!("export const {name} = \"{value}\";");
             assert!(api.contains(&line), "src/lib/api.ts has no `{line}`");

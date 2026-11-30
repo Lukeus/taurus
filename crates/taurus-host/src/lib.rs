@@ -54,7 +54,7 @@ pub use host::{
 pub use instructions::{Instructions, InstructionsOrigin, InstructionsSource, InstructionsTier};
 pub use mcp_view::{McpServerDraft, McpServerRef, McpServerView, McpTransport, McpValue};
 pub use memory::Note;
-pub use notebook::{Page, PageKind, PageRef, PageSaved};
+pub use notebook::{FoundIn, Page, PageHit, PageKind, PageRef, PageSaved};
 pub use onscreen::{DataOnScreen, DocumentOnScreen, NoteOnScreen, OnScreen, Selection};
 pub use plugins::{PluginSource, PluginSummary, Unsupported};
 pub use problem::{Problem, ProblemSource};

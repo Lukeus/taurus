@@ -6317,6 +6317,34 @@ button.link:where(:not(.excalidraw *)):hover {
   font-size: 12px;
   color: var(--text-faint);
 }
+/* The search box over both groups. Pulled closer to the first one than the
+   groups are to each other, since it belongs to both and is part of neither. */
+.notes-search {
+  flex: none;
+  width: 100%;
+  margin-bottom: -8px;
+  font-size: 13px;
+}
+.notes-row mark {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--text);
+  border-radius: 2px;
+}
+/* The line a search found a note by. Two lines at most, so a long paragraph
+   doesn't push the rest of the list out of sight. */
+.notes-hit {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.notes-hit-where {
+  color: var(--text-faint);
+}
 .notes-new {
   flex: none;
   width: 24px;

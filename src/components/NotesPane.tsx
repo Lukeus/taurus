@@ -15,7 +15,7 @@ import { slug } from "../lib/links";
 import { chord, isChord, isComposing } from "../lib/keys";
 import { toggleTask } from "../lib/prose";
 import { embedFor, pathOf, same, type Notebook, type NoteMode } from "../state/notebook";
-import type { PageKind, PageRef, Scope } from "../lib/api";
+import { searchPages, type PageHit, type PageKind, type PageRef, type Scope } from "../lib/api";
 import { CopyButton } from "./CopyButton";
 import { ListPaneIcon } from "./icons";
 import { Markdown, NoteHost } from "./Markdown";
@@ -55,6 +55,10 @@ const SketchEditor = lazy(() => import("./SketchEditor"));
  * already the name in the row, because the name *is* the filename — and a
  * thumbnail of every sketch would cost a render of every drawing in the
  * directory to show the same thing the name says.
+ *
+ * A row found by the search box is the exception: it carries the line the
+ * words were found on, because "why is this one here" is the question a
+ * filtered list raises, and the name alone doesn't answer it.
  */
 export function NotesPane({
   notebook,
@@ -126,6 +130,62 @@ export function NotesPane({
   const [renameRefused, setRenameRefused] = useState<string | null>(null);
   /** Armed once, so nothing is deleted by one stray click. */
   const { armed: arming, arm, disarm } = useArmed();
+
+  /** What the search box holds. */
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  /** What the notebook's files said about a query, and which query that was. */
+  const [found, setFound] = useState<{ needle: string; hits: PageHit[] } | null>(null);
+
+  /*
+   * The files themselves, once typing pauses — the command palette's
+   * transcript search, and its numbers for the same reasons. A name is matched
+   * here on every key, so the list narrows before the files are read. Two
+   * characters is the floor for reading them: one letter is in every note.
+   *
+   * Asked again when the list moves, because a save or a turn that wrote a note
+   * changes what it says. Answers come from disk, so a note being typed in is
+   * found by what it said at its last save.
+   */
+  useEffect(() => {
+    if (needle.length < 2) {
+      setFound(null);
+      return;
+    }
+    let current = true;
+    const timer = setTimeout(() => {
+      searchPages(needle)
+        .then((hits) => current && setFound({ needle, hits }))
+        // A search that fails leaves the names to answer, rather than taking
+        // the list away.
+        .catch(() => current && setFound(null));
+    }, 180);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [needle, pages]);
+
+  /*
+   * The hits that still hold for what is in the box, by file.
+   *
+   * An answer can be for an earlier query, since the files are read a pause
+   * behind the keys. Each hit carries the line it was found on, so one is kept
+   * only while that line still has the box's text in it. Deleting a letter
+   * keeps them all, and typing one more keeps the ones it can vouch for, so a
+   * row never shows for words it doesn't contain, and the list doesn't empty
+   * and refill on every key.
+   */
+  const hits = useMemo(() => {
+    const by = new Map<string, PageHit>();
+    if (!needle || !found) return by;
+    for (const hit of found.hits) {
+      const said = hit.found_in === "name" ? hit.name : hit.excerpt;
+      if (said.toLowerCase().includes(needle)) by.set(fileKey(hit), hit);
+    }
+    return by;
+  }, [found, needle]);
+  const searching = needle.length >= 2 && found?.needle !== needle;
 
   /*
    * A different file is open, by whichever route — a row, an embed's open, a
@@ -337,11 +397,37 @@ export function NotesPane({
     <section className="notes-pane" aria-label="Notes" ref={pane}>
       {!folded && (
       <aside className="notes-list">
+        {/* Only once there is something to search, so an empty notebook
+            opens on the two groups and what each is for. */}
+        {((pages?.length ?? 0) > 0 || query !== "") && (
+          <input
+            type="search"
+            className="notes-search"
+            aria-label="Search notes"
+            placeholder="Search notes"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (isComposing(e)) return;
+              // Escape empties the box and brings the whole list back. Held
+              // here only when there was something to empty, so a second
+              // press still reaches whatever is listening above the pane.
+              if (e.key === "Escape" && query !== "") {
+                e.preventDefault();
+                e.stopPropagation();
+                setQuery("");
+              }
+            }}
+          />
+        )}
         {(["workspace", "global"] as const).map((scope) => (
           <Group
             key={scope}
             scope={scope}
             pages={pages}
+            needle={needle}
+            hits={hits}
+            searching={searching}
             open={open}
             disabled={scope === "workspace" && !hasWorkspace}
             making={making?.scope === scope ? making : null}
@@ -687,10 +773,45 @@ const SAVE_WORD: Record<"typing" | "saving" | "failed", string> = {
   failed: "Not saved",
 };
 
+/** One file, as a key: a note and a sketch may share a name, and so may two
+ *  notebooks. */
+function fileKey(p: { scope: Scope; kind: PageKind; name: string }): string {
+  return `${p.scope}:${p.kind}:${p.name}`;
+}
+
+/**
+ * Where `needle`, already lowercased, first appears in `text`.
+ *
+ * `null` when it doesn't, and also when lowercasing changed the text's length —
+ * `İ` becomes two code units — since a place in the lowercased text is then
+ * not the same place in the one on screen, and marking nothing beats marking
+ * the wrong letters.
+ */
+function spot(text: string, needle: string): [number, number] | null {
+  const lowered = text.toLowerCase();
+  if (lowered.length !== text.length) return null;
+  const at = lowered.indexOf(needle);
+  return at < 0 ? null : [at, at + needle.length];
+}
+
+/** Text with one stretch of it marked, as the command palette marks a match. */
+function Marked({ text, at: [from, to] }: { text: string; at: [number, number] }) {
+  return (
+    <>
+      {text.slice(0, from)}
+      <mark>{text.slice(from, to)}</mark>
+      {text.slice(to)}
+    </>
+  );
+}
+
 /** One scope's notes and sketches, with the row that makes a new one. */
 function Group({
   scope,
   pages,
+  needle,
+  hits,
+  searching,
   open,
   disabled,
   making,
@@ -704,6 +825,12 @@ function Group({
 }: {
   scope: Scope;
   pages: PageRef[] | null;
+  /** What the search box holds, lowercased and trimmed. Empty lists them all. */
+  needle: string;
+  /** What the files said about it, by `fileKey`. */
+  hits: Map<string, PageHit>;
+  /** Whether the files are still being read for what the box holds. */
+  searching: boolean;
   open: { scope: Scope; kind: PageKind; name: string } | null;
   disabled: boolean;
   making: { kind: PageKind; name: string } | null;
@@ -718,7 +845,13 @@ function Group({
   onStart: (kind: PageKind, name: string) => void;
   onCancel: () => void;
 }) {
-  const mine = (pages ?? []).filter((p) => p.scope === scope);
+  const all = (pages ?? []).filter((p) => p.scope === scope);
+  // In the list's own order, newest first, rather than by where the words
+  // were found: the search narrows the list somebody knows, and doesn't
+  // reorder it.
+  const mine = needle
+    ? all.filter((p) => p.name.toLowerCase().includes(needle) || hits.has(fileKey(p)))
+    : all;
   const label = scope === "workspace" ? "project" : "global";
 
   return (
@@ -775,13 +908,21 @@ function Group({
             </div>
           )}
 
-          {mine.length === 0 && making === null && (
+          {all.length === 0 && making === null && (
             <p className="notes-group-empty">Nothing here yet.</p>
+          )}
+          {/* Not while the files are still being read, when a match in a
+              note's text may be on its way. */}
+          {all.length > 0 && mine.length === 0 && !searching && (
+            <p className="notes-group-empty">Nothing here mentions “{needle}”.</p>
           )}
 
           <ul className="notes-rows">
-            {mine.map((p) => (
+            {mine.map((p) => {
+              const hit = needle ? hits.get(fileKey(p)) : undefined;
+              const named = needle ? spot(p.name, needle) : null;
               // Keyed on the kind too: a note and its sketch may share a name.
+              return (
               <li key={`${p.kind}:${p.name}`}>
                 <button
                   className="notes-row"
@@ -789,7 +930,7 @@ function Group({
                   aria-current={same(open, p) ? "true" : undefined}
                   onClick={() => onChoose(p)}
                 >
-                  <b>{p.name}</b>
+                  <b>{named ? <Marked text={p.name} at={named} /> : p.name}</b>
                   <span className="micro verbatim">
                     {p.kind === "sketch" ? "sketch · " : ""}
                     {when(p.at)}
@@ -800,9 +941,24 @@ function Group({
                     )}
                     {keptAs(p) === "unsaved" && <span className="notes-kept"> · not saved</span>}
                   </span>
+                  {/* Where the words are, when it isn't the name. */}
+                  {hit && !named && hit.found_in !== "name" && (
+                    <span className="notes-hit">
+                      {hit.found_in === "diagram" && (
+                        <span className="notes-hit-where">
+                          {p.kind === "sketch" ? "on the sketch · " : "in a diagram · "}
+                        </span>
+                      )}
+                      <Marked
+                        text={hit.excerpt}
+                        at={spot(hit.excerpt, needle) ?? [hit.from, hit.to]}
+                      />
+                    </span>
+                  )}
                 </button>
               </li>
-            ))}
+              );
+            })}
           </ul>
         </>
       )}
