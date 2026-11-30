@@ -1530,6 +1530,55 @@ async fn reconnect_restarts_a_server_whose_entry_did_not_change() {
 }
 
 #[tokio::test]
+async fn a_dead_servers_tools_leave_the_registry_until_a_reconnect() {
+    // The finding this closes: the panel learned the server was gone, but its
+    // tools stayed registered, so every later turn offered the model tools
+    // that could only fail. Now a death takes them out the way a disconnect
+    // does, and the reload Reconnect runs puts them back.
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, home) = host(&workspace);
+    write_mcp(
+        home.path(),
+        &[
+            ("notes", stand_in(&["search"])),
+            ("git", stand_in(&["log"])),
+        ],
+    );
+    host.reload_mcp().await;
+    let search = taurus_mcp::namespaced("notes", "search");
+    let log = taurus_mcp::namespaced("git", "log");
+    // What a turn under way holds: its own copy of the registry.
+    let turn = host.registry.read().await.clone();
+
+    // Every server's process, ended without the manager dropping a connection:
+    // what a crash looks like from here.
+    host.mcp.end_all_now();
+    let context = host.tool_context(CancellationToken::new()).await;
+    let error = turn
+        .get(&search)
+        .unwrap()
+        .execute(serde_json::json!({}), &context)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'notes' server"), "{error}");
+    assert!(!connected(&host, "notes").await);
+    assert!(
+        registered(&host, &search).await.is_none(),
+        "the next turn is still offered a dead server's tool"
+    );
+    assert!(
+        registered(&host, &log).await.is_some(),
+        "git's death has not been noticed yet, so its tools stay"
+    );
+
+    host.reload_mcp().await;
+    assert!(registered(&host, &search).await.is_some());
+    assert!(connected(&host, "notes").await);
+}
+
+#[tokio::test]
 async fn a_kept_servers_tool_follows_the_disabled_setting() {
     // A kept server's tools were registered by an earlier reload, under an
     // earlier reading of the settings. Switching one off must take it out

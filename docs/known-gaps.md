@@ -1329,13 +1329,13 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   resource in it is named, not attached. Roots are the one worth having next,
   because a filesystem server told once where it may look beats one told
   again on every call.
-- `backlog` **A dead server's tools stay callable until you reconnect.** The panel
-  updates the moment a call finds the server gone. But the tools were handed
-  to the tool registry, and nothing revokes them there. So the model can
-  still call one, and gets back a sentence saying the server isn't running
-  and Reconnect is the fix. Taurus doesn't restart it automatically. A server
-  that dies on startup would restart in a loop, and nobody has written a
-  policy for when a crash is worth retrying.
+- `limit` **A server that dies stays down until you press Reconnect.** The first
+  call that finds it gone marks it red in the panel and takes its tools out
+  of the model's list, as a disconnect would. A turn already under way keeps
+  the tools it started with, and a call to one says the server isn't running
+  and Reconnect is the fix. Taurus doesn't restart it automatically. A
+  server that dies on startup would restart in a loop, and nobody has
+  written a policy for when a crash is worth retrying.
 - `limit` **A server that hangs isn't marked dead, only the call is.** The line is
   drawn at the transport. A closed pipe or a dropped connection means the
   server is gone, and the panel says so. A server that ignores a request for

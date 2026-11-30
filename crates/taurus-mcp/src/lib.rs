@@ -15,7 +15,7 @@ pub mod testing;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ use tracing::{info, warn};
 
 use taurus_tools::{
     expand, Credentials, Destination, Effect, Scope, SecretVault, Secrets, Tool, ToolContext,
-    ToolError, ToolResult,
+    ToolError, ToolRegistry, ToolResult,
 };
 
 pub use catalog::{catalog, Catalog};
@@ -121,6 +121,10 @@ struct Connection {
     wrapped: std::sync::Mutex<(bool, Vec<Arc<dyn Tool>>)>,
     /// Its prompts, when it offers any. See [`prompts`].
     prompts: Vec<McpPrompt>,
+    /// What its tools hold a weak reference to, so a tool can tell whether it
+    /// still belongs to the server's current connection. See
+    /// [`McpTool::connection`].
+    alive: Arc<()>,
 }
 
 /// A stdio server's process, and everything it started, ended when this is
@@ -399,6 +403,13 @@ pub struct McpManager {
     /// manager is not in the loop once the tools are registered — so the tools
     /// need a way to say so. See [`McpTool::note_it_is_gone`].
     status: Arc<RwLock<BTreeMap<String, ServerStatus>>>,
+    /// The registry the tools are handed to, when the layer above said which.
+    ///
+    /// Shared with the tools for the reason the status map is: the call that
+    /// finds a server dead is the one that has to take its tools back out, or
+    /// the model goes on being offered them. `None` for a caller that keeps no
+    /// registry of its own, such as a probe, where there is nothing to revoke.
+    registry: Option<Arc<RwLock<ToolRegistry>>>,
     /// Where OAuth credentials are kept, when the layer above supplied one.
     ///
     /// Injected rather than reached for, because the keychain's platform matrix
@@ -426,6 +437,17 @@ impl McpManager {
             vault: Some(vault),
             ..Self::default()
         }
+    }
+
+    /// The same, able to take a dead server's tools out of `registry`.
+    ///
+    /// The registry the caller registers these tools into. A tool that finds
+    /// its server gone removes that server's tools from it, as a disconnect
+    /// would, and a reconnect registers them again. See
+    /// [`McpTool::note_it_is_gone`].
+    pub fn with_registry(mut self, registry: Arc<RwLock<ToolRegistry>>) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// The same, able to fill in saved credentials.
@@ -528,7 +550,13 @@ impl McpManager {
         if wrapped.0 != compact {
             *wrapped = (
                 compact,
-                self.wrap(server, &connection.listed, &connection.peer, compact),
+                self.wrap(
+                    server,
+                    &connection.listed,
+                    &connection.peer,
+                    &connection.alive,
+                    compact,
+                ),
             );
         }
         wrapped.1.clone()
@@ -545,6 +573,7 @@ impl McpManager {
         server: &str,
         listed: &[rmcp::model::Tool],
         peer: &Peer<RoleClient>,
+        alive: &Arc<()>,
         compact: bool,
     ) -> Vec<Arc<dyn Tool>> {
         listed
@@ -566,6 +595,8 @@ impl McpManager {
                     },
                     peer: peer.clone(),
                     status: self.status.clone(),
+                    registry: self.registry.clone(),
+                    connection: Arc::downgrade(alive),
                 }) as Arc<dyn Tool>
             })
             .collect()
@@ -741,7 +772,8 @@ impl McpManager {
         .await?;
         let peer = service.peer().clone();
         let compact = self.compact.load(Ordering::Relaxed);
-        let tools = self.wrap(name, &listed, &peer, compact);
+        let alive = Arc::new(());
+        let tools = self.wrap(name, &listed, &peer, &alive, compact);
         let prompts = list_prompts(name, &peer).await;
 
         self.status.write().await.insert(
@@ -770,6 +802,7 @@ impl McpManager {
                 peer,
                 prompts,
                 wrapped: std::sync::Mutex::new((compact, tools.clone())),
+                alive,
             }),
         );
 
@@ -1261,6 +1294,18 @@ struct McpTool {
     /// The manager's status map, so a call that discovers the server is gone
     /// can correct what the panel is claiming. See [`Self::note_it_is_gone`].
     status: Arc<RwLock<BTreeMap<String, ServerStatus>>>,
+    /// The registry this tool was handed to, so the same call can take the
+    /// server's tools back out. See [`McpManager::registry`].
+    registry: Option<Arc<RwLock<ToolRegistry>>>,
+    /// Whether the connection this tool was made for is still the server's.
+    ///
+    /// A reload drops the old connection before it starts the new one, and a
+    /// turn that began earlier still holds the old tools. One of those called
+    /// now finds its pipe closed, which is true, and would say so about a
+    /// server that has just been started again under the same name: listing
+    /// the new one as dead and taking its fresh tools away. Gone, this means
+    /// the death is old news that a reload has already dealt with.
+    connection: Weak<()>,
 }
 
 #[async_trait]
@@ -1410,7 +1455,8 @@ impl McpTool {
         }
     }
 
-    /// Corrects the status this server is listed under.
+    /// Corrects the status this server is listed under, and takes its tools
+    /// out of the registry.
     ///
     /// The status map is written once, at connect, and nothing else revises it
     /// — so a server that died half an hour ago went on being listed as
@@ -1418,14 +1464,51 @@ impl McpTool {
     /// panel was the one place a person would go to find out why, and it was
     /// the one place saying nothing was wrong.
     ///
-    /// This does not remove the tools from the registry: they were handed out
-    /// as `Arc<dyn Tool>` and nothing here can reach back for them. So the
-    /// model can still call a tool whose server is gone, and gets the sentence
-    /// above for its trouble. Making the two agree means a reconnect, which is
-    /// a button rather than something to do behind somebody's back.
+    /// The tools go for the same reason. Left registered, every later turn
+    /// offered the model tools that could only fail, and the model, having no
+    /// way to know, called them. Removed, they are gone the way a disconnect
+    /// takes them, and a reconnect registers them again. A turn already under
+    /// way keeps the copy of the registry it started with, so it can still
+    /// call one, and gets the sentence above naming the server; only the turns
+    /// after it stop being offered them.
+    ///
+    /// Nothing restarts the server. One that dies on startup would restart in
+    /// a loop, and Reconnect is a button rather than something to do behind
+    /// somebody's back.
     async fn note_it_is_gone(&self, why: &ServiceError) {
-        if note_gone(&mut *self.status.write().await, &self.server, why) {
-            warn!(server = %self.server, error = %why, "mcp server stopped answering");
+        let offered = {
+            let mut status = self.status.write().await;
+            // Checked under the status lock, so a reload cannot swap the
+            // connection between this check and the write.
+            if self.connection.strong_count() == 0 {
+                return;
+            }
+            let offered = status
+                .get(&self.server)
+                .map(|entry| entry.tools.clone())
+                .unwrap_or_default();
+            if !note_gone(&mut status, &self.server, why) {
+                return;
+            }
+            offered
+        };
+        warn!(server = %self.server, error = %why, "mcp server stopped answering");
+
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        let mut registry = registry.write().await;
+        // Again, under the registry's lock this time. A reload that replaced
+        // the connection since may already have registered the new one's
+        // tools, under the same names, and those are not this call's to take.
+        if self.connection.strong_count() == 0 {
+            return;
+        }
+        // By name from what the server listed, rather than every tool under
+        // its prefix: `mcp__a__` is also the start of every tool of a server
+        // called `a__b`.
+        for remote in &offered {
+            registry.remove(&namespaced(&self.server, remote));
         }
     }
 }
@@ -2590,6 +2673,82 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["new"], "and still listed");
+    }
+
+    /// A manager whose tools go into a registry it can reach, with `config`
+    /// connected and registered as the host would.
+    async fn registered(config: &McpConfig) -> (McpManager, Arc<RwLock<ToolRegistry>>) {
+        let registry = Arc::new(RwLock::new(ToolRegistry::new()));
+        let manager = McpManager::new().with_registry(registry.clone());
+        let tools = manager.connect_all(config).await;
+        let mut live = registry.write().await;
+        for tool in tools {
+            live.register(tool);
+        }
+        drop(live);
+        (manager, registry)
+    }
+
+    #[tokio::test]
+    async fn a_server_found_dead_takes_its_tools_out_of_the_registry() {
+        // The finding this closes: the panel learned of the death, but the
+        // tools stayed registered, so every later turn offered the model tools
+        // that could only fail. A server beside it is no business of the call.
+        let config = config_of([
+            ("notes", stand_in(&["search", "write"])),
+            ("git", stand_in(&["log"])),
+        ]);
+        let (manager, registry) = registered(&config).await;
+        let tools: Vec<Arc<dyn Tool>> = {
+            let live = registry.read().await;
+            live.names().filter_map(|name| live.get(name)).collect()
+        };
+        let notes = manager.connections.read().await["notes"].clone();
+        notes._child.as_ref().unwrap().0.ender().end_now().unwrap();
+
+        // The call that finds out still names the server and the way back.
+        let error = pid_behind(&tools, &namespaced("notes", "search"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'notes' server"), "{error}");
+        assert!(error.contains("Reconnect"), "{error}");
+
+        let names: Vec<String> = registry.read().await.names().map(String::from).collect();
+        assert_eq!(names, [namespaced("git", "log")]);
+        assert!(pid_behind(&tools, &namespaced("git", "log")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_tool_from_a_replaced_connection_does_not_report_the_new_one_dead() {
+        // A turn that started before a reload holds the old connection's
+        // tools. Calling one finds its pipe closed, and that is old news: the
+        // server under that name now is the new one, and it is fine.
+        let config = config_of([("notes", stand_in(&["search"]))]);
+        let (manager, registry) = registered(&config).await;
+        let search = namespaced("notes", "search");
+        let old = registry.read().await.get(&search).unwrap();
+
+        let plan = manager.plan(&config, Restart::All).await;
+        let fresh = manager.reconnect(&config, &plan).await;
+        {
+            let mut live = registry.write().await;
+            live.remove(&search);
+            for tool in fresh {
+                live.register(tool);
+            }
+        }
+
+        assert!(pid_behind(std::slice::from_ref(&old), &search)
+            .await
+            .is_err());
+        assert!(manager.statuses().await[0].connected);
+        let current = registry
+            .read()
+            .await
+            .get(&search)
+            .expect("the new tool stayed");
+        assert!(pid_behind(&[current], &search).await.is_ok());
     }
 
     #[tokio::test]

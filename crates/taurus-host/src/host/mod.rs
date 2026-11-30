@@ -419,6 +419,7 @@ impl Host {
                 }
             });
         }
+        let registry = Arc::new(RwLock::new(ToolRegistry::with_builtins()));
         Self {
             worktrees,
             providers: RwLock::new(providers),
@@ -446,15 +447,18 @@ impl Host {
             hooks_seen: RwLock::new(Freshness::default()),
             providers_seen: RwLock::new(Freshness::default()),
             theme_seen: RwLock::new(None),
-            registry: Arc::new(RwLock::new(ToolRegistry::with_builtins())),
+            registry: registry.clone(),
             terminal: std::sync::RwLock::new(None),
             preview: std::sync::RwLock::new(None),
             hooks: RwLock::new(Arc::new(taurus_hooks::HookRunner::default())),
             permissions: RwLock::new(permissions),
             // Handed the keychain, so a server that wants OAuth can be signed
             // in to. See `secrets::Keychain`.
+            // And the live registry, so a tool that finds its server dead can
+            // take that server's tools out of it. See `taurus_mcp::McpManager`.
             mcp: McpManager::with_vault(Arc::new(crate::secrets::Keychain))
-                .with_credentials(Arc::new(crate::credentials::ProfileCredentials)),
+                .with_credentials(Arc::new(crate::credentials::ProfileCredentials))
+                .with_registry(registry),
             mcp_reload: tokio::sync::Mutex::new(()),
             problems: RwLock::new(Vec::new()),
             prompts,

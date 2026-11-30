@@ -656,7 +656,9 @@ The panel also tells you, so you don't have to find out:
   program can't stall the reload the others are waiting for.
 - A server that **stops** answering partway through a session goes back to
   red with the reason, instead of staying listed as connected while every
-  call against it fails. Press **Reconnect** to start it again.
+  call against it fails. Its tools leave the model's list from the next turn
+  on, as if you'd disconnected it. Press **Reconnect** to start it again and
+  bring them back.
 
 ### What a call may take
 
