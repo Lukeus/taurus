@@ -2229,10 +2229,16 @@ What draws:
 - `flowchart` and `graph`, in any direction, though the picture is always
   laid out left to right and says so underneath if you asked for another.
   Direction in Mermaid is presentational, so only the axis is lost.
-- Every node shape, though all of them draw as rectangles.
+- Every node shape, drawn as that shape: a diamond `{}`, a cylinder `[()]`, a
+  stadium `([])`, a subroutine `[[]]`, a circle `(())` and a double circle
+  `((()))` (both drawn as ellipses as wide as the label), a hexagon `{{}}`, the
+  two parallelograms and two trapezoids, and the flag `>]`. `[]` and `()` both
+  draw as the app's own rounded box. A diamond is made wider so its label
+  fits inside it.
 - Every arrow (`-->`, `---`, `-.->`, `==>`, `--o`, `--x`, `<-->`), with labels
   in both `-->|like this|` and `-- like this -->` spellings, chains, and `&`
-  fans.
+  fans. `--o` ends in a dot, `--x` in a cross, and `---` in no head at all.
+  Thick and dotted lines draw as ordinary ones.
 - `subgraph`s, which become the columns. A run of nodes outside one becomes a
   column of its own. That's what makes a diagram copied out of a `show_flow`
   card come back looking the same.

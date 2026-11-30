@@ -1737,12 +1737,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   the most common thing people type, and the picture isn't the shape they
   drew. Stages as rows would be a second geometry for the layout engine, with
   its own routing for all four kinds of edge, not a flag on the existing one.
-- `backlog` **Node shapes are read and then drawn as rectangles.** `a{Is it cached?}`
-  and `a[(store)]` come out as boxes with the right text in them. The text
-  carries the meaning, and it's parsed properly. The diamond that says "this
-  is where it branches" isn't drawn, which is a real loss on a flowchart
-  about a decision. Arrow *heads* are flattened the same way: `--o` and `--x`
-  draw as ordinary arrows.
+- `limit` **Thick and dotted links draw as ordinary lines.** `==>` and `-.->`
+  are read, labels and all, and drawn as the same solid line as `-->`. Node
+  shapes and the `--o`, `--x` and `---` ends are drawn as written. The line
+  style says nothing a reader of the picture needs that the label doesn't, and
+  a second and third stroke style would compete with the dash that marks a loop.
 - `backlog` **A `Note over` or a block frame in a sequence diagram is dropped.** The
   messages inside a `loop`, `alt`, `opt` or `par` still draw, in order. The
   frame around them and its label don't, and the diagram says how many it
