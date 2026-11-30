@@ -1844,6 +1844,17 @@ async fn repeating_one_failing_call_unchanged_stops_the_turn() {
         .unwrap()
         .text()
         .contains("came back 3 times"));
+    // In the same message as the failure it's about, not after it as a second
+    // user message, which a strict chat template can refuse.
+    let last = session.messages.last().unwrap();
+    assert!(last
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolResult { .. })));
+    assert!(session
+        .messages
+        .windows(2)
+        .all(|pair| !(pair[0].role == Role::User && pair[1].role == Role::User)));
 }
 
 #[tokio::test]

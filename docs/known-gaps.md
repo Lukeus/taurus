@@ -311,12 +311,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   for less. Each keeps at least 400 characters, so a round of many calls on a
   window too small for even that is reported as not fitting rather than cut to
   nothing.
-- `backlog` **A harness notice can follow a user message.** The stall notice and the
-  check asked for after `finish` go in as messages of their own after a round
-  of results, so two user messages can sit side by side. Every hosted API
-  here accepts that and joins them; a strict chat template on a local model
-  might not. Appending each notice to the message before it, as the plan
-  reminder is, would close it.
 - `limit` **Only MCP tools load on demand, and only on a window they'd crowd.** Under
   `defer_tools: auto` an MCP server's tools wait behind `load_tools` when
   together they'd take more than a tenth of the window, and are otherwise sent
