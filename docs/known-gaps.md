@@ -413,8 +413,9 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   answered with a diagram answers in prose or uses `show_chart`. Closing that
   means image *generation*, which only some backends offer, and none the
   same way.
-- `backlog` **No built-in tool makes an image.** `read_file` hands back a picture that's
-  already on disk, and MCP servers return their own: a browser driver's
+- `backlog` **Only the preview makes an image of its own.** `look_at_preview`
+  photographs the preview pane, and `read_file` hands back a picture that's
+  already on disk. MCP servers return their own: a browser driver's
   screenshot, a renderer's output. A built-in that rasterizes a PDF page or
   captures a window is a tool nobody has written here, not a limit on what a
   tool may return.
@@ -1147,9 +1148,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
     cleanly only if the second merges with the first. When they overlap, the
     second is refused with the file named, and it has to be redone or applied
     by hand.
-  - A reopened conversation's card offers Apply on a run that was already
-    applied or discarded, because the card is rebuilt from the transcript.
-    Pressing it says which, and changes nothing.
 - `limit` **A sub-agent's answer is summarized, not streamed.** In the transcript, that
   is. The parent asked for a conclusion, and inlining a second conversation
   into the transcript is what delegation exists to avoid. Everything else
@@ -1649,8 +1647,10 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   terminal dock finishes, so a `git checkout` there shows up as it ends. A
   change made in the background while you stay in Taurus, by a build watcher
   or a sync client, waits for the next of them. Saving is still
-  safe: it compares fingerprints and refuses instead of overwriting. Watching
-  the filesystem properly is a dependency and a lifetime to get right.
+  safe: it compares fingerprints and refuses instead of overwriting. The
+  watcher exists (`taurus-watch`, which the sweep uses), but nothing sends its
+  events to the window: that's an app-side watch on each open canvas file, and
+  a reload when it fires.
 - `limit` **Colors can be wrong in a file over 1 MB.** Up to that size the editor reads
   the whole file for every edit, so a comment or string that opens above the
   screen colors correctly. A larger file would lag on each keystroke (about 130 ms
