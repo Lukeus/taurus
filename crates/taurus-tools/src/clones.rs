@@ -74,7 +74,15 @@ pub(crate) struct Cloner {
     store: PathBuf,
     stage: PathBuf,
     limit: u64,
+    /// What the blobs held when last counted, when, and what has been kept
+    /// since. See [`Cloner::held`].
+    counted: Mutex<Option<(u64, std::time::Instant)>>,
 }
+
+/// How long a count of the blobs is trusted. Long enough to cover a command
+/// that touched thousands of files, short enough that a conversation deleted
+/// since gives its room back within the minute.
+const COUNT_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Cloner {
     /// A cloner for `workspace` into `store`, or `None` where cloning can't
@@ -95,6 +103,7 @@ impl Cloner {
             store: store.to_path_buf(),
             stage,
             limit,
+            counted: Mutex::new(None),
         }))
     }
 
@@ -112,7 +121,17 @@ impl Cloner {
     /// `from` is a staged clone, or the workspace file itself for a tool that
     /// names a file just before writing it.
     pub(crate) fn keep(&self, from: &Path, len: u64, session: &str) -> State {
-        let held = self.held();
+        // Checked and counted under one lock, so two keeps at once can't both
+        // fit in the room that is left for one.
+        let mut counted = self.counted.lock().unwrap_or_else(|e| e.into_inner());
+        let held = match *counted {
+            Some((held, at)) if at.elapsed() < COUNT_FRESH => held,
+            _ => {
+                let held = self.held();
+                *counted = Some((held, std::time::Instant::now()));
+                held
+            }
+        };
         if held.saturating_add(len) > self.limit {
             return State::Opaque {
                 reason: format!(
@@ -133,10 +152,15 @@ impl Cloner {
         }
         let name = uuid::Uuid::new_v4().simple().to_string();
         match reflink_copy::reflink(from, dir.join(&name)) {
-            Ok(()) => State::Clone {
-                blob: format!("{folder}/{name}"),
-                len,
-            },
+            Ok(()) => {
+                if let Some((held, _)) = counted.as_mut() {
+                    *held = held.saturating_add(len);
+                }
+                State::Clone {
+                    blob: format!("{folder}/{name}"),
+                    len,
+                }
+            }
             Err(e) => State::Opaque {
                 reason: format!("could not be kept when it was recorded ({e})"),
             },
@@ -144,6 +168,10 @@ impl Cloner {
     }
 
     /// Everything this store's blobs hold, at full length.
+    ///
+    /// A walk of every blob, so [`Cloner::keep`] counts once and adds to that
+    /// rather than walking again per file: a command that touched 5,000 files
+    /// against 20,000 blobs was 10^8 stats, under the turn's state lock.
     fn held(&self) -> u64 {
         let Ok(entries) = std::fs::read_dir(&self.store) else {
             return 0;

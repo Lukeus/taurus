@@ -762,10 +762,20 @@ impl SessionLog {
         if self.held_turn.take().is_some() {
             return;
         }
-        self.write(&Record::TurnEnd {
+        let written = self.write(&Record::TurnEnd {
             id: id.to_string(),
             outcome: outcome.to_string(),
         });
+        // Down to the disk once a turn, not once a line. A process that
+        // crashes loses nothing either way, since every line is already the
+        // kernel's; a power cut or a kernel panic lost the last rounds of a
+        // turn that had read as finished. Opened for writing because Windows
+        // flushes only through a handle that can write.
+        if written {
+            if let Ok(file) = std::fs::OpenOptions::new().append(true).open(&self.path) {
+                let _ = file.sync_data();
+            }
+        }
     }
 
     /// Records an edit the person made to the plan, and where it falls.
@@ -2080,12 +2090,18 @@ impl TurnRecorder for SharedLog {
         let _ = tokio::task::spawn_blocking(move || log.record_unrecorded(pending)).await;
     }
 
+    // Off the runtime, as the app's are: a turn's end syncs the file to disk,
+    // and on a slow disk that held a worker the stream shares.
     async fn turn_started(&self, id: &str, continues: bool) {
-        self.0.lock().await.start_turn(id, continues);
+        let mut log = self.0.clone().lock_owned().await;
+        let id = id.to_string();
+        let _ = tokio::task::spawn_blocking(move || log.start_turn(&id, continues)).await;
     }
 
     async fn turn_ended(&self, id: &str, outcome: &str) {
-        self.0.lock().await.end_turn(id, outcome);
+        let mut log = self.0.clone().lock_owned().await;
+        let (id, outcome) = (id.to_string(), outcome.to_string());
+        let _ = tokio::task::spawn_blocking(move || log.end_turn(&id, &outcome)).await;
     }
 }
 

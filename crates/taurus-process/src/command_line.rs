@@ -977,6 +977,10 @@ pub fn git_key_runs_something(key: &str) -> bool {
         "init.templatedir",
         "web.browser",
         "uploadpack.packobjectshook",
+        // A program each, though their names don't say so.
+        "interactive.difffilter",
+        "imap.tunnel",
+        "sendemail.smtpserver",
     ];
     const PREFIXES: &[&str] = &[
         "alias.",
@@ -988,6 +992,8 @@ pub fn git_key_runs_something(key: &str) -> bool {
         "browser.",
         "man.",
         "url.",
+        // `protocol.ext.allow` turns on `ext::`, a URL that is a command line.
+        "protocol.",
     ];
     // `section.anything.name`.
     const ENDS: &[&str] = &[
@@ -1000,10 +1006,51 @@ pub fn git_key_runs_something(key: &str) -> bool {
         ".receivepack",
         ".proxy",
     ];
+    // Without a dot: `trailer.x.cmd`, `guitool.x.cmd`, `sendemail.tocmd`,
+    // `sendemail.sendmailcmd`, `gpg.ssh.defaultKeyCommand`. A name that ends
+    // in one of these is a program however it is spelled before it, and a
+    // key git adds later is likelier to follow the pattern than the list.
+    const SUFFIXES: &[&str] = &["cmd", "command", "tunnel"];
     EXACT.contains(&key.as_str())
         || PREFIXES.iter().any(|p| key.starts_with(p))
         || ENDS.iter().any(|e| key.ends_with(e))
+        || SUFFIXES.iter().any(|e| key.ends_with(e))
         || (key.starts_with("submodule.") && key.ends_with(".update"))
+}
+
+/// Whether `word` is a shortened spelling of the long option `full`.
+///
+/// git's parse-options takes any unambiguous start of a long option, with or
+/// without `=value`: `--upload-pa=x` is `--upload-pack=x`. Whether a given
+/// start is unambiguous depends on the subcommand's other options, which this
+/// does not know, so every start counts: a word that only looks like one is
+/// asked about, never let through.
+fn abbreviates(word: &str, full: &str) -> bool {
+    let name = word.split_once('=').map_or(word, |(name, _)| name);
+    name.len() > 2 && name.starts_with("--") && name.len() < full.len() && full.starts_with(name)
+}
+
+/// Whether a run of short flags in `words` includes `flag`.
+///
+/// Read the way git reads `-abc`: each letter is a flag, until one that takes
+/// a value, which takes the rest of the word (or the next word). `takes` lists
+/// the letters that do, `flag` among them if it does.
+fn short_flag(words: &[String], flag: char, takes: &str) -> bool {
+    words
+        .iter()
+        .take_while(|w| *w != "--")
+        .filter(|w| w.len() > 1 && w.starts_with('-') && !w.starts_with("--"))
+        .any(|w| {
+            for letter in w[1..].chars() {
+                if letter == flag {
+                    return true;
+                }
+                if takes.contains(letter) {
+                    return false;
+                }
+            }
+            false
+        })
 }
 
 /// The subcommand of a `git` line and the words after it, past git's own flags.
@@ -1039,6 +1086,12 @@ fn git_runs_what_it_is_told(words: &[String]) -> bool {
             w if w.starts_with("-c") && w.contains('=') && !w.starts_with("--") => {
                 w.strip_prefix("-c")
             }
+            // `clone` takes `--config` shortened, as every parse-options
+            // command takes any unambiguous start of a long option.
+            w if abbreviates(w, "--config") => match w.split_once('=') {
+                Some((_, value)) => Some(value),
+                None => all.peek().map(|w| w.as_str()),
+            },
             _ => None,
         };
         if setting.is_some_and(|s| git_key_runs_something(&key_of(s))) {
@@ -1057,23 +1110,37 @@ fn git_runs_what_it_is_told(words: &[String]) -> bool {
             "--extcmd",
             "--template",
         ];
-        if FLAGS.iter().any(|f| word.starts_with(f)) || word.starts_with("ext::") {
+        if FLAGS
+            .iter()
+            .any(|f| word.starts_with(f) || abbreviates(word, f))
+            || word.starts_with("ext::")
+        {
             return true;
         }
     }
     let Some((sub, rest)) = git_subcommand(words) else {
         return false;
     };
-    let has = |flags: &[&str]| {
+    let spelled = |flags: &[&str]| {
         rest.iter().any(|w| {
             flags
                 .iter()
                 .any(|f| w == f || w.starts_with(&format!("{f}=")))
         })
     };
+    // Shortened long options count for what runs something, and only there:
+    // read as a "this only reads" flag, a shortening would be a way past.
+    let has = |flags: &[&str]| {
+        spelled(flags)
+            || rest.iter().any(|w| {
+                flags
+                    .iter()
+                    .any(|f| f.starts_with("--") && abbreviates(w, f))
+            })
+    };
     match sub {
         "config" => {
-            let reads = has(&["--get", "--get-all", "--get-regexp", "--list", "-l"])
+            let reads = spelled(&["--get", "--get-all", "--get-regexp", "--list", "-l"])
                 || matches!(rest.first().map(String::as_str), Some("get" | "list"));
             let positional: Vec<&String> = rest
                 .iter()
@@ -1097,8 +1164,10 @@ fn git_runs_what_it_is_told(words: &[String]) -> bool {
             .iter()
             .any(|w| w.starts_with('-') && !w.starts_with("--") && w[1..].contains('u')),
         "filter-branch" => true,
-        "rebase" => has(&["-x", "--exec"]),
-        "difftool" => has(&["-x"]),
+        // `-x` glued to its command (`-x'make'`) or at the end of a run of
+        // short flags (`-ix make`) is the same option.
+        "rebase" => has(&["-x", "--exec"]) || short_flag(rest, 'x', "sXxCS"),
+        "difftool" => has(&["-x", "--extcmd"]) || short_flag(rest, 'x', "tx"),
         "grep" => has(&["-O"]) || rest.iter().any(|w| w.starts_with("-O")),
         "submodule" => rest.iter().any(|w| w == "foreach"),
         "bisect" => rest.first().is_some_and(|w| w == "run"),
@@ -1774,6 +1843,21 @@ mod tests {
             "git --exec-path=./x status",
             "git --git-dir=./evil status",
             "git rebase -x 'rm -rf ~' main",
+            // Shortened, glued, or at the end of a run of short flags.
+            "git rebase --exe 'make' main",
+            "git rebase -x'make' main",
+            "git rebase -ix make main",
+            "git difftool -y -x'cat'",
+            "git difftool --extc=cat",
+            "git clone --upload-pa=x url",
+            "git clone --conf core.fsmonitor=x url",
+            "git fetch --upl=x origin",
+            // Keys that are programs though no list named them.
+            "git config trailer.x.cmd 'make'",
+            "git config sendemail.tocmd ./x",
+            "git config gpg.ssh.defaultKeyCommand ./x",
+            "git config interactive.diffFilter ./x",
+            "git config protocol.ext.allow always",
             "git rebase --exec=x main",
             "git submodule foreach 'rm -rf ~'",
             "git bisect run ./x",
@@ -1799,6 +1883,11 @@ mod tests {
             "git -c color.ui=never log",
             "git -c user.name=x commit -m y",
             "git -C crates/x status",
+            "git rebase -i main",
+            "git rebase -Xours main",
+            "git difftool -t vimdiff",
+            "git log --exclude=x --all",
+            "git commit --trailer x=1 -m y",
             "git commit -m 'set core.hooksPath'",
             "git log -x",
             "git clean -x",

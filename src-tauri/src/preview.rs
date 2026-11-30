@@ -146,7 +146,8 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 ///
 /// The interface size setting zooms the app's webview, so a CSS pixel is not
 /// one of the view's points; the view's width over `viewport` is the zoom.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, ts_rs::TS)]
+#[ts(export, rename = "LookArea")]
 pub struct Area {
     x: f64,
     y: f64,
@@ -202,7 +203,11 @@ pub async fn preview_snapshot(app: AppHandle, area: Area) -> CmdResult<String> {
 }
 
 /// What the window says it showed, for a look. See [`UiPreviewEye`].
-#[derive(Deserialize)]
+///
+/// Generated for the window rather than written twice, so a field renamed here
+/// fails the window's typecheck instead of a look at runtime.
+#[derive(Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct LookAnswer {
     url: String,
     title: String,

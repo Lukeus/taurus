@@ -6,7 +6,7 @@
 //! a command from the webview.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -92,6 +92,29 @@ pub struct SessionEntry {
     /// mid-turn is still using all of it, so the release waits for the turn and
     /// this is what remembers that it was asked for. See `close_session`.
     pub released: AtomicBool,
+    /// How many sends are on their way to starting a turn here and haven't yet
+    /// set [`Self::live`].
+    ///
+    /// A send reads the provider, expands a command, may ask a backend about
+    /// images and waits behind a running turn before it marks the conversation
+    /// running. A close in that time used to see nothing running and drop the
+    /// entry, and the turn then ran on an entry nobody could reach: Stop said
+    /// there was no session, and a workspace switch thought nothing was
+    /// running. Counted, a close in that window waits for the turn like any
+    /// other. See `commands::session::Starting`.
+    pub starting: AtomicUsize,
+    /// Set when the page that had this conversation open has been replaced,
+    /// and cleared by the new page opening it again.
+    ///
+    /// Marked in the page-load handler itself, before the new page can send
+    /// anything, so a reopen that lands while [`SessionState::page_replaced`]
+    /// is still working through the entries is told apart from an entry the
+    /// old page left behind. See [`SessionState::page_left`].
+    pub left: AtomicBool,
+    /// Set by a [`Release::Now`]: the entry is on its way out of the map, and
+    /// a send that took hold of it a moment before must not start a turn on
+    /// it. Read under [`Self::live`], where the release decided.
+    pub closed: AtomicBool,
     /// Where this conversation has changed model, oldest first.
     ///
     /// Held as well as written down, so that reopening a conversation that is
@@ -125,10 +148,15 @@ impl SessionEntry {
     /// in it — and closing is what happens on every switch between
     /// conversations.
     pub async fn release(&self) -> Release {
-        if self.live.lock().await.is_some() {
-            self.released.store(true, Ordering::Relaxed);
+        // Marked while the lock is held. Let go first, a turn could end in
+        // between, find nothing released, and leave the entry for the life of
+        // the process.
+        let live = self.live.lock().await;
+        if live.is_some() || self.starting.load(Ordering::SeqCst) > 0 {
+            self.released.store(true, Ordering::SeqCst);
             return Release::WhenTheTurnEnds;
         }
+        self.closed.store(true, Ordering::SeqCst);
         Release::Now
     }
 
@@ -136,7 +164,7 @@ impl SessionEntry {
     ///
     /// Read once the turn has ended, by whoever ran it.
     pub fn was_released(&self) -> bool {
-        self.released.load(Ordering::Relaxed)
+        self.released.load(Ordering::SeqCst)
     }
 
     /// Takes back a release, for a conversation reopened before its turn ended.
@@ -144,7 +172,8 @@ impl SessionEntry {
     /// Coming back to a conversation is the opposite of letting go of it, and
     /// without this the turn ending would reap an entry the window is using.
     pub fn keep(&self) {
-        self.released.store(false, Ordering::Relaxed);
+        self.released.store(false, Ordering::SeqCst);
+        self.left.store(false, Ordering::SeqCst);
     }
 
     /// The conversation, if no turn is running in it.
@@ -308,6 +337,16 @@ impl Stoppable {
             cancel.cancel();
         }
     }
+
+    /// Stops every job, for a page that has been replaced: each was started by
+    /// a pane that no longer exists, so nothing is left to stop it or read
+    /// what it answers.
+    pub fn stop_all(&self) {
+        let keys: Vec<String> = self.running.iter().map(|e| e.key().clone()).collect();
+        for key in keys {
+            self.stop(&key);
+        }
+    }
 }
 
 impl Drop for Running<'_> {
@@ -384,10 +423,48 @@ impl AppState {
             .ok_or_else(|| format!("no session '{id}'"))
     }
 
+    /// Marks every open conversation as the old page's.
+    ///
+    /// Synchronous, and called from the page-load handler before
+    /// [`Self::page_replaced`] is spawned: the new page cannot have reopened
+    /// anything yet, so whatever is still marked when `page_replaced` gets to
+    /// it is the old page's alone.
+    pub fn page_left(&self) {
+        for entry in self.sessions.iter() {
+            entry.value().left.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Tidies up after a page that has been replaced: a reload, a dev server
-    /// restarting. See [`let_go_of_page`].
+    /// restarting. See [`let_go_of_page`]. [`Self::page_left`] comes first.
     pub async fn page_replaced(&self) {
+        self.stoppable.stop_all();
         let_go_of_page(&self.sessions).await;
+        // The conversations the old page had open and nothing is running in.
+        // The new page opens whichever it wants from disk; kept, each held
+        // its whole session, pictures and all, for the life of the process.
+        let idle: Vec<(String, Arc<SessionEntry>)> = self
+            .sessions
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        for (id, entry) in idle {
+            let running =
+                entry.live.lock().await.is_some() || entry.starting.load(Ordering::SeqCst) > 0;
+            // Reopened by the new page since the reload: its own now.
+            if running || !entry.left.load(Ordering::SeqCst) {
+                continue;
+            }
+            // Only the entry looked at: one the new page has made since is
+            // its own.
+            if self
+                .sessions
+                .remove_if(&id, |_, held| Arc::ptr_eq(held, &entry))
+                .is_some()
+            {
+                self.host.forget_plan(&id).await;
+            }
+        }
     }
 
     /// Marks the first reload done, releasing anything waiting on it.
@@ -480,6 +557,9 @@ mod tests {
             live: Mutex::new(Some(live.clone())),
             unattended: Arc::new(AtomicBool::new(false)),
             released: AtomicBool::new(false),
+            starting: AtomicUsize::new(0),
+            left: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             switches: Mutex::new(Vec::new()),
             plan_edits: Mutex::new(Vec::new()),
             unattended_marks: Mutex::new(Vec::new()),

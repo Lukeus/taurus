@@ -780,6 +780,31 @@ impl McpManager {
         self.status.read().await.values().cloned().collect()
     }
 
+    /// Ends every stdio server's process tree now, without waiting on
+    /// anything async.
+    ///
+    /// For a window closing. A tree is ended when its connection is dropped,
+    /// and at exit nothing drops the manager: each server is in a process
+    /// group of its own, so its leader saw stdin close and went, and whatever
+    /// it had started (`npx`'s node, `uvx`'s python, a `docker run`) could be
+    /// left running. The connections themselves are left for `shutdown` or the
+    /// process's end.
+    pub fn end_all_now(&self) {
+        let Ok(connections) = self.connections.try_read() else {
+            // A reload is changing the set. It is replacing what it ends, and
+            // the trees it holds end with their connections when it drops them.
+            tracing::debug!("MCP servers are being reloaded; leaving them to it");
+            return;
+        };
+        for (name, connection) in connections.iter() {
+            if let Some(process) = &connection._child {
+                if let Err(error) = process.0.ender().end_now() {
+                    tracing::debug!(server = %name, %error, "ending an MCP server's process tree");
+                }
+            }
+        }
+    }
+
     /// Drops every connection, shutting down child processes.
     pub async fn shutdown(&self) {
         self.connections.write().await.clear();

@@ -154,7 +154,10 @@ the backlog, and they're the minority.
   and sub-agents are counted in the conversation that caused them. Reviews,
   agent drafts, embeddings, and reranking aren't in any transcript, so they
   aren't in any total. A delegate still running when its turn is stopped
-  counts only what it spent before the turn stops waiting for it.
+  counts only what it spent before the turn stops waiting for it. A request
+  stopped or broken off partway is counted for what the backend reported
+  before it ended: on Anthropic, which reports a request's input as its stream
+  opens, that's the input; elsewhere it's usually nothing.
 - **Tool output is capped per call, not per round.** Each call's answer is
   held to a share of the window, with a floor so a small window still gets a
   useful answer. Six reads side by side on an 8k model can each sit at the
@@ -531,7 +534,8 @@ the backlog, and they're the minority.
   whole of it is written to `~/.taurus/output/<workspace-key>/`, and the gap
   in the result names the file. So the middle of a long build is a
   `read_file` away, not a re-run. But twenty streams are kept per workspace,
-  oldest out first. A message from earlier in a long session can name a file
+  oldest out first, and each keeps at most 128 MB, with a line at its end
+  saying the rest wasn't kept. A message from earlier in a long session can name a file
   a later command has displaced, and a conversation reopened weeks later
   usually finds nothing there. The model is told the file is missing instead
   of being shown the wrong one, which is the important half.

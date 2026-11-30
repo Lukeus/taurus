@@ -378,7 +378,14 @@ fn visible(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        let run = chars[i..].iter().take_while(|n| **n == c).count();
+        // Counted only where a run is collapsed. For every character it was a
+        // scan to the end of its run, so a long run of one ordinary character
+        // in a command or its stdin was quadratic to draw.
+        let run = if matches!(c, ' ' | '\t' | '\n') {
+            chars[i..].iter().take_while(|n| **n == c).count()
+        } else {
+            1
+        };
         match c {
             ' ' | '\t' if run > LONGEST_BLANKS => {
                 out.push_str(&format!("⟨{run} blanks⟩"));
@@ -506,7 +513,7 @@ pub(super) fn timed_out(after: Duration, pty: bool, printed: &str) -> String {
 /// timeout ends it, rather than taking keystrokes meant for Taurus.
 fn piped(program: String, args: Vec<String>, cwd: &std::path::Path, stdin: bool) -> Command {
     let mut command = Command::new(program);
-    crate::login_path::apply(&mut command)
+    crate::child_env::scrub(crate::login_path::apply(&mut command))
         .args(args)
         .current_dir(cwd)
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })

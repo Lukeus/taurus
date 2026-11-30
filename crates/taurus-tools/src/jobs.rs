@@ -55,7 +55,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use taurus_process::Tree;
@@ -422,13 +422,23 @@ impl Jobs {
     pub fn running(&self) -> usize {
         self.all()
             .iter()
-            .filter(|job| job.outcome.lock().unwrap().is_none())
+            .filter(|job| {
+                job.outcome
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+            })
             .count()
     }
 
     /// Every job, out from under the lock.
     fn all(&self) -> Vec<Arc<Job>> {
-        self.jobs.lock().unwrap().values().cloned().collect()
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Takes over a started child, and returns the number the model will use.
@@ -466,7 +476,10 @@ impl Jobs {
             repaired: Mutex::new(None),
             repair_told: std::sync::atomic::AtomicBool::new(false),
         });
-        self.jobs.lock().unwrap().insert(id, job.clone());
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, job.clone());
         self.forget_finished();
 
         let drains = vec![
@@ -508,20 +521,31 @@ impl Jobs {
             // published, so a reap that sees the command finished also finds
             // what it changed.
             if let Some(ticket) = ticket {
-                let printed = job.output.lock().unwrap().tail.text.clone();
+                let printed = job
+                    .output
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .tail
+                    .text
+                    .clone();
                 let about = ticket.about_output(&printed);
                 let found = ticket.finish().await;
                 let notes: Vec<String> = about.into_iter().chain(found).collect();
                 if !notes.is_empty() {
-                    *job.repaired.lock().unwrap() = Some(notes.join(" "));
+                    *job.repaired.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(notes.join(" "));
                 }
             }
-            let before = job.sweep.lock().unwrap().take();
+            let before = job
+                .sweep
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             if let Some(Before { sweep, workspace }) = before {
                 let diffed = sweep.diff(&workspace).await;
-                *job.diffed.lock().unwrap() = Some(diffed);
+                *job.diffed.lock().unwrap_or_else(PoisonError::into_inner) = Some(diffed);
             }
-            *job.outcome.lock().unwrap() = Some(Outcome {
+            *job.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(Outcome {
                 code: status.ok().and_then(|s| s.code()),
                 stopped: stop.is_cancelled(),
                 ran_for: job.started.elapsed(),
@@ -549,8 +573,18 @@ impl Jobs {
             // where it's serving, which is what anybody waiting on it is
             // waiting for. Created before the check for the same reason.
             let served = job.served.notified();
-            let serving = job.output.lock().unwrap().serves.is_some();
-            if job.outcome.lock().unwrap().is_none() {
+            let serving = job
+                .output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .serves
+                .is_some();
+            if job
+                .outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+            {
                 let _ = tokio::time::timeout(wait, async {
                     if serving {
                         finished.await;
@@ -567,7 +601,7 @@ impl Jobs {
 
         // The model's cursor moves; the window's is its own and untouched.
         let (text, missed) = {
-            let mut output = job.output.lock().unwrap();
+            let mut output = job.output.lock().unwrap_or_else(PoisonError::into_inner);
             let read = {
                 let (text, missed) = output.tail.since(output.read, MAX_CHECK_BYTES);
                 (text.to_string(), missed)
@@ -584,7 +618,12 @@ impl Jobs {
                 "\n[{missed} bytes of earlier output dropped; check more often to keep up]"
             ));
         }
-        if let Some(note) = job.repaired.lock().unwrap().as_ref() {
+        if let Some(note) = job
+            .repaired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
             job.repair_told.store(true, Ordering::Relaxed);
             report.push_str(&format!("\n[taurus] {note}"));
         }
@@ -604,7 +643,12 @@ impl Jobs {
 
     async fn stop_within(&self, id: u32, wait: Duration) -> Result<String, String> {
         let job = self.get(id)?;
-        if job.outcome.lock().unwrap().is_some() {
+        if job
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
             return Ok(format!(
                 "#{} {} had already {}",
                 job.id,
@@ -619,7 +663,12 @@ impl Jobs {
         let _ = tokio::time::timeout(wait, finished).await;
         // So the answer is read off the job rather than assumed from having
         // waited: a wait that ran out is a command that is still running.
-        if job.outcome.lock().unwrap().is_none() {
+        if job
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
             return Err(format!(
                 "#{} {} is still running {} seconds after it was sent a kill, so it may still be \
                  changing files. check_command says when it has ended.",
@@ -640,14 +689,25 @@ impl Jobs {
     pub async fn reap(&self, recorder: &TurnRecorder) -> Vec<String> {
         let mut warnings = Vec::new();
         for job in self.all() {
-            if job.outcome.lock().unwrap().is_none() {
+            if job
+                .outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+            {
                 continue;
             }
             // Taken, so a job is recorded once however often this runs.
-            let Some(diffed) = job.diffed.lock().unwrap().take() else {
+            let Some(diffed) = job
+                .diffed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            else {
                 continue;
             };
-            let claimed = std::mem::take(&mut *job.claimed.lock().unwrap());
+            let claimed =
+                std::mem::take(&mut *job.claimed.lock().unwrap_or_else(PoisonError::into_inner));
             let change = diffed.without(&claimed).record(recorder).await;
             // A command still running saw these change too, and they are
             // recorded now.
@@ -663,9 +723,18 @@ impl Jobs {
     pub(crate) fn repairs(&self) -> Vec<String> {
         self.all()
             .iter()
-            .filter(|job| job.outcome.lock().unwrap().is_some())
+            .filter(|job| {
+                job.outcome
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            })
             .filter_map(|job| {
-                let note = job.repaired.lock().unwrap().clone()?;
+                let note = job
+                    .repaired
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()?;
                 (!job.repair_told.swap(true, Ordering::Relaxed)).then_some(note)
             })
             .collect()
@@ -684,7 +753,12 @@ impl Jobs {
         let running: Vec<Arc<Job>> = self
             .all()
             .into_iter()
-            .filter(|job| job.sweep.lock().unwrap().is_some())
+            .filter(|job| {
+                job.sweep
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            })
             .collect();
         if running.is_empty() {
             return;
@@ -693,7 +767,7 @@ impl Jobs {
         for job in running {
             job.claimed
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .extend(files.iter().map(|file| (*file).to_string()));
         }
     }
@@ -711,7 +785,12 @@ impl Jobs {
     pub fn stop_all(&self) {
         for job in self.all() {
             job.stop.cancel();
-            if job.outcome.lock().unwrap().is_some() {
+            if job
+                .outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
                 continue;
             }
             if let Err(trouble) = job.ender.end_now() {
@@ -719,7 +798,7 @@ impl Jobs {
             }
         }
         let nested: Vec<Arc<Jobs>> = {
-            let mut nested = self.nested.lock().unwrap();
+            let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
             nested.retain(|jobs| jobs.strong_count() > 0);
             nested.iter().filter_map(std::sync::Weak::upgrade).collect()
         };
@@ -731,7 +810,10 @@ impl Jobs {
     /// A roster for a delegate working in a copy, stopped with this one.
     pub fn nested(&self) -> Arc<Jobs> {
         let jobs = Arc::new(Jobs::new());
-        self.nested.lock().unwrap().push(Arc::downgrade(&jobs));
+        self.nested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&jobs));
         jobs
     }
 
@@ -741,7 +823,12 @@ impl Jobs {
         let running: Vec<Arc<Job>> = self
             .all()
             .into_iter()
-            .filter(|job| job.outcome.lock().unwrap().is_none())
+            .filter(|job| {
+                job.outcome
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+            })
             .collect();
         let mut waits: Vec<_> = running
             .iter()
@@ -755,7 +842,12 @@ impl Jobs {
         self.stop_all();
         let _ = tokio::time::timeout(wait, async {
             for (job, finished) in running.iter().zip(waits) {
-                if job.outcome.lock().unwrap().is_none() {
+                if job
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+                {
                     finished.await;
                 }
             }
@@ -778,7 +870,10 @@ impl Jobs {
     /// handle, so dropping the map here does not orphan a process.
     pub fn forget_all(&self) {
         self.stop_all();
-        self.jobs.lock().unwrap().clear();
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Forgets the oldest finished commands past [`MAX_FINISHED`].
@@ -787,11 +882,19 @@ impl Jobs {
     /// finished and not been reaped still owes a turn its record, and
     /// forgetting it would lose that without a word.
     fn forget_finished(&self) {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let done: Vec<u32> = jobs
             .values()
             .filter(|job| {
-                job.outcome.lock().unwrap().is_some() && job.diffed.lock().unwrap().is_none()
+                job.outcome
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+                    && job
+                        .diffed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_none()
             })
             .map(|job| job.id)
             .collect();
@@ -838,7 +941,7 @@ impl Jobs {
     /// back with the text.
     pub fn read(&self, id: u32, cursor: usize) -> Result<JobOutput, String> {
         let job = self.get(id)?;
-        let output = job.output.lock().unwrap();
+        let output = job.output.lock().unwrap_or_else(PoisonError::into_inner);
         let (text, missed) = output.tail.since(cursor, MAX_PENDING_BYTES);
         Ok(JobOutput {
             id,
@@ -856,7 +959,12 @@ impl Jobs {
     }
 
     fn get(&self, id: u32) -> Result<Arc<Job>, String> {
-        if let Some(job) = self.jobs.lock().unwrap().get(&id) {
+        if let Some(job) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+        {
             return Ok(job.clone());
         }
         // A number that was handed out and is gone was forgotten, and saying
@@ -882,21 +990,38 @@ impl Job {
     /// nothing, and an address that opens onto a refused connection would be
     /// a claim this made that isn't true.
     fn serving(&self) -> Option<String> {
-        let url = self.output.lock().unwrap().serves.clone()?;
-        self.outcome.lock().unwrap().is_none().then_some(url)
+        let url = self
+            .output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serves
+            .clone()?;
+        self.outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+            .then_some(url)
     }
 
     fn status(&self) -> String {
-        say(&self.outcome.lock().unwrap(), self.started)
+        say(
+            &self.outcome.lock().unwrap_or_else(PoisonError::into_inner),
+            self.started,
+        )
     }
 
     fn view(&self) -> BackgroundJob {
         // Before the outcome's lock, not under it: the drain holds this one
         // and never the other, and nothing here needs the two to agree.
-        let url = self.output.lock().unwrap().serves.clone();
+        let url = self
+            .output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serves
+            .clone();
         // One lock for all of it: a job read field by field could report
         // itself running with an exit code, which is a state it never was in.
-        let outcome = self.outcome.lock().unwrap();
+        let outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
         BackgroundJob {
             id: self.id,
             command: self.command.clone(),
@@ -909,7 +1034,12 @@ impl Job {
                 .as_secs()
                 .min(u32::MAX as u64) as u32,
             // Said in the sentence the dock draws, for as long as the row is there.
-            status: match self.repaired.lock().unwrap().as_ref() {
+            status: match self
+                .repaired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
                 Some(note) => format!("{} — {note}", say(&outcome, self.started)),
                 None => say(&outcome, self.started),
             },
@@ -973,7 +1103,11 @@ where
                 Ok(n) => n,
             };
             let text = carry.text(&chunk[..n]);
-            let found = job.output.lock().unwrap().hear(&text);
+            let found = job
+                .output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .hear(&text);
             if found {
                 job.served.notify_waiters();
             }

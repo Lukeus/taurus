@@ -618,6 +618,9 @@ const FED_STDIN: &str = "feeds a program text from the call, which no program na
 const DECIDES_WHAT_RUNS: &str =
     "writes a file that decides what runs on this machine without asking";
 
+/// Finishes "this one …" for a URL with no host to key a grant under.
+const NO_HOST: &str = "names a URL whose host can't be read, so no grant can name it";
+
 /// Finishes "this one …" for a line a repair said would be asked about.
 const UNDONE_LAST_TIME: &str =
     "changed a file that decides what runs last time, and that was undone";
@@ -684,10 +687,21 @@ fn keys_for(
         }
     }
     if tool.effect() == Effect::Network {
-        if let Some(host) = input.get("url").and_then(|u| u.as_str()).and_then(host_of) {
-            return Keys {
-                rules: vec![format!("{}:{host}", tool.name())],
-                beyond: None,
+        if let Some(url) = input.get("url").and_then(|u| u.as_str()) {
+            return match host_of(url) {
+                Some(host) => Keys {
+                    rules: vec![format!("{}:{host}", tool.name())],
+                    beyond: None,
+                },
+                // A URL whose host this can't read is one the request's own
+                // parser may still read a host from (`https:///evil.test`
+                // reaches `evil.test`). Keyed under the bare tool name, one
+                // "Always" would cover every host spelled that way, so it is
+                // asked about each time instead.
+                None => Keys {
+                    rules: vec![tool.name().to_string()],
+                    beyond: Some(NO_HOST),
+                },
             };
         }
     }
@@ -1807,6 +1821,32 @@ mod tests {
     #[test]
     fn host_case_does_not_bank_a_second_grant() {
         assert_eq!(host_of("https://DOCS.RS/serde").as_deref(), Some("docs.rs"));
+    }
+
+    #[tokio::test]
+    async fn a_url_with_no_readable_host_is_asked_about_every_time() {
+        let homes = Homes::new();
+        let fetch = Fake {
+            name: "fetch_url",
+            effect: Effect::Network,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = homes.engine(Box::new(Counting {
+            decision: PermissionDecision::AllowAlways,
+            calls: calls.clone(),
+        }));
+        for url in ["https:///evil.test/x", "https:///other.test/y"] {
+            engine
+                .check(
+                    &fetch,
+                    &serde_json::json!({ "url": url }),
+                    &Asking::default(),
+                )
+                .await
+                .unwrap();
+        }
+        // "Always" on the first banked nothing that covers the second.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

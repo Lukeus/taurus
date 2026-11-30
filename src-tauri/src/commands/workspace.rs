@@ -63,6 +63,11 @@ pub async fn set_workspace(
     let resolved = state.host.set_workspace(&PathBuf::from(path)).await?;
     let shown = taurus_tools::path_guard::plain(&resolved);
     info!(workspace = %shown.display(), "workspace changed");
+    // A proposal is about work in the folder being left, and the window clears
+    // its cards for the move. Kept here, each was a whole skill or agent body
+    // that nothing could answer or remove for the life of the process.
+    state.pending_proposals.clear();
+    state.pending_agent_proposals.clear();
     // The new folder's servers, started now and not waited for. Nothing below
     // needs them, and their tool counts arrive on the status they push when
     // they answer.

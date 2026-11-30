@@ -5,6 +5,7 @@ pub mod budget;
 pub mod builtin;
 pub mod capture;
 pub mod checkpoint;
+pub mod child_env;
 pub mod clones;
 pub mod coerce;
 pub mod delegate;

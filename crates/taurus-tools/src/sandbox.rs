@@ -83,6 +83,9 @@ fn denied_paths(
 ) -> Vec<PathBuf> {
     fn git(dir: &Path, into: &mut Vec<PathBuf>, depth: usize) {
         into.push(dir.join("hooks"));
+        // Where the rest of the git directory is. Written, it moves `config`
+        // and `hooks` somewhere this list doesn't name.
+        into.push(dir.join("commondir"));
         if depth == 0 {
             return;
         }

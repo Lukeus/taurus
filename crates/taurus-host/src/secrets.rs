@@ -280,6 +280,9 @@ pub fn available() -> bool {
 ///
 /// `variable` is the provider's configured `api_key_env`, if it named one.
 pub fn status(provider_id: &str, variable: Option<&str>) -> KeyStatus {
+    if let Some(name) = variable {
+        taurus_tools::child_env::hold_back(name);
+    }
     let from_env = variable
         .filter(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
         .map(str::to_string);
@@ -296,6 +299,11 @@ pub fn status(provider_id: &str, variable: Option<&str>) -> KeyStatus {
 
 /// The key to send, honoring the precedence rule.
 pub fn resolve(provider_id: &str, variable: Option<&str>) -> Option<String> {
+    // A variable a key is read from is never handed to a command the model
+    // runs. See `taurus_tools::child_env`.
+    if let Some(name) = variable {
+        taurus_tools::child_env::hold_back(name);
+    }
     variable
         .and_then(|name| std::env::var(name).ok())
         // A variable set to nothing — `export KEY=` in a shell profile — must

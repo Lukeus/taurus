@@ -376,31 +376,32 @@ fn kill_command(pid: u32) -> Option<(&'static str, Vec<String>)> {
 /// runtime being dropped drops the tasks that would have run it, so a tree
 /// left to be ended that way lost only its leader to `kill_on_drop`, and
 /// whatever the leader started (`npm run dev` and its `node`) kept running
-/// with nobody left to reach it. The same `kill` [`Tree::end`] uses, waited
-/// for here.
+/// with nobody left to reach it. The same signal [`Tree::end`] sends.
 #[cfg(unix)]
 pub fn end_group_now(group: u32) -> Result<(), String> {
-    let Some((program, args)) = kill_command(group) else {
-        return Err(format!(
-            "{group} does not name a process group, so nothing was signaled"
-        ));
-    };
-    let out = std::process::Command::new(program)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "{program} {} exited {:?}: {}",
-        args.join(" "),
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    ))
+    signal_group(group)
+}
+
+/// `kill(-group, SIGKILL)`, called directly.
+///
+/// This used to run `/bin/kill`, because `std` has no way to signal a group
+/// and the workspace forbids `unsafe`. `rustix` has a safe one, and it was
+/// already in the tree. From a destructor that matters: a fork, an exec and a
+/// wait on a runtime worker, under whatever lock dropped the tree (every MCP
+/// reconnect ends its old servers under the connections' write lock).
+///
+/// The same refusal as before for a pid that would not name one group: `0` is
+/// this process's own, `1` reads as "everything", and anything past `i32::MAX`
+/// wraps into one of those. See [`kill_command`], which still decides.
+#[cfg(unix)]
+fn signal_group(group: u32) -> Result<(), String> {
+    use rustix::process::{kill_process_group, Pid, Signal};
+    let pid = kill_command(group)
+        .and_then(|_| i32::try_from(group).ok())
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| format!("{group} does not name a process group, so nothing was signaled"))?;
+    kill_process_group(pid, Signal::KILL)
+        .map_err(|e| format!("signalling process group {group}: {e}"))
 }
 
 /// Nothing to do on Windows. See the Windows [`Tree::group`].
@@ -410,52 +411,15 @@ pub fn end_group_now(_group: u32) -> Result<(), String> {
 }
 
 /// Signals the group `group` leads, and says what went wrong if anything did.
-///
-/// Shells out, because signalling a group is `kill(-pgid, …)` and `std` does
-/// not offer it: the alternatives are an `unsafe` call, which this workspace
-/// forbids, or a crate for one function. So it runs the `kill` every Unix
-/// ships. It costs a fork, and only on a path where something has already hung
-/// or been stopped by hand — never in the ordinary life of a command.
+/// See [`signal_group`].
 #[cfg(unix)]
 async fn kill_group(group: Option<u32>) -> Result<(), String> {
-    use std::process::Stdio;
-
     let Some(pid) = group else {
         return Ok(());
     };
     // A pid that does not name a group is not signalled at all, rather than
-    // signalled and hoped about. See [`kill_command`].
-    let Some((program, args)) = kill_command(pid) else {
-        return Err(format!(
-            "{pid} does not name a process group, so nothing was signaled"
-        ));
-    };
-    // Awaited rather than detached, so it is reaped here instead of becoming
-    // something the runtime has to tidy up later.
-    let out = Command::new(program)
-        .args(&args)
-        .stdin(Stdio::null())
-        // Captured rather than discarded. `kill` reports what it could not do
-        // on its own output, and that is the only account of a kill that ran
-        // and reached nothing.
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("could not run {program}: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let said = [&out.stderr, &out.stdout]
-        .into_iter()
-        .map(|s| String::from_utf8_lossy(s).trim().to_string())
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| "and said nothing".into());
-    Err(format!(
-        "{program} {} exited {:?}: {said}",
-        args.join(" "),
-        out.status.code()
-    ))
+    // signalled and hoped about. See [`signal_group`].
+    signal_group(pid)
 }
 
 #[cfg(test)]
