@@ -1632,9 +1632,14 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   looks in the workspace. Personal skills and agents open from their drawers.
 - `backlog` **A canvas edit is invisible to the Changes panel and to rewind.** The
   drawer shows what this *conversation* changed and the way back from it.
-  Your own typing is neither, so git is the undo that covers it. The cost is
-  real: rewinding a turn restores the files that turn wrote. If you were also
-  typing in one of them, your typing gets restored over. Nothing warns you.
+  Your own typing is neither, so git is the undo that covers it. A rewind
+  does warn you now: each turn writes down a mark of the files it changed
+  when it ends, and the plan names any file that no longer matches, before
+  you press the button. What's missing is the other half: a canvas save
+  recorded as a change of its own, listed in the drawer with a diff and
+  undoable apart from the turns. That's a recorder for saves, and a place
+  in the log for changes no turn made. See
+  [What a rewind cannot put back](safety.md#what-a-rewind-cannot-put-back).
 - `limit` **Typing the canvas couldn't save lasts only as long as the window.** Closing
   a file during a conflict or after a failed save keeps your text and brings it
   back when you reopen the file, but it's held in memory. Closing the window
