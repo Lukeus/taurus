@@ -116,6 +116,25 @@ async fn open_session(
     Ok((session, log, provider_id, model))
 }
 
+/// The provider and model resuming the saved conversation `id` would ask for,
+/// by the rule [`Opening::choice`] applies, or `None` if it can't be read.
+///
+/// For `taurus usage`, so a conversation's account is priced on the model its
+/// next request would go to, not on whichever a new one would start on.
+pub(crate) fn resumed_choice(
+    id: &str,
+    args: &SessionArgs,
+) -> Option<(Option<String>, Option<String>)> {
+    let loaded = sessions::load(id).ok()?;
+    let opening = Opening::Resumed {
+        session: Box::new(loaded.session),
+        log: Box::new(SessionLog::disabled()),
+        provider: loaded.provider,
+    };
+    let (provider, model) = opening.choice(args);
+    Some((provider.map(str::to_string), model.map(str::to_string)))
+}
+
 async fn resumed(runtime: &Runtime, resume: Option<&Option<String>>) -> Result<Opening, String> {
     let workspace = runtime.host.workspace().await;
 

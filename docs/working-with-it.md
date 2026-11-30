@@ -1687,7 +1687,12 @@ Two numbers on it are worth acting on:
   tool schema. It's not in the transcript. It goes out on every iteration of
   every turn whether or not anything is called, and it's why a conversation
   worth a thousand tokens can bill twenty. The heaviest schemas are named,
-  and the panel links to Settings › Tools, where you switch them off.
+  and the panel links to Settings › Tools, where you switch them off. On a
+  window where MCP tools wait to be loaded (see above), they're left out of this figure and listed beneath it as **loaded on
+  demand**, decided the way the agent decides it for the model's window
+  (the open conversation's model, or for the workspace view the one a new
+  conversation would start on). A tool the conversation has already loaded
+  goes out with every request after that, so it's counted with the rest.
 
 That half is read from the live configuration, not a transcript, so it
 describes the *next* request. It's worth opening even where nothing has run
@@ -1886,6 +1891,14 @@ Heaviest tool schemas
 The gap between the first two figures is the point. A transcript holding
 1,407 tokens billed 20,440, and the bottom half shows where it went: ~1,982
 tokens of fixed overhead on each of seven requests.
+
+Where MCP tools wait to be loaded on the model's window, they're left out of
+that figure and printed under it as `N loaded on demand`, with their own
+list. The model is the one the conversation's next request would go to,
+which `taurus run --resume` would pick with the same `-p` and `-m` (for
+`--all`, the one a new conversation would start on). When its backend can't be reached to say what its window is, every
+tool is counted as sent, which is what a turn that never learns its window
+does.
 
 Per-tool numbers are estimates, but they use the same arithmetic that drives
 compaction, so the report and the trigger can't disagree. They're read back

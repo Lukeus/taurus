@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import * as api from "../lib/api";
-import type { UsageReport } from "../lib/api";
+import type { SchemaCost, UsageReport } from "../lib/api";
 import { short } from "../lib/format";
 import { Segmented } from "./Tabs";
 import { Drawer, Intro } from "./Drawer";
@@ -95,6 +95,8 @@ export function UsagePanel({
 
   const schemas = report?.schemas ?? [];
   const schemaTokens = schemas.reduce((n, s) => n + s.tokens, 0);
+  const onDemand = report?.on_demand ?? [];
+  const onDemandTokens = onDemand.reduce((n, s) => n + s.tokens, 0);
 
   return (
     <Drawer title="Context" onClose={onClose} panel="usage" docked={docked}>
@@ -256,48 +258,26 @@ export function UsagePanel({
             <Total
               label={`${schemas.length} tool schemas`}
               value={`~${short(schemaTokens)}`}
-              note="every tool advertised, whether or not it is called"
+              note="every tool sent whole, whether or not it is called"
             />
+            {onDemand.length > 0 && (
+              /* Beside the total rather than in it: on this model's window
+                 these go out by name until the conversation loads one, and
+                 counting them would overstate every request by exactly what
+                 deferring them saves. */
+              <Total
+                label={`${onDemand.length} loaded on demand`}
+                value={`~${short(onDemandTokens)}`}
+                note="offered by name, and not counted above until the model loads one"
+              />
+            )}
           </dl>
 
-          {schemas.length > 0 && (
+          {schemas.length > 0 && <SchemaTable title="Heaviest schemas" schemas={schemas} />}
+          {onDemand.length > 0 && <SchemaTable title="Loaded on demand" schemas={onDemand} />}
+
+          {schemas.length + onDemand.length > 0 && (
             <>
-              <table className="usage-table">
-                <thead>
-                  <tr>
-                    <th>Heaviest schemas</th>
-                    <th className="num">~Tokens</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {schemas.slice(0, SCHEMAS_LISTED).map((schema) => (
-                    <tr key={schema.name}>
-                      <th scope="row">
-                        <span className="usage-name">{schema.name}</span>
-                      </th>
-                      <td className="num">{short(schema.tokens)}</td>
-                    </tr>
-                  ))}
-                  {schemas.length > SCHEMAS_LISTED && (
-                    /* Said rather than left implied: a list that stops
-                       without saying so reads as the whole list, and the
-                       tools it hid are exactly the ones somebody deciding
-                       what to turn off would want to know about. */
-                    <tr className="usage-rest">
-                      <th scope="row">
-                        {schemas.length - SCHEMAS_LISTED} more
-                      </th>
-                      <td className="num">
-                        {short(
-                          schemas
-                            .slice(SCHEMAS_LISTED)
-                            .reduce((n, s) => n + s.tokens, 0),
-                        )}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
               <p className="usage-note">
                 Turn off what this workspace doesn't use in{" "}
                 {onOpenTools ? (
@@ -374,6 +354,42 @@ function ByModel({ report }: { report: UsageReport }) {
 
 /** How many schemas to name before summing up the rest. */
 const SCHEMAS_LISTED = 5;
+
+/** The first few of `schemas`, heaviest first, and what the rest add up to. */
+function SchemaTable({ title, schemas }: { title: string; schemas: SchemaCost[] }) {
+  return (
+    <table className="usage-table">
+      <thead>
+        <tr>
+          <th>{title}</th>
+          <th className="num">~Tokens</th>
+        </tr>
+      </thead>
+      <tbody>
+        {schemas.slice(0, SCHEMAS_LISTED).map((schema) => (
+          <tr key={schema.name}>
+            <th scope="row">
+              <span className="usage-name">{schema.name}</span>
+            </th>
+            <td className="num">{short(schema.tokens)}</td>
+          </tr>
+        ))}
+        {schemas.length > SCHEMAS_LISTED && (
+          /* Said rather than left implied: a list that stops without saying
+             so reads as the whole list, and the tools it hid are exactly the
+             ones somebody deciding what to turn off would want to know
+             about. */
+          <tr className="usage-rest">
+            <th scope="row">{schemas.length - SCHEMAS_LISTED} more</th>
+            <td className="num">
+              {short(schemas.slice(SCHEMAS_LISTED).reduce((n, s) => n + s.tokens, 0))}
+            </td>
+          </tr>
+        )}
+      </tbody>
+    </table>
+  );
+}
 
 function Total({
   label,

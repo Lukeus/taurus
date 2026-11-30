@@ -225,6 +225,20 @@ impl Host {
         self.registry.read().await.definitions()
     }
 
+    /// How a new conversation's first request would offer these tools, on a
+    /// working window of `window`: which go out whole, and which wait behind
+    /// `load_tools`.
+    ///
+    /// The deferral itself is `taurus_core`'s, the one the agent applies, so
+    /// the usage account and the request it describes cannot disagree about
+    /// what was left out. `None` for a window not known, which defers nothing,
+    /// as a turn that never learns its window doesn't.
+    pub async fn tool_offer(&self, window: Option<u32>) -> taurus_core::deferred::Offer {
+        let policy = self.settings.read().await.defer_tools;
+        let registry = self.registry.read().await;
+        taurus_core::deferred::offer(&registry, policy, window)
+    }
+
     /// The system prompt a turn in this workspace would carry.
     pub async fn system_prompt(&self) -> String {
         let workspace = self.workspace.read().await.clone();

@@ -690,6 +690,18 @@ pub struct Agent {
     lost_usage: std::sync::Mutex<TokenUsage>,
 }
 
+/// The part of a model's window of `model_window` a turn works in, under
+/// [`AgentConfig::context_limit`] `limit`.
+///
+/// Public because the usage report needs the same window the agent decides
+/// deferral on, and the two must not work it out differently.
+pub fn working_window(model_window: u32, limit: Option<u32>) -> u32 {
+    match limit {
+        Some(limit) if limit > 0 && model_window > 0 => model_window.min(limit),
+        _ => model_window,
+    }
+}
+
 /// What a completed turn produced.
 #[derive(Debug)]
 pub struct TurnOutcome {
@@ -2393,10 +2405,7 @@ impl Agent {
     /// The part of the model's window this turn works in. See
     /// [`AgentConfig::context_limit`].
     fn working_window(&self, model_window: u32) -> u32 {
-        match self.config.context_limit {
-            Some(limit) if limit > 0 && model_window > 0 => model_window.min(limit),
-            _ => model_window,
-        }
+        working_window(model_window, self.config.context_limit)
     }
 
     /// What the recent messages kept verbatim cost, calibrated: the part of
@@ -2839,11 +2848,11 @@ impl Agent {
             if self.registry.get(crate::deferred::LOAD_TOOLS).is_none() {
                 return BTreeSet::new();
             }
-            let tools = crate::deferred::deferrable(&self.registry);
-            let cost: u32 = tools.values().sum();
-            if !self.config.defer_tools.defers(cost, window) {
+            let tools = crate::deferred::decide(&self.registry, self.config.defer_tools, window);
+            if tools.is_empty() {
                 return BTreeSet::new();
             }
+            let cost: u32 = tools.values().sum();
             info!(
                 tools = tools.len(),
                 tokens = cost,

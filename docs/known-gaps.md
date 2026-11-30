@@ -321,10 +321,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   changes when an MCP server connects or drops, or a deferred tool is loaded.
   Tools come first in a request, so the next request after that misses a
   hosted backend's prompt cache entirely.
-- `backlog` **The Context panel and `taurus usage` price every tool, deferred or not.**
-  Their "sent with every request" figure counts every schema, so on a window
-  where MCP tools wait to be loaded it overstates the fixed cost by what those
-  tools add.
+- `limit` **A usage account can't split deferred tools without the model's window.**
+  The Context panel and `taurus usage` ask the backend for it. When it can't
+  be reached, every tool is counted as sent, which is what a turn that never
+  learns its window does too, so the figure is high rather than wrong about
+  what would be sent.
 - `limit` **A cache entry on Anthropic lasts five minutes.** Taurus asks for the
   default lifetime. A pause longer than that between messages means the next
   one writes the conversation into the cache again, at a quarter over the

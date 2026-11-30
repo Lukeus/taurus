@@ -26,12 +26,13 @@
 //! so the arithmetic, the ordering, and the shares are all decided here and
 //! what crosses either boundary is a finished report.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use taurus_core::deferred::Offer;
 use taurus_core::{estimate_block, estimate_message, estimate_tokens, Session};
 use taurus_provider::{ContentBlock, ModelSpend, Role, Spend, TokenUsage, ToolDef};
 
@@ -143,10 +144,16 @@ pub struct UsageReport {
     /// The part of every request that is not the conversation. History is
     /// there because the turn needed it; this is not.
     pub system_prompt: u32,
-    /// Every advertised tool, heaviest schema first. Whoever draws this
-    /// decides how many to name — the cut is a rendering question, and a list
-    /// truncated before it crossed the boundary could not be uncut.
+    /// Every tool sent whole with every request, heaviest schema first.
+    /// Whoever draws this decides how many to name — the cut is a rendering
+    /// question, and a list truncated before it crossed the boundary could not
+    /// be uncut.
     pub schemas: Vec<SchemaCost>,
+    /// The tools offered by name and sent whole only once the conversation
+    /// loads one, heaviest first. Not in [`Self::fixed_tokens`]: on the window
+    /// this was decided for, they cost nothing until they're asked for. Empty
+    /// when nothing is deferred, which on a large window is usual.
+    pub on_demand: Vec<SchemaCost>,
 }
 
 impl UsageReport {
@@ -158,6 +165,11 @@ impl UsageReport {
     /// What goes out again on every single request.
     pub fn fixed_tokens(&self) -> u32 {
         self.system_prompt + self.schema_tokens()
+    }
+
+    /// What the tools waiting to be loaded would add, all of them loaded.
+    pub fn on_demand_tokens(&self) -> u32 {
+        self.on_demand.iter().map(|s| s.tokens).sum()
     }
 
     /// Whether any transcript was found at all.
@@ -179,26 +191,65 @@ impl UsageReport {
 /// conversation worth a thousand tokens can bill twenty. Taken from the live
 /// host, so what is reported is what the *next* request will cost rather than
 /// what some earlier one did.
+///
+/// And split the way that request will send them: a tool deferred on the
+/// model's window goes out by name until it's loaded, so it's carried apart
+/// from the rest and moved across only for a conversation that has loaded it.
 pub struct Fixed {
     system_prompt: u32,
     schemas: Vec<SchemaCost>,
+    on_demand: Vec<SchemaCost>,
 }
 
 impl Fixed {
+    /// Every tool in `tools` sent whole, none deferred.
     pub fn new(system_prompt: &str, tools: Vec<ToolDef>) -> Self {
-        let mut schemas: Vec<SchemaCost> = tools
-            .iter()
-            .map(|def| SchemaCost {
-                name: def.name.clone(),
-                tokens: schema_cost(def),
-            })
-            .collect();
-        schemas.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+        Self::offered(
+            system_prompt,
+            Offer {
+                sent: tools,
+                deferred: Vec::new(),
+            },
+        )
+    }
+
+    /// The tools as [`taurus_core::deferred::offer`] would send them. See
+    /// [`crate::Host::tool_offer`].
+    pub fn offered(system_prompt: &str, offer: Offer) -> Self {
         Self {
             system_prompt: estimate_tokens(system_prompt),
-            schemas,
+            schemas: costed(&offer.sent),
+            on_demand: costed(&offer.deferred),
         }
     }
+
+    /// The deferred tools `messages` has loaded, which that conversation
+    /// sends whole from then on. Read the way the agent reads it, so a tool
+    /// counts as loaded here exactly when its next request carries it.
+    fn loaded_by(&self, messages: &[taurus_provider::Message]) -> BTreeSet<String> {
+        if self.on_demand.is_empty() {
+            return BTreeSet::new();
+        }
+        let deferred = self.on_demand.iter().map(|s| s.name.clone()).collect();
+        taurus_core::deferred::loaded(messages, &deferred)
+    }
+}
+
+/// Each tool's cost, heaviest first, then by name so the order is stable.
+fn costed(tools: &[ToolDef]) -> Vec<SchemaCost> {
+    let mut schemas: Vec<SchemaCost> = tools
+        .iter()
+        .map(|def| SchemaCost {
+            name: def.name.clone(),
+            tokens: schema_cost(def),
+        })
+        .collect();
+    sort_heaviest_first(&mut schemas);
+    schemas
+}
+
+fn sort_heaviest_first(schemas: &mut [SchemaCost]) {
+    schemas.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
 }
 
 /// The account for one session, or for every session in a workspace.
@@ -213,6 +264,10 @@ pub fn report(
     fixed: &Fixed,
 ) -> Result<UsageReport, String> {
     let mut tally = Tally::default();
+    // What one conversation has loaded goes out whole on its next request.
+    // Across a workspace there is no one conversation, so the question is what
+    // a new one would send, and it has loaded nothing.
+    let mut loaded = BTreeSet::new();
 
     if all {
         for (_, path) in sessions::listed(Some(workspace)) {
@@ -230,11 +285,13 @@ pub fn report(
             None => sessions::latest(workspace).map(|meta| meta.id),
         };
         if let Some(id) = id {
-            tally.absorb(&sessions::load(&id)?.session);
+            let session = sessions::load(&id)?.session;
+            loaded = fixed.loaded_by(&session.messages);
+            tally.absorb(&session);
         }
     }
 
-    Ok(tally.finish(fixed))
+    Ok(tally.finish(fixed, &loaded))
 }
 
 /// The account for one already-loaded session.
@@ -245,7 +302,7 @@ pub fn report(
 pub fn of_session(session: &Session, fixed: &Fixed) -> UsageReport {
     let mut tally = Tally::default();
     tally.absorb(session);
-    tally.finish(fixed)
+    tally.finish(fixed, &fixed.loaded_by(&session.messages))
 }
 
 /// The running counts, before shares and ordering are settled.
@@ -354,7 +411,9 @@ impl Tally {
         }
     }
 
-    fn finish(self, fixed: &Fixed) -> UsageReport {
+    /// `loaded` names the deferred tools the conversation has loaded, which
+    /// are counted with the ones sent every time.
+    fn finish(self, fixed: &Fixed, loaded: &BTreeSet<String>) -> UsageReport {
         let mut tools: Vec<ToolUsage> = self.by_tool.into_values().collect();
         tools.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
         let total: u32 = tools.iter().map(|t| t.tokens).sum();
@@ -374,6 +433,17 @@ impl Tally {
                 .then_with(|| a.model.cmp(&b.model))
         });
 
+        let (now_sent, on_demand): (Vec<SchemaCost>, Vec<SchemaCost>) = fixed
+            .on_demand
+            .iter()
+            .cloned()
+            .partition(|s| loaded.contains(&s.name));
+        let mut schemas = fixed.schemas.clone();
+        if !now_sent.is_empty() {
+            schemas.extend(now_sent);
+            sort_heaviest_first(&mut schemas);
+        }
+
         UsageReport {
             sessions: self.sessions,
             turns: self.turns,
@@ -389,7 +459,8 @@ impl Tally {
             repeats: self.repeats,
             repeat_tokens: self.repeat_tokens,
             system_prompt: fixed.system_prompt,
-            schemas: fixed.schemas.clone(),
+            schemas,
+            on_demand,
         }
     }
 }
@@ -526,7 +597,7 @@ mod tests {
         let mut tally = Tally::default();
         tally.absorb(&session_with(vec![call("t1", "grep", "a")]));
         tally.absorb(&session_with(vec![call("t1", "grep", "a")]));
-        let report = tally.finish(&nothing_fixed());
+        let report = tally.finish(&nothing_fixed(), &BTreeSet::new());
 
         assert_eq!(tool(&report, "grep").calls, 2);
         assert_eq!(report.sessions, 2);
@@ -588,7 +659,7 @@ mod tests {
                 },
             ],
         );
-        let report = Tally::default().finish(&fixed);
+        let report = Tally::default().finish(&fixed, &BTreeSet::new());
 
         assert!(report.is_empty());
         assert_eq!(report.schemas[0].name, "large");
@@ -601,5 +672,120 @@ mod tests {
             report.system_prompt + report.schema_tokens()
         );
         assert!(report.system_prompt > 0);
+        assert!(report.on_demand.is_empty());
+    }
+
+    fn def(name: &str, description_chars: usize) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: "d".repeat(description_chars),
+            input_schema: json!({}),
+        }
+    }
+
+    fn deferring() -> Fixed {
+        Fixed::offered(
+            "a system prompt",
+            Offer {
+                sent: vec![def("read_file", 200), def(taurus_core::LOAD_TOOLS, 80)],
+                deferred: vec![def("mcp__web__search", 2000), def("mcp__git__log", 400)],
+            },
+        )
+    }
+
+    fn names(schemas: &[SchemaCost]) -> Vec<&str> {
+        schemas.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_deferred_tool_is_not_counted_in_what_every_request_carries() {
+        let report = Tally::default().finish(&deferring(), &BTreeSet::new());
+
+        assert_eq!(names(&report.schemas), ["read_file", "load_tools"]);
+        assert_eq!(
+            names(&report.on_demand),
+            ["mcp__web__search", "mcp__git__log"]
+        );
+        assert_eq!(
+            report.fixed_tokens(),
+            report.system_prompt + report.schemas.iter().map(|s| s.tokens).sum::<u32>()
+        );
+        assert!(report.on_demand_tokens() > report.schema_tokens());
+    }
+
+    #[test]
+    fn a_tool_the_conversation_loaded_is_counted_from_then_on() {
+        let session = session_with(vec![
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::tool_use(
+                    "t1",
+                    taurus_core::LOAD_TOOLS,
+                    json!({ "names": ["mcp__git__log"] }),
+                )],
+            ),
+            result("t1", "Loaded."),
+        ]);
+        let report = of_session(&session, &deferring());
+
+        assert_eq!(
+            names(&report.schemas),
+            ["mcp__git__log", "read_file", "load_tools"]
+        );
+        assert_eq!(names(&report.on_demand), ["mcp__web__search"]);
+    }
+
+    #[test]
+    fn the_split_is_the_one_the_agent_makes() {
+        // Built from a real registry through taurus_core's own offer, so the
+        // report and the agent are asked the same question. On a window this
+        // small, `Always` defers the deferrable tool and sends `load_tools`;
+        // on a large one `Auto` defers nothing and leaves `load_tools` out.
+        struct Remote;
+        #[async_trait::async_trait]
+        impl taurus_tools::Tool for Remote {
+            fn name(&self) -> &str {
+                "mcp__web__search"
+            }
+            fn description(&self) -> &str {
+                "Search the web."
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                json!({ "type": "object" })
+            }
+            fn effect(&self) -> taurus_tools::Effect {
+                taurus_tools::Effect::Execute
+            }
+            fn deferrable(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _: serde_json::Value,
+                _: &taurus_tools::ToolContext,
+            ) -> taurus_tools::ToolResult {
+                Ok("ok".into())
+            }
+        }
+        let mut registry = taurus_tools::ToolRegistry::with_builtins();
+        registry.register(std::sync::Arc::new(Remote));
+
+        let small =
+            taurus_core::deferred::offer(&registry, taurus_core::DeferTools::Always, Some(8_192));
+        let report = Tally::default().finish(&Fixed::offered("", small), &BTreeSet::new());
+        assert_eq!(names(&report.on_demand), ["mcp__web__search"]);
+        assert!(report
+            .schemas
+            .iter()
+            .any(|s| s.name == taurus_core::LOAD_TOOLS));
+
+        let large =
+            taurus_core::deferred::offer(&registry, taurus_core::DeferTools::Auto, Some(1_000_000));
+        let report = Tally::default().finish(&Fixed::offered("", large), &BTreeSet::new());
+        assert!(report.on_demand.is_empty());
+        assert!(!report
+            .schemas
+            .iter()
+            .any(|s| s.name == taurus_core::LOAD_TOOLS));
     }
 }

@@ -23,6 +23,7 @@
 //! a history compacted past the call simply offers the tool by name again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -86,10 +87,65 @@ pub(crate) fn deferrable(registry: &ToolRegistry) -> BTreeMap<String, u32> {
         .collect()
 }
 
+/// The deferrable tools in `registry` that wait to be loaded on a window of
+/// `window` under `policy`, by name, with what each would cost. Empty when
+/// nothing is deferred.
+///
+/// The one place the rule is applied. The agent asks it once it learns its
+/// window, and the usage report asks it to price the next request the way
+/// that request will really be sent: a report that counted every schema would
+/// overstate the fixed cost by exactly the tools deferral exists to leave out.
+pub fn decide(registry: &ToolRegistry, policy: DeferTools, window: u32) -> BTreeMap<String, u32> {
+    let tools = deferrable(registry);
+    let cost: u32 = tools.values().sum();
+    if policy.defers(cost, window) {
+        tools
+    } else {
+        BTreeMap::new()
+    }
+}
+
+/// What a fresh conversation's requests carry, split by whether a schema goes
+/// out whole or waits to be loaded.
+#[derive(Clone, Debug, Default)]
+pub struct Offer {
+    /// Sent whole with every request: everything not deferred, and
+    /// `load_tools` itself once anything is.
+    pub sent: Vec<ToolDef>,
+    /// Offered by name in `load_tools`'s description, and sent whole only
+    /// once the conversation loads them. See [`loaded`].
+    pub deferred: Vec<ToolDef>,
+}
+
+/// How a top-level agent given `registry` would offer its tools on a window of
+/// `window`, before anything is loaded. `None` for a window not known, which
+/// defers nothing, as an agent that never learns its window does.
+///
+/// Built from what [`crate::Agent::new`] and the agent's own deferral do rather
+/// than beside them: `load_tools` is registered on the same condition, and the
+/// split is [`decide`]'s.
+pub fn offer(registry: &ToolRegistry, policy: DeferTools, window: Option<u32>) -> Offer {
+    let deferred = match window {
+        Some(window) if policy != DeferTools::Never => decide(registry, policy, window),
+        _ => BTreeMap::new(),
+    };
+    let mut registry = registry.clone();
+    if !deferred.is_empty() {
+        if let Some(load) = LoadTools::for_registry(&registry) {
+            registry.register(Arc::new(load));
+        }
+    }
+    let (deferred, sent) = registry
+        .definitions()
+        .into_iter()
+        .partition(|def| deferred.contains_key(&def.name));
+    Offer { sent, deferred }
+}
+
 /// The deferred tools this history has loaded: named in a `load_tools` call,
 /// or called directly. A call that failed still counts — a model that guessed
 /// a schema wrong is exactly the one that needs the real one next.
-pub(crate) fn loaded(messages: &[Message], deferred: &BTreeSet<String>) -> BTreeSet<String> {
+pub fn loaded(messages: &[Message], deferred: &BTreeSet<String>) -> BTreeSet<String> {
     let mut loaded = BTreeSet::new();
     for message in messages {
         for (_, name, input) in message.tool_uses() {
@@ -363,6 +419,40 @@ mod tests {
         assert!(!DeferTools::Auto.defers(0, 8_192));
         assert!(DeferTools::Always.defers(10, 200_000));
         assert!(!DeferTools::Never.defers(4_600, 8_192));
+    }
+
+    #[test]
+    fn an_offer_on_a_small_window_holds_back_what_can_wait() {
+        let offer = offer(&registry(), DeferTools::Always, Some(8_192));
+        let names = |defs: &[ToolDef]| -> Vec<String> {
+            let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(&offer.deferred),
+            ["mcp__git__log", "mcp__web__search"]
+        );
+        let sent = names(&offer.sent);
+        assert!(sent.iter().any(|n| n == LOAD_TOOLS), "{sent:?}");
+        assert!(sent.iter().any(|n| n == "read_file"), "{sent:?}");
+    }
+
+    #[test]
+    fn an_offer_with_nothing_deferred_sends_everything_but_load_tools() {
+        for (policy, window) in [
+            (DeferTools::Auto, Some(1_000_000)),
+            (DeferTools::Never, Some(8_192)),
+            (DeferTools::Always, None),
+        ] {
+            let offer = offer(&registry(), policy, window);
+            assert!(offer.deferred.is_empty(), "{policy:?} {window:?}");
+            assert!(
+                !offer.sent.iter().any(|d| d.name == LOAD_TOOLS),
+                "{policy:?} {window:?}"
+            );
+            assert_eq!(offer.sent.len(), registry().definitions().len());
+        }
     }
 
     #[test]
