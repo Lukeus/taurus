@@ -171,6 +171,11 @@ async fn resumed(runtime: &Runtime, resume: Option<&Option<String>>) -> Result<O
         if let Some(interrupted) = &session.interrupted {
             eprintln!("  {}", interrupted_notice(interrupted));
         }
+        if runtime.host.is_planning(&session.id).await {
+            eprintln!(
+                "  It's still planning: the next message is planned too, and nothing changes until a plan is approved."
+            );
+        }
     }
     Ok(opening)
 }
@@ -187,13 +192,9 @@ pub(crate) async fn reopen(host: &taurus_host::Host, id: &str) -> Result<Opening
     // workspace, and appending anywhere else would fork it.
     let log = SessionLog::resume(&loaded);
     // So an unfinished plan, and any edits made to it in the app, go on being
-    // restated to the model rather than starting again from nothing.
-    host.restore_plan(
-        &loaded.session.id,
-        &loaded.session.messages,
-        &loaded.plan_edits,
-    )
-    .await;
+    // restated to the model rather than starting again from nothing, and a
+    // conversation left waiting on a plan's approval is still waiting on it.
+    host.reopen(&loaded).await;
     Ok(Opening::Resumed {
         session: Box::new(loaded.session),
         log: Box::new(log),
@@ -243,6 +244,10 @@ pub async fn run_once(
 
     // Asked only with somebody at a terminal to answer; see [`planned`].
     let asking = runtime.interactive && format == Format::Human;
+    // A resumed conversation that was planning goes on planning, and goes
+    // through the same question. Run as a plain turn, it would plan and exit
+    // with nothing to approve and no way to: resuming it again plans again.
+    let plan = plan || runtime.host.is_planning(&session.id).await;
     let ok = if plan {
         planned(
             runtime,
@@ -276,6 +281,17 @@ pub async fn run_once(
         )
         .await?
     };
+    // Nobody was asked, so the plan printed is the result, and the `--resume`
+    // line beside it is meant to carry it out. Ended here, and written down,
+    // so resuming does that rather than planning it again. A plan that was
+    // asked about and not approved, or a turn that didn't finish, stays
+    // planning: resumed, it's asked about again.
+    if plan && !asking && ok && runtime.host.is_planning(&session.id).await {
+        runtime
+            .host
+            .set_planning(&session.id, false, Some(&mut log))
+            .await;
+    }
 
     handle_proposals(runtime).await;
     Ok(if ok {
@@ -308,7 +324,10 @@ async fn planned(
     verbose: bool,
     asking: bool,
 ) -> Result<bool, String> {
-    runtime.host.set_planning(&session.id, true).await;
+    runtime
+        .host
+        .set_planning(&session.id, true, Some(&mut *log))
+        .await;
 
     let mut ok = {
         let cancel = CancellationToken::new();
@@ -379,7 +398,8 @@ async fn planned(
             }
         }
         // Nobody to ask: the plan is the result. Picking it up later is
-        // resuming the conversation, which is no longer planning.
+        // resuming the conversation, which is no longer planning; `run_once`
+        // ends it.
         if !asking {
             eprintln!(
                 "Planned only; nothing was changed. To carry it out:\n  taurus run --resume {} \"{}\"",
@@ -391,7 +411,10 @@ async fn planned(
 
         let next = match ask_about_plan().await? {
             PlanAnswer::Proceed => {
-                runtime.host.set_planning(&session.id, false).await;
+                runtime
+                    .host
+                    .set_planning(&session.id, false, Some(&mut *log))
+                    .await;
                 taurus_host::planning::APPROVED.to_string()
             }
             PlanAnswer::Stop => {
@@ -542,7 +565,12 @@ async fn converse(
         if matches!(task, "exit" | "quit" | ":q") {
             break;
         }
-        if let Some(request) = plan_request(task) {
+        // A conversation resumed while planning plans what's typed, the way
+        // `/plan` would, and is asked about the plan afterwards. Without that
+        // the REPL would have no way to approve it, and every message would
+        // plan.
+        let still_planning = runtime.host.is_planning(&session.id).await;
+        if let Some(request) = plan_request(task).or(still_planning.then_some(task)) {
             if request.is_empty() {
                 eprintln!("  {PLAN_COMMAND} needs something to plan: {PLAN_COMMAND} split the parser in two\n");
                 continue;
@@ -636,8 +664,13 @@ async fn plan_then_do(
         asking,
     )
     .await?;
+    // Written down as well as done: a REPL conversation resumed later would
+    // otherwise come back planning, from a `/plan` that had finished.
     if runtime.host.is_planning(&session.id).await {
-        runtime.host.set_planning(&session.id, false).await;
+        runtime
+            .host
+            .set_planning(&session.id, false, Some(&mut *log))
+            .await;
         runtime.host.forget_plan(&session.id).await;
     }
     Ok(ok)
@@ -1116,6 +1149,91 @@ mod tests {
             runtime.host.plan_steps(&session.id).await.is_empty(),
             "a plan nobody approved would be restated as work to get on with"
         );
+    }
+
+    /// The scripted turns of a planning turn that writes a plan.
+    fn writes_a_plan() -> Arc<FakeProvider> {
+        FakeProvider::new(vec![
+            taurus_core::testing::ScriptedTurn::tool_call(
+                "t1",
+                "update_plan",
+                serde_json::json!({ "steps": [{ "text": "Read src/parser.rs", "state": "todo" }] }),
+            ),
+            taurus_core::testing::ScriptedTurn::text("That's the plan."),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_plan_in_the_repl_is_written_down_as_over() {
+        // Doing again in memory isn't enough: resumed tomorrow, the REPL
+        // conversation would come back planning from a `/plan` that finished.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let runtime = runtime(workspace.path());
+        let mut session = Session::new("scripted");
+        let mut log = SessionLog::create(&session, workspace.path(), None);
+
+        plan_then_do(
+            &runtime,
+            "fake",
+            writes_a_plan(),
+            "scripted",
+            &mut session,
+            &mut log,
+            "split the parser in two",
+            false,
+        )
+        .await
+        .unwrap();
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains(r#""type":"planning","on":true"#), "{text}");
+        assert!(!sessions::load(&session.id).unwrap().planning);
+    }
+
+    #[tokio::test]
+    async fn resuming_a_conversation_that_was_planning_plans() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        home();
+        let mut session = Session::new("scripted");
+        session.push(Message::user("split the parser in two"));
+        let mut log = SessionLog::create(&session, workspace.path(), None);
+        log.record(&session);
+        log.record_planning(true);
+
+        // A process that has never heard of it.
+        let runtime = runtime(workspace.path());
+        resumed(&runtime, Some(&Some(session.id.clone())))
+            .await
+            .unwrap();
+        assert!(runtime.host.is_planning(&session.id).await);
+    }
+
+    #[tokio::test]
+    async fn a_plan_not_yet_approved_is_planning_on_disk_too() {
+        // What a process that dies at the question leaves behind, so the
+        // conversation resumes still waiting on the plan.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let runtime = runtime(workspace.path());
+        let mut session = Session::new("scripted");
+        let mut log = SessionLog::create(&session, workspace.path(), None);
+
+        planned(
+            &runtime,
+            "fake",
+            writes_a_plan(),
+            "scripted",
+            &mut session,
+            &mut log,
+            "split the parser in two",
+            Format::Human,
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(sessions::load(&session.id).unwrap().planning);
     }
 
     #[tokio::test]

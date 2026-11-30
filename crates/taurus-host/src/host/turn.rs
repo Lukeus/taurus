@@ -7,7 +7,7 @@ use taurus_tools::builtin::plan::{UpdatePlanInput, UPDATE_PLAN_TOOL};
 use taurus_tools::view::Step;
 use taurus_tools::{EditRefused, PlanEdit, RestoredPlan};
 
-use crate::sessions::PlanEditMark;
+use crate::sessions::{Loaded, PlanEditMark, SessionLog};
 
 impl Host {
     /// Builds the agent for one turn.
@@ -333,7 +333,14 @@ impl Host {
     /// work would otherwise stand in for it: the model wouldn't be asked for
     /// the plan it described in prose, and a frontend would offer the old
     /// steps for approval as though they answered the new request.
-    pub async fn set_planning(&self, session_id: &str, on: bool) {
+    ///
+    /// `log` is the conversation's transcript, which gets the change written
+    /// into it so reopening the conversation reopens it planning or not; see
+    /// [`Self::reopen`]. Written here rather than by each frontend so none of
+    /// them can switch planning and forget to say so. `None` for a caller
+    /// that can't reach the log right now, which can catch up later with
+    /// [`Self::note_planning`], or one whose conversation is gone.
+    pub async fn set_planning(&self, session_id: &str, on: bool, log: Option<&mut SessionLog>) {
         let started = {
             let mut planning = self.planning.write().await;
             if on {
@@ -346,6 +353,18 @@ impl Host {
         if started {
             self.forget_plan(session_id).await;
         }
+        if let Some(log) = log {
+            log.record_planning(on);
+        }
+    }
+
+    /// Writes whether a conversation is planning into its transcript, if the
+    /// transcript says otherwise.
+    ///
+    /// For a frontend whose log was lent to a running turn when planning was
+    /// switched, to call once it has the log back.
+    pub async fn note_planning(&self, session_id: &str, log: &mut SessionLog) {
+        log.record_planning(self.is_planning(session_id).await);
     }
 
     /// Refuses a turn in a conversation whose files are set aside because
@@ -784,20 +803,26 @@ impl Host {
         self.plan_board(session_id).await.edit(seen, steps)
     }
 
-    /// Rebuilds a reopened conversation's checklist from its transcript.
+    /// Puts back what a conversation read from its transcript had in memory:
+    /// its checklist, and whether it was planning. Every frontend that reopens
+    /// a saved conversation calls this, so none of them reopens it differently.
     ///
     /// The board isn't saved — the model's `update_plan` calls and the
     /// person's edits are — so this replays both, in the order they happened,
     /// into a board nothing has written yet. Without it, a restart left the
     /// panel drawing a plan the model's reminder no longer carried.
-    pub async fn restore_plan(
-        &self,
-        session_id: &str,
-        messages: &[Message],
-        edits: &[PlanEditMark],
-    ) {
-        if let Some(plan) = replay_plan(messages, edits) {
+    ///
+    /// Planning is only ever turned on here, never off. A conversation this
+    /// process already holds as planning is newer than its transcript, which
+    /// says doing only when it never planned or a write didn't land. Turned on
+    /// without [`Self::set_planning`], which would drop the plan just put back.
+    pub async fn reopen(&self, loaded: &Loaded) {
+        let session_id = &loaded.session.id;
+        if let Some(plan) = replay_plan(&loaded.session.messages, &loaded.plan_edits) {
             self.plan_board(session_id).await.restore(plan);
+        }
+        if loaded.planning {
+            self.planning.write().await.insert(session_id.clone());
         }
     }
 

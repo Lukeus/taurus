@@ -923,14 +923,17 @@ impl Server {
     ///
     /// Not held behind the conversation's turn lock: a mode is often switched
     /// while a turn runs, and the turn running keeps the tools it was built
-    /// with either way.
+    /// with either way. So the transcript is written to only when no turn
+    /// has it, and a turn that does writes the switch down when it ends.
     async fn set_mode(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let (id, _) = self.conversation(params)?;
+        let (id, conversation) = self.conversation(params)?;
         let mode = params["modeId"]
             .as_str()
             .ok_or((INVALID_PARAMS, "no modeId".to_string()))?;
         let planning = planning_for(mode).map_err(|why| (INVALID_PARAMS, why))?;
-        self.host.set_planning(&id, planning).await;
+        let mut idle = conversation.state.try_lock().ok();
+        let log = idle.as_mut().map(|state| &mut state.1);
+        self.host.set_planning(&id, planning, log).await;
         Ok(json!({}))
     }
 
@@ -996,6 +999,9 @@ impl Server {
             .turn(&id, &conversation, &mut state, &task, &images, cancel)
             .await;
         *conversation.running.lock().unwrap() = None;
+        // A mode switched while this held the transcript wasn't written down
+        // then, however the turn went. See `set_mode`.
+        self.host.note_planning(&id, &mut state.1).await;
         drop(state);
 
         match outcome {

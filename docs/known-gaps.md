@@ -1100,11 +1100,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   approving is switching back to Default and asking for the work in the next
   prompt. Taurus doesn't announce a mode change of its own, because it never
   makes one. See [Plan first](working-with-it.md#plan-first).
-- `backlog` **Planning isn't saved with the conversation.** It's held in memory, by
-  the CLI for the run and by the app until it quits. Resuming a conversation that was planning resumes it doing, which is
-  what the `--resume` line printed after an unattended plan relies on, but it
-  also means a planning conversation interrupted before you answered comes
-  back with every tool.
+- `limit` **A mode switched in an editor mid-turn is saved only when the turn
+  ends.** Over ACP the transcript belongs to the running turn, so a switch
+  to or from Plan made during one is written down once it finishes. A
+  process that dies before then reopens the conversation in the mode it
+  was in when the turn started.
 - `limit` **A planning turn can't run commands, read-only ones included.** `git log`
   or `cargo metadata` would often help a plan, and `explorer` goes without
   them for the same reason: a command can't be classified as harmless with

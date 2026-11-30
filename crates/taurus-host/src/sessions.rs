@@ -224,6 +224,19 @@ enum Record {
         on: bool,
         at: u64,
     },
+    /// The conversation started planning, or stopped. See
+    /// [`crate::planning`].
+    ///
+    /// Unlike [`Record::Unattended`], this one is read back: the last one
+    /// wins, so a conversation reopened while it was waiting on a plan's
+    /// approval is still waiting on it rather than back with every tool.
+    /// Nothing is granted by it, only taken away, so a stale or forged line
+    /// can cost a conversation its tools and never give it any. Skipped by an
+    /// older build, which reopens it doing, as it always has.
+    Planning {
+        on: bool,
+        at: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -448,6 +461,13 @@ pub struct SessionLog {
     seen: Option<Shape>,
     /// Whether a failed lock has been reported. See [`Self::lock`].
     unlocked_warned: bool,
+    /// Whether the conversation is planning, as this transcript says or will
+    /// say once it has a header. See [`Self::record_planning`].
+    planning: bool,
+    /// Planning started before there was a header to write it under, so it
+    /// goes down with the first message. Doing needs no line: it's what a
+    /// transcript without one reads as.
+    held_planning: bool,
 }
 
 impl SessionLog {
@@ -480,6 +500,8 @@ impl SessionLog {
             tail_unchecked: true,
             seen: None,
             unlocked_warned: false,
+            planning: false,
+            held_planning: false,
         }
     }
 
@@ -509,6 +531,8 @@ impl SessionLog {
             tail_unchecked: true,
             seen: Shape::of(&loaded.path),
             unlocked_warned: false,
+            planning: loaded.planning,
+            held_planning: false,
         }
     }
 
@@ -550,6 +574,8 @@ impl SessionLog {
             tail_unchecked: true,
             seen: None,
             unlocked_warned: false,
+            planning: false,
+            held_planning: false,
         }
     }
 
@@ -566,6 +592,8 @@ impl SessionLog {
             tail_unchecked: true,
             seen: None,
             unlocked_warned: false,
+            planning: false,
+            held_planning: false,
         }
     }
 
@@ -682,6 +710,13 @@ impl SessionLog {
             if !self.append(&mut file, &turn) {
                 self.held_turn = Some(turn);
             }
+        }
+        if self.held_planning {
+            let record = Record::Planning {
+                on: true,
+                at: now(),
+            };
+            self.held_planning = !self.append(&mut file, &record);
         }
         for message in pending.messages {
             if !self.append(&mut file, &Record::Message(message)) {
@@ -817,6 +852,31 @@ impl SessionLog {
         };
         self.write(&Record::Unattended { on, at: mark.at })
             .then_some(mark)
+    }
+
+    /// Records that the conversation started planning, or stopped, if the
+    /// transcript doesn't already say so. See [`Record::Planning`].
+    ///
+    /// Compared with what this log last wrote rather than written every time,
+    /// so a caller can hand over the host's answer whenever it likes and only
+    /// a change costs a line. A write that fails leaves the old answer, and
+    /// the next call tries again.
+    ///
+    /// A conversation with no transcript yet holds it for the header: a new
+    /// conversation's `/plan` comes before its first message, and the plan it
+    /// asks for is what gets interrupted.
+    pub fn record_planning(&mut self, on: bool) {
+        if self.off || on == self.planning {
+            return;
+        }
+        if !has_header(&self.path) {
+            self.planning = on;
+            self.held_planning = on;
+            return;
+        }
+        if self.write(&Record::Planning { on, at: now() }) {
+            self.planning = on;
+        }
     }
 
     /// Appends one record. Returns whether it landed.
@@ -1179,6 +1239,9 @@ pub struct Loaded {
     pub plan_edits: Vec<PlanEditMark>,
     /// Where it was set to run unattended or set back, oldest first.
     pub unattended: Vec<UnattendedMark>,
+    /// It was planning when it was last written to. `false` for a transcript
+    /// written before planning was recorded, which reopens doing.
+    pub planning: bool,
     /// Where each request starts, oldest first. A turn that continued an
     /// interrupted one isn't here, and neither is any turn of a transcript
     /// written before turns had ids.
@@ -1220,6 +1283,7 @@ fn read_transcript(path: PathBuf) -> Result<Loaded, String> {
     let mut switches: Vec<Switch> = Vec::new();
     let mut plan_edits: Vec<PlanEditMark> = Vec::new();
     let mut unattended: Vec<UnattendedMark> = Vec::new();
+    let mut planning = false;
     let mut turns: Vec<TurnMark> = Vec::new();
     // Turns spent on the current request, the turn with no end yet, and
     // whether the last turn to end ran out of round trips.
@@ -1271,6 +1335,7 @@ fn read_transcript(path: PathBuf) -> Result<Loaded, String> {
                 on,
                 at,
             }),
+            Ok(Record::Planning { on, .. }) => planning = on,
             Ok(Record::TurnEnd { id, outcome }) => {
                 if open_turn.as_deref() == Some(id.as_str()) {
                     open_turn = None;
@@ -1348,6 +1413,7 @@ fn read_transcript(path: PathBuf) -> Result<Loaded, String> {
         switches,
         plan_edits,
         unattended,
+        planning,
         turns,
         path,
     })
@@ -3283,6 +3349,77 @@ mod tests {
         assert_eq!(marks.len(), 2);
         assert!(marks[0].on && marks[0].after == 2);
         assert!(!marks[1].on && marks[1].after == 4);
+    }
+
+    #[test]
+    fn planning_reads_back_as_the_last_word_on_it() {
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/planning");
+        let mut session = session_with("pl", &["first"]);
+        let mut log = SessionLog::create(&session, workspace, None);
+        log.record(&session);
+
+        log.record_planning(true);
+        assert!(load("pl").unwrap().planning, "reopened doing");
+
+        // Reopened, approved, and reopened again: doing.
+        let mut log = SessionLog::resume(&load("pl").unwrap());
+        session.push(Message::user("Approved."));
+        log.record(&session);
+        log.record_planning(false);
+        assert!(!load("pl").unwrap().planning);
+    }
+
+    #[test]
+    fn telling_a_transcript_what_it_already_says_writes_nothing() {
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/planning-same");
+        let session = session_with("ps", &["first"]);
+        let mut log = SessionLog::create(&session, workspace, None);
+        log.record(&session);
+        let path = log.path().to_path_buf();
+        let lines = || std::fs::read_to_string(&path).unwrap().lines().count();
+        let before = lines();
+
+        // Doing, which a transcript with no line already reads as.
+        log.record_planning(false);
+        assert_eq!(lines(), before);
+        log.record_planning(true);
+        log.record_planning(true);
+        assert_eq!(lines(), before + 1);
+
+        // And after a reopen, which starts from what the file said.
+        let mut log = SessionLog::resume(&load("ps").unwrap());
+        log.record_planning(true);
+        assert_eq!(lines(), before + 1);
+    }
+
+    #[test]
+    fn planning_before_the_first_message_goes_down_with_it() {
+        // A new conversation's `/plan` comes before anything is on disk, and
+        // the planning turn it starts is the one that gets interrupted.
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/planning-first");
+        let session = session_with("pf", &["plan it"]);
+        let mut log = SessionLog::create(&session, workspace, None);
+        log.record_planning(true);
+        assert!(!log.path().exists(), "a row in the rail nobody asked for");
+
+        log.record(&session);
+        assert!(load("pf").unwrap().planning);
+    }
+
+    #[test]
+    fn a_transcript_from_before_planning_was_recorded_reopens_doing() {
+        let _home = isolated_home();
+        let workspace = Path::new("/tmp/planning-old");
+        let session = session_with("po", &["first"]);
+        let mut log = SessionLog::create(&session, workspace, None);
+        log.record(&session);
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(!text.contains("\"planning\""), "{text}");
+
+        assert!(!load("po").unwrap().planning);
     }
 
     #[test]

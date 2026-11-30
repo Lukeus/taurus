@@ -166,6 +166,30 @@ describe("planning a conversation", () => {
     expect(useStore.getState().planning.open).toBe(true);
   });
 
+  it("reopens as planning as the backend read it from the transcript", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "resume_session") {
+        return Promise.resolve({
+          ...OPEN,
+          id: "saved",
+          messages: [],
+          switches: [],
+          turns: [],
+          plan_edits: [],
+          delegates: [],
+          planning: true,
+        });
+      }
+      return idle(command);
+    });
+
+    await useStore.getState().resume("saved");
+
+    expect(useStore.getState().planning.saved).toBe(true);
+    // Not part of the session the window keeps.
+    expect(useStore.getState().session).not.toHaveProperty("planning");
+  });
+
   it("starts from no plan: one from before isn't pinned for approval", async () => {
     invoke.mockImplementation(idle);
     useStore.setState({

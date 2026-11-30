@@ -510,6 +510,15 @@ doing afterwards, so your next message isn't planned too. A plan you stop, or
 one interrupted with Ctrl-C, is dropped rather than left for the model to
 pick up as unfinished work.
 
+**Planning is saved with the conversation.** Each switch goes into its
+transcript, so a conversation you leave, or one that's interrupted, while it
+waits for a plan's approval reopens still planning, in the app and with
+`taurus repl --resume` or `taurus run --resume`. From a terminal, the resumed conversation goes through
+the same question as `--plan`: your next message is planned, and you're
+asked before anything changes. The `--resume` line printed after a plan with
+nobody to ask is meant to carry the plan out, so printing it ends planning
+first. A conversation saved by an earlier version reopens doing.
+
 **While planning, nothing that changes anything is offered.** The tools that
 write, run commands, or apply a delegate's work aren't refused, they're absent
 from the request. A small model offered `write_file` and refused it spends the
