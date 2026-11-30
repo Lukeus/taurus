@@ -246,6 +246,20 @@ pub fn decides_what_runs(root: &Path, path: &Path) -> bool {
         return true;
     }
 
+    // A hook manager's own file: what pre-commit, lefthook or overcommit read
+    // at the top of the working tree and then run on the next commit, through
+    // a hook that never changes. Only with a repository, since without one
+    // there's no commit for them to run on.
+    if let Some(top) = crate::protected::dot_git(root)
+        .as_deref()
+        .and_then(Path::parent)
+        .map(&folded)
+    {
+        if whole.starts_with(&top) && is_hook_manager_file(&whole[top.len()..]) {
+            return true;
+        }
+    }
+
     let near = folded(
         path.strip_prefix(root.parent().unwrap_or(root))
             .unwrap_or(path),
@@ -259,6 +273,31 @@ pub fn decides_what_runs(root: &Path, path: &Path) -> bool {
             [file] => crate::protected::TAURUS_FILES.contains(&file.as_str()),
             _ => false,
         })
+}
+
+/// Whether `rest`, folded and relative to the top of the working tree, is a
+/// file a hook manager reads to decide what a commit runs: pre-commit's
+/// `.pre-commit-config.yaml`, lefthook's `lefthook.yml` in any of the names and
+/// formats it looks for (and its `-local` override), or overcommit's
+/// `.overcommit.yml`.
+fn is_hook_manager_file(rest: &[String]) -> bool {
+    let lefthook = |name: &str| {
+        let name = name.strip_prefix('.').unwrap_or(name);
+        name.split_once('.').is_some_and(|(stem, ext)| {
+            matches!(stem, "lefthook" | "lefthook-local")
+                && matches!(ext, "yml" | "yaml" | "json" | "jsonc" | "toml")
+        })
+    };
+    match rest {
+        [name] => {
+            matches!(
+                name.as_str(),
+                ".pre-commit-config.yaml" | ".pre-commit-config.yml" | ".overcommit.yml"
+            ) || lefthook(name)
+        }
+        [dir, name] => dir == ".config" && lefthook(name),
+        _ => false,
+    }
 }
 
 /// `$XDG_CONFIG_HOME/git/config`, when that variable is set.
@@ -978,6 +1017,50 @@ mod tests {
             &root.join(".husky"),
             "pre-commit"
         ));
+    }
+
+    #[test]
+    fn a_hook_managers_file_decides_what_runs() {
+        let ws = workspace();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app")).unwrap();
+        let app = root.join("packages/app");
+        for (base, candidate) in [
+            (&root, ".pre-commit-config.yaml"),
+            (&root, ".PRE-COMMIT-CONFIG.YAML"),
+            (&root, "lefthook.yml"),
+            (&root, ".lefthook.toml"),
+            (&root, "lefthook-local.yaml"),
+            (&root, ".config/lefthook.json"),
+            (&root, ".overcommit.yml"),
+            // From a folder inside the repository, it's still the top's file.
+            (&app, "../../lefthook.yml"),
+        ] {
+            let path = lexically_normalize(&base.join(candidate));
+            assert!(decides_what_runs(base, &path), "{candidate}");
+        }
+        for candidate in [
+            // Only at the top of the working tree is it read.
+            "sub/.pre-commit-config.yaml",
+            "packages/app/lefthook.yml",
+            "lefthook.md",
+            "lefthookish.yml",
+            ".config/.pre-commit-config.yaml",
+        ] {
+            let path = lexically_normalize(&root.join(candidate));
+            assert!(!decides_what_runs(&root, &path), "{candidate}");
+        }
+        // And a command naming one is asked about like `.git/hooks` is.
+        assert!(word_names_what_runs(&root, &root, "lefthook.yml"));
+    }
+
+    #[test]
+    fn without_a_repository_a_hook_managers_file_is_ordinary() {
+        let ws = workspace();
+        let root = ws.path().canonicalize().unwrap();
+        let path = lexically_normalize(&root.join(".pre-commit-config.yaml"));
+        assert!(!decides_what_runs(&root, &path));
     }
 
     #[test]

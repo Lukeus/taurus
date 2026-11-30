@@ -228,16 +228,18 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   alternative is a shell parser, and a parser that is wrong lets something
   through, where a tokenizer that gives up asks. See
   [Permissions](safety.md#permissions).
-- `backlog` **A hook manager configured by a file in the repository isn't protected.**
-  The files that decide what runs are git's: `.git/hooks`, its settings, and
-  wherever `core.hooksPath` points, husky's `.husky` included. A tool that
-  reads its own file and then runs what it says, like `.pre-commit-config.yaml`
-  or `lefthook.yml`, isn't on the list, so a grant for `write_file` can change
-  what the next commit runs through it. Adding them is a list of names, and
-  each one widens what an ordinary edit gets asked about. `core.hooksPath` is
-  read from the repository's settings and yours, without following
-  `include.path` or `includeIf`, so a value only an included file sets isn't
-  seen. See [Permissions](safety.md#permissions).
+- `backlog` **A `core.hooksPath` that only an included git config sets isn't seen.**
+  `core.hooksPath` is read from the repository's settings and yours, without
+  following `include.path` or `includeIf`, so the folder such a value names
+  isn't protected. Following them is reading each included file the way the
+  rest are read. See [Permissions](safety.md#permissions).
+- `limit` **Only the hook managers it names are protected.** pre-commit's,
+  lefthook's and overcommit's files at the top of the working tree count, as
+  `.git/hooks` does, so a `write_file` grant can't change what the next commit
+  runs through them. Another tool that reads its own file and runs what it
+  says isn't on the list. Each name added widens what an ordinary edit gets
+  asked about, so a name goes on when a tool is common enough to be worth
+  that.
 - `limit` **A skill script's grant is asked again after any edit to its skill.** It's
   pinned to what the whole skill folder holds, `SKILL.md` included, because a
   script reads what's beside it. So fixing a typo in a skill's instructions
