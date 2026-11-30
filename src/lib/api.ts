@@ -185,6 +185,9 @@ import type { EmbeddingModel } from "../bindings/EmbeddingModel";
 import type { EmbeddingModels } from "../bindings/EmbeddingModels";
 import type { VoiceModel } from "../bindings/VoiceModel";
 import type { VoiceStatus } from "../bindings/VoiceStatus";
+import type { DictationEngine } from "../bindings/DictationEngine";
+import type { DictationSettings } from "../bindings/DictationSettings";
+import type { DictationStatus } from "../bindings/DictationStatus";
 import type { SpeechEngine } from "../bindings/SpeechEngine";
 import type { SpeechSettings } from "../bindings/SpeechSettings";
 import type { SpeechState } from "../bindings/SpeechState";
@@ -196,6 +199,7 @@ import type { UpdateDownload } from "../bindings/UpdateDownload";
 import type { CliStatus } from "../bindings/CliStatus";
 
 export type { VoiceDownload, VoiceModel, VoiceStatus };
+export type { DictationEngine, DictationSettings, DictationStatus };
 export type { EmbeddingDownload, EmbeddingModel, EmbeddingModels };
 export type { SpeechEngine, SpeechSettings, SpeechState, SpeechStatus, VoiceInfo };
 export type { AvailableUpdate, UpdateCheck, UpdateDownload };
@@ -1681,6 +1685,21 @@ export const setVoiceModel = (model: string) => invoke<void>("set_voice_model", 
 /** A code such as `en`, or `auto`. Rejects a language whisper.cpp doesn't know. */
 export const setVoiceLanguage = (language: string) =>
   invoke<void>("set_voice_language", { language });
+
+/**
+ * Where dictation is transcribed, and where the service's key comes from.
+ * Settings only: the key's status is a read of the credential store.
+ */
+export const dictationStatus = () => invoke<DictationStatus>("dictation_status");
+
+/** Rejects an address that isn't one, naming it. */
+export const saveDictationSettings = (settings: DictationSettings) =>
+  invoke<void>("save_dictation_settings", { settings });
+
+/** Stored apart from reading aloud's key, so neither service gets the other's. */
+export const setDictationKey = (key: string) => invoke<void>("set_dictation_key", { key });
+
+export const clearDictationKey = () => invoke<void>("clear_dictation_key");
 
 /**
  * Downloads a speech model, resolving once its checksum matches and it's in

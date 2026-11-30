@@ -632,10 +632,10 @@ replaces it, which is how you correct a word the model misheard.
 ### It runs on this computer
 
 Transcription is [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
-built into Taurus. The audio stays in memory between the press and the
-transcript, then it's dropped. It's never written to disk and never sent
-anywhere, and there's no wake word: the microphone is open only while the mic
-is on.
+built into Taurus, unless you [pick a service](#transcribing-on-a-service)
+instead. The audio stays in memory between the press and the transcript, then
+it's dropped. It's never written to disk and never sent anywhere, and there's
+no wake word: the microphone is open only while the mic is on.
 
 The model isn't in the installer, because most people would pay for a 60 MB
 download they never use. The first press asks first:
@@ -649,7 +649,8 @@ download they never use. The first press asks first:
 ![The first press of the mic: the offer to download the speech model, above
 the box it will type into](screenshots/dictation.png)
 
-That download is the only network request voice makes. It comes from the
+That download is the only network request dictation on this computer
+makes. It comes from the
 whisper.cpp model repository on Hugging Face, pinned to one revision, and is
 checked against its SHA-256 before it's used. A file that doesn't match is
 deleted, not loaded. If the download fails, the message names the URL and the
@@ -689,12 +690,40 @@ dictation, and that pass costs as much as the rest: forced to English,
 `large-v3-turbo` took 350–450 ms on the same sentences instead of 660–760 ms.
 The `.en` models only hear English and ignore it.
 
+### Transcribing on a service
+
+A machine too slow for the built-in models can send dictation somewhere else.
+**Settings › Voice › Transcribed by** chooses between **This computer**, the
+default, and **OpenAI or a compatible server**: OpenAI's
+`/v1/audio/transcriptions`, or any server with the same shape, such as
+Speaches or LocalAI running locally, or an Azure deployment
+([which may need a key header](configuration.md#reading-replies-aloud-through-the-same-gateway)).
+Set its address, up to and including `/v1`, and its model: `whisper-1` by
+default, which is the name most servers of that shape answer to.
+
+Each recording is sent as a WAV file when you finish it, with the model, the
+language if you've named one under **Language**, and [your project's
+words](#your-projects-words). Nothing else from the conversation is. No speech
+model needs downloading while a service is chosen, so the mic doesn't offer
+one, and the models you've downloaded stay for when you switch back.
+
+The key goes in the OS keychain, as a provider's does, under its own entry:
+not the one reading aloud uses, even when both point at OpenAI, so each
+service is only ever sent its own key. Like reading aloud's service, it reads
+no environment variable unless you name one. `OPENAI_API_KEY` is usually
+exported for a model provider, and reading it here would send it to whatever
+address this one points at.
+
+This setting is read from your own settings only. A project's
+`.taurus/settings.json` can't choose where your voice, or your key, is sent.
+
 ### Your project's words
 
 Whisper spells a word it doesn't know the way it sounds. In testing, "taurus
 core" came back as "TorisCore". So each dictation primes the model with the
 workspace's folder name and the names at its top level (crates, packages,
-docs, scripts), and it reaches for those spellings instead.
+docs, scripts), and it reaches for those spellings instead. A service is sent
+the same names, as the request's `prompt`.
 
 ### When it doesn't hear you
 
@@ -710,6 +739,10 @@ docs, scripts), and it reaches for those spellings instead.
   sound, not just this one.
 - **Five minutes** is the longest recording. The composer finishes it for
   you at 5:00, so nothing is cut off silently.
+- **A service that refuses or can't be reached** says why above the box: a
+  key it didn't accept, an address that doesn't answer at
+  `/audio/transcriptions` (most servers want it to end in `/v1`), or no
+  answer within three minutes. Escape stops waiting for it.
 
 ## Hearing replies read aloud
 

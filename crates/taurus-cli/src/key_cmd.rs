@@ -1,8 +1,8 @@
 //! `taurus key` — API keys in the OS credential store.
 //!
-//! Model providers, web-search backends and speech services all keep their
-//! keys here, under separate namespaces, and `--search` or `--speech` is what
-//! picks between them. Without them those keys could only be stored from the
+//! Model providers, web-search backends, speech services and the dictation
+//! service all keep their keys here, under separate namespaces, and
+//! `--search`, `--speech` or `--dictation` is what picks between them. Without them those keys could only be stored from the
 //! desktop app, which would leave the CLI with the worse half of a feature both
 //! frontends share.
 //!
@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use taurus_host::config::SpeechEngine;
+use taurus_host::config::{DictationEngine, SpeechEngine};
 use taurus_host::{secrets::KeyStatus, Host};
 
 #[derive(Subcommand)]
@@ -23,25 +23,31 @@ pub enum KeyCommand {
     /// Store an API key, read from stdin.
     Set {
         /// Provider id from `providers.json`, a backend id from
-        /// `search.json` with `--search`, or `elevenlabs` or `openai` with
-        /// `--speech`.
+        /// `search.json` with `--search`, `elevenlabs` or `openai` with
+        /// `--speech`, or `openai` with `--dictation`.
         id: String,
         /// Store this against a web-search backend rather than a provider.
-        #[arg(long, conflicts_with = "speech")]
+        #[arg(long, conflicts_with_all = ["speech", "dictation"])]
         search: bool,
         /// Store this against a speech service that reads replies aloud.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dictation")]
         speech: bool,
+        /// Store this against the service that transcribes dictation.
+        #[arg(long)]
+        dictation: bool,
     },
     /// Remove a stored key.
     Clear {
         id: String,
         /// Clear a web-search backend's key rather than a provider's.
-        #[arg(long, conflicts_with = "speech")]
+        #[arg(long, conflicts_with_all = ["speech", "dictation"])]
         search: bool,
         /// Clear a speech service's key rather than a provider's.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dictation")]
         speech: bool,
+        /// Clear the dictation service's key rather than a provider's.
+        #[arg(long)]
+        dictation: bool,
     },
     /// Show where every key comes from.
     Status,
@@ -76,6 +82,35 @@ pub async fn run(host: &Host, command: KeyCommand) -> Result<ExitCode, String> {
             let engine = speech_engine(&id)?;
             off_runtime(move || Host::clear_speech_key(engine)).await?;
             println!("Removed any stored key for speech service '{id}'.");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        KeyCommand::Set {
+            id,
+            dictation: true,
+            ..
+        } => {
+            let engine = dictation_engine(&id)?;
+            let key = read_key()?;
+            off_runtime(move || Host::set_dictation_key(engine, &key)).await?;
+            println!("Stored the key for dictation service '{id}'.");
+            if let KeyStatus::Overridden { variable } = host.dictation_key_status().await {
+                println!(
+                    "Note: ${variable} is set and takes precedence, so this key will not be \
+                     used until that variable is unset."
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        KeyCommand::Clear {
+            id,
+            dictation: true,
+            ..
+        } => {
+            let engine = dictation_engine(&id)?;
+            off_runtime(move || Host::clear_dictation_key(engine)).await?;
+            println!("Removed any stored key for dictation service '{id}'.");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -119,6 +154,10 @@ pub async fn run(host: &Host, command: KeyCommand) -> Result<ExitCode, String> {
                 .into_iter()
                 .map(|(engine, status)| (engine.id().to_string(), status))
                 .collect();
+            let dictation = vec![(
+                DictationEngine::OpenAi.id().to_string(),
+                host.dictation_key_status().await,
+            )];
             if providers.is_empty() && backends.is_empty() && speech.is_empty() {
                 println!("Nothing is configured that takes a key.");
                 return Ok(ExitCode::SUCCESS);
@@ -131,6 +170,7 @@ pub async fn run(host: &Host, command: KeyCommand) -> Result<ExitCode, String> {
                 ("providers", &providers),
                 ("search", &backends),
                 ("speech", &speech),
+                ("dictation", &dictation),
             ] {
                 if statuses.is_empty() {
                     continue;
@@ -162,6 +202,17 @@ fn speech_engine(id: &str) -> Result<SpeechEngine, String> {
         other => Err(format!(
             "'{other}' isn't a speech service; the ones that take a key are 'elevenlabs' and \
              'openai'"
+        )),
+    }
+}
+
+/// The dictation service `id` names, of the ones that take a key.
+fn dictation_engine(id: &str) -> Result<DictationEngine, String> {
+    match id {
+        "openai" => Ok(DictationEngine::OpenAi),
+        "local" => Err("dictation on this computer takes no key".into()),
+        other => Err(format!(
+            "'{other}' isn't a dictation service; the one that takes a key is 'openai'"
         )),
     }
 }
@@ -236,5 +287,15 @@ mod tests {
         }
         assert!(speech_engine("system").unwrap_err().contains("no key"));
         assert!(speech_engine("brave").unwrap_err().contains("elevenlabs"));
+    }
+
+    #[test]
+    fn a_dictation_service_is_named_the_way_settings_names_it() {
+        assert_eq!(
+            dictation_engine(DictationEngine::OpenAi.id()),
+            Ok(DictationEngine::OpenAi)
+        );
+        assert!(dictation_engine("local").unwrap_err().contains("no key"));
+        assert!(dictation_engine("elevenlabs").is_err());
     }
 }

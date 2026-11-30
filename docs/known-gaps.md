@@ -2110,7 +2110,8 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 - `backlog` **The CLI doesn't read aloud.** Reading a reply is in the desktop app
   only. `taurus-cli` doesn't depend on `taurus-speech`, so it's that crate's
   player behind a flag on `run` and `repl`. Its keys can be stored from the
-  CLI: `taurus key set elevenlabs --speech`.
+  CLI: `taurus key set elevenlabs --speech`, and the dictation service's with
+  `--dictation`.
 - `limit` **A reply is only read in the window that sent it.** Come back to a turn
   that's still running, and it isn't read: joining partway would start
   mid-sentence. Its **Read aloud** button reads it once it's done.
@@ -2124,10 +2125,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   8–9 s on the CPU, the way Windows and Linux would run it. Flash attention,
   on for macOS, cut every model's time by 15–20% on Metal and made no
   difference on the CPU.
-- `backlog` **Speech is only transcribed on this computer.** There's no setting for a
-  transcription service, such as OpenAI's `/v1/audio/transcriptions` or a
-  local server with the same shape. That's an easy addition, and a machine
-  too slow for the built-in model is the case for it.
+- `unverified` **Transcribing on a service has only met a stand-in server.** The
+  request and its answer are tested against a local mock shaped like OpenAI's
+  `/v1/audio/transcriptions`, but no dictation has yet been sent to OpenAI,
+  Speaches, LocalAI or an Azure deployment. The run that closes it is one
+  dictation to each, from the desktop app.
 - `backlog` **Dictation uses the system's default microphone, and only inside the
   window.** To use a different microphone, change the default in your system's
   sound settings. ⌘⇧D starts and stops a recording, but holding a key isn't

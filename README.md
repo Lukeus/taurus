@@ -418,7 +418,7 @@ crates/
   taurus-watch/             Workspace file watching that says what changed or admits it can't
   taurus-lsp/               Language-server diagnostics for what the file tools just wrote
   taurus-data/              Reading, profiling, and transforming tabular files, behind one engine trait
-  taurus-voice/             Dictation: microphone capture, whisper.cpp transcription
+  taurus-voice/             Dictation: microphone capture, whisper.cpp or a service transcribing it
   taurus-speech/            Reading aloud: the speakable-text filter, voices, playback
   taurus-webshot/           A picture of the app's webview, for looking at a preview (macOS)
   taurus-core/              Session state, the agent loop, sub-agents

@@ -675,6 +675,51 @@ impl Host {
             .await
     }
 
+    /// Where dictation is transcribed, and the service's address if it isn't
+    /// here.
+    ///
+    /// Global, and unlike reading aloud, never a project's either: a project
+    /// file naming a service is ignored when it's read (see
+    /// [`config::load_settings`]), so there's no project copy to guard
+    /// against saving over.
+    pub async fn set_dictation(&self, dictation: config::DictationSettings) -> Result<(), String> {
+        self.edit_global_setting(|s| s.dictation = Some(dictation))
+            .await
+    }
+
+    /// Where the transcription service's key is coming from.
+    pub async fn dictation_key_status(&self) -> secrets::KeyStatus {
+        let variable = self.settings().await.dictation.openai.api_key_env;
+        // On a blocking thread, like `speech_key_statuses`. A thread that
+        // panicked reads as no key, which is what Settings would show anyway.
+        tokio::task::spawn_blocking(move || {
+            secrets::status(
+                &config::dictation_key_id(config::DictationEngine::OpenAi),
+                variable.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or(secrets::KeyStatus::Missing)
+    }
+
+    /// The key the transcription service will be sent, honoring the
+    /// environment over the store. Reads the credential store, which can
+    /// block on a dialog: call it off the async runtime.
+    pub fn dictation_key(
+        engine: config::DictationEngine,
+        variable: Option<&str>,
+    ) -> Option<String> {
+        secrets::resolve(&config::dictation_key_id(engine), variable)
+    }
+
+    pub fn set_dictation_key(engine: config::DictationEngine, key: &str) -> Result<(), String> {
+        secrets::store(&config::dictation_key_id(engine), key)
+    }
+
+    pub fn clear_dictation_key(engine: config::DictationEngine) -> Result<(), String> {
+        secrets::clear(&config::dictation_key_id(engine))
+    }
+
     /// How replies are read aloud.
     ///
     /// Global, like the speech model: which voice somebody wants to hear is
