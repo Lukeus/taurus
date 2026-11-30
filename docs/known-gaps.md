@@ -1639,17 +1639,16 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   a file during a conflict or after a failed save keeps your text and brings it
   back when you reopen the file, but it's held in memory. Closing the window
   loses it.
-- `backlog` **A file changing outside a turn goes unnoticed until something says to
-  look.** The canvas reloads when the running turn writes the file
-  (`files_changed` says so on the turn's own event stream), when its tab comes
-  to the front, when the window regains focus, and when a command in the
-  terminal dock finishes, so a `git checkout` there shows up as it ends. A
-  change made in the background while you stay in Taurus, by a build watcher
-  or a sync client, waits for the next of them. Saving is still
-  safe: it compares fingerprints and refuses instead of overwriting. The
-  watcher exists (`taurus-watch`, which the sweep uses), but nothing sends its
-  events to the window: that's an app-side watch on each open canvas file, and
-  a reload when it fires.
+- `unverified` **A file changed outside a turn is noticed through a folder watch
+  that has only run on macOS.** Each file open in the canvas has its folder
+  watched (`taurus_watch::Files`), and a change reloads the tab the way
+  returning to the window does: a clean buffer takes it, unsaved typing gets
+  the conflict bar, and the canvas's own saves change nothing. The folder is
+  watched rather than the file so an editor that saves by renaming a
+  temporary file over the original is still heard, which matters most on
+  Linux. That case, and Windows, need a run: open a file in the canvas, save
+  it from Vim and from a sync client, and see the tab update without leaving
+  the window. A tab behind another still waits until it's brought forward.
 - `limit` **Colors can be wrong in a file over 1 MB.** Up to that size the editor reads
   the whole file for every edit, so a comment or string that opens above the
   screen colors correctly. A larger file would lag on each keystroke (about 130 ms

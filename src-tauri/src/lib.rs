@@ -4,6 +4,7 @@
 //! and wires them to `taurus-core`, which is where the harness actually lives.
 
 mod bridge;
+mod canvas_watch;
 mod cli_install;
 mod commands;
 mod live;
@@ -223,6 +224,9 @@ pub fn run() {
                 // A reply from the old page would go on being read with no
                 // button left to stop it.
                 state.speaker.stop();
+                // The old page's open files. The new page opens its own again,
+                // and never lets go of the old ones.
+                state.canvas_watch.close_all();
                 // The turns the old page started keep running, and the new page
                 // picks them up, along with anything they're waiting to be asked.
                 // See `state::let_go_of_page`.
@@ -239,6 +243,7 @@ pub fn run() {
                     state.terminals.close_all();
                     state.voice.cancel();
                     state.speaker.stop();
+                    state.canvas_watch.close_all();
                     // The same argument, for the commands the agent left
                     // running: a background `cargo watch` is no more in this
                     // process's tree than a shell under a pty is, and the
@@ -356,6 +361,8 @@ pub fn run() {
             commands::workspace_files,
             commands::open_document,
             commands::save_document,
+            commands::watch_document,
+            commands::unwatch_document,
             commands::dataset_tables,
             commands::query_data,
             commands::forget_dataset,

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, watch, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +26,7 @@ use taurus_tools::{Answer, PermissionPrompt};
 use crate::bridge::{
     ParkedPrompt, UiAgentProposalSink, UiAsker, UiPermissionPrompt, UiProposalSink,
 };
+use crate::canvas_watch::{CanvasWatch, EVENT_DOCUMENT_CHANGED};
 use crate::live::Live;
 use crate::terminal::Terminals;
 
@@ -284,6 +285,9 @@ pub struct AppState {
     /// server's startup in front of the window; so would waiting here for the
     /// first load's MCP half, which is why `run` marks this between the two.
     loaded: watch::Sender<bool>,
+    /// The files open in the canvas, watched for changes nobody else reports.
+    /// Belongs to the page, so a reload or a closed window lets go of it all.
+    pub canvas_watch: CanvasWatch,
 }
 
 /// Jobs the window starts and can stop, each filed under a key.
@@ -386,6 +390,8 @@ impl AppState {
             )),
         );
 
+        let changed_to = app.clone();
+
         let speaker = {
             let app = app.clone();
             taurus_speech::Speaker::new(move |event| crate::commands::speech_event(&app, event))
@@ -413,6 +419,11 @@ impl AppState {
             speech_engine: std::sync::Mutex::new(None),
             stoppable: Stoppable::default(),
             loaded: watch::channel(false).0,
+            canvas_watch: CanvasWatch::new(move |path| {
+                if let Err(e) = changed_to.emit(EVENT_DOCUMENT_CHANGED, path) {
+                    tracing::warn!(error = %e, "could not tell the window an open file changed");
+                }
+            }),
         }
     }
 

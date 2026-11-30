@@ -1537,6 +1537,26 @@ export const openDocument = (path: string) =>
 export const saveDocument = (path: string, text: string, fingerprint: string) =>
   invoke<Saved>("save_document", { path, text, fingerprint });
 
+/**
+ * Asks the host to watch a file the canvas has open, under `id`, until
+ * {@link unwatchDocument} lets go of the same id. Ids rather than paths
+ * because one file can be held twice for a moment, as a tab moves from one
+ * folder to the next, and letting go of the old hold mustn't drop the new.
+ *
+ * Never fails for a file that can't be watched: the canvas still looks again
+ * on focus, as it did before there was a watch.
+ */
+export const watchDocument = (id: string, path: string) =>
+  invoke<void>("watch_document", { id, path });
+
+export const unwatchDocument = (id: string) => invoke<void>("unwatch_document", { id });
+
+/** An open file changed on disk, named as the canvas asked for it. See
+ *  `src-tauri/src/canvas_watch.rs`. */
+export const EVENT_DOCUMENT_CHANGED = "taurus://document-changed";
+export const onDocumentChanged = (handler: (path: string) => void): Promise<UnlistenFn> =>
+  listen<string>(EVENT_DOCUMENT_CHANGED, (e) => handler(e.payload));
+
 /* --------------------------------------------------------------- notebook */
 
 /**

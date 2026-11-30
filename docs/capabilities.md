@@ -979,7 +979,8 @@ transcript uses.
 
 Open a second file and it gets a tab beside the first. Each tab keeps its own
 typing, scroll position and undo. A file behind another tab still saves itself
-and still reloads when a turn writes it, and its tab says if something's wrong,
+and still reloads when a turn writes it (anything else that writes it shows up
+when you bring the tab forward), and its tab says if something's wrong,
 with `•` while a save is pending and `!` for a conflict or a file that's gone.
 
 - **Close one:** press its ✕, middle-click it, press Delete on the tab, or press
@@ -1105,6 +1106,13 @@ Taurus edits files too, and neither of you waits for the other.
 - If you *have* typed something, nothing is taken. A bar appears saying the
   file changed while you were typing, with **Keep mine** and **Take theirs**.
   Your version stays in the editor either way.
+
+The same goes for anything else that writes the file: a build, a formatter, a
+sync client, another editor. Taurus watches the files you have open, so a
+change shows up a moment after it lands, with the window in front or not. It
+also looks again whenever you come back to the window, bring a tab forward, or
+a command in the terminal dock finishes. A tab behind another catches up when
+you bring it forward.
 
 A save never overwrites something it hasn't seen. The editor holds the
 fingerprint of the file as it read it, and a save that doesn't match is

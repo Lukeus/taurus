@@ -163,6 +163,47 @@ pub async fn save_document(
     state.host.save_document(&path, &text, &fingerprint).await
 }
 
+/// Watches a file the canvas has open, under an id the canvas picked, until
+/// [`unwatch_document`] lets go of that id. A change sends
+/// `taurus://document-changed` with `path` as given. See `canvas_watch`.
+///
+/// Never an error to the window. A file that can't be watched is still open,
+/// and the canvas still looks again on focus and the rest, as it did before
+/// there was a watch to fail.
+#[tauri::command]
+pub async fn watch_document(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    path: String,
+) -> CmdResult<()> {
+    let file = match state.host.document_path(&path).await {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::debug!(%path, error = %e, "not watching a canvas file");
+            return Ok(());
+        }
+    };
+    // Off the runtime: starting a watcher and adding a folder to it are system
+    // calls, and FSEvents restarts its stream for each folder.
+    let held = state.inner().clone();
+    let watched = off_runtime(move || Ok(held.canvas_watch.watch(id, path, file))).await?;
+    if let Err(e) = watched {
+        tracing::info!(error = %e, "not watching a canvas file");
+    }
+    Ok(())
+}
+
+/// Lets go of what [`watch_document`] held under `id`.
+#[tauri::command]
+pub async fn unwatch_document(state: State<'_, Arc<AppState>>, id: String) -> CmdResult<()> {
+    let held = state.inner().clone();
+    off_runtime(move || {
+        held.canvas_watch.unwatch(&id);
+        Ok(())
+    })
+    .await
+}
+
 /// Drops one note and answers with what is left, so the drawer redraws from the
 /// file rather than from its own guess about what the file now says.
 #[tauri::command]
