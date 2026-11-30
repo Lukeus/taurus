@@ -13,6 +13,13 @@
 //! - **Turns.** `session/prompt` runs one; its text streams back as
 //!   `agent_message_chunk`, reasoning as `agent_thought_chunk`, and each tool
 //!   call as `tool_call` then `tool_call_update`. `session/cancel` stops it.
+//! - **Images.** A picture pasted into the editor's prompt goes to the model
+//!   ahead of the text, checked the way the app checks one: a model that
+//!   can't see, or a file that isn't the image it says, is told to the person
+//!   in the conversation before anything is sent.
+//! - **The plan.** Each list `update_plan` writes is sent as a `plan` update,
+//!   the whole of it every time, as ACP wants, so the editor can draw the
+//!   checklist the app pins above its composer.
 //! - **Permission.** A call Taurus would have asked about is asked about in the
 //!   editor, through `session/request_permission`, with the file diff when
 //!   there is one. "Always" there is Taurus's own "always allow here", kept in
@@ -43,9 +50,12 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use taurus_core::{AgentError, Session, UiEvent};
+use taurus_host::Attachment;
 use taurus_host::{sessions, Host, PermissionPromptFactory, SessionLog, TurnRef};
-use taurus_provider::{Message, StopReason};
-use taurus_tools::{PermissionDecision, PermissionPrompt, PermissionRequest};
+use taurus_provider::{ContentBlock, Message, Role, StopReason};
+use taurus_tools::{
+    PermissionDecision, PermissionPrompt, PermissionRequest, Step, StepState, TranscriptView,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -328,49 +338,109 @@ fn tool_kind(tool: &str) -> &'static str {
     }
 }
 
-/// What the editor is sent for one of the turn's events. `None` for the ones
-/// it has no place for.
-fn update_for(event: &UiEvent, names: &mut HashMap<String, String>) -> Option<Value> {
-    match event {
-        UiEvent::TextDelta { text } => Some(json!({
-            "sessionUpdate": "agent_message_chunk",
-            "content": { "type": "text", "text": text }
-        })),
-        UiEvent::ThinkingDelta { text } => Some(json!({
-            "sessionUpdate": "agent_thought_chunk",
-            "content": { "type": "text", "text": text }
-        })),
-        UiEvent::ToolCallStarted {
-            id, name, preview, ..
-        } => {
-            names.insert(id.clone(), name.clone());
-            Some(json!({
-                "sessionUpdate": "tool_call",
+/// What the editor is sent for a turn's events, and what has to be kept
+/// between events to send it.
+#[derive(Default)]
+struct Forwarder {
+    /// Plans `update_plan` calls have proposed, by call id, until each call
+    /// says whether the board took its plan.
+    proposed: HashMap<String, Vec<Step>>,
+    /// The last plan the editor was sent this turn, if one was.
+    sent: Option<Vec<Step>>,
+}
+
+impl Forwarder {
+    /// What the editor is sent for one of the turn's events: nothing for the
+    /// ones it has no place for, and for a plan's call, the call's card and
+    /// then the plan.
+    fn updates(&mut self, event: &UiEvent) -> Vec<Value> {
+        match event {
+            UiEvent::TextDelta { text } => vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            })],
+            UiEvent::ThinkingDelta { text } => vec![json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": text }
+            })],
+            UiEvent::ToolCallStarted {
+                id,
+                name,
+                preview,
+                view,
+            } => {
+                // Held, not sent: the view is drawn before the call runs, and
+                // a plan the board then refused would leave the editor showing
+                // one the model isn't working from.
+                if let Some(TranscriptView::Plan { steps }) = view {
+                    self.proposed.insert(id.clone(), steps.clone());
+                }
+                vec![json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": preview,
+                    "kind": tool_kind(name),
+                    "status": "in_progress",
+                })]
+            }
+            UiEvent::ToolProgress { id, label } => vec![json!({
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": id,
-                "title": preview,
-                "kind": tool_kind(name),
-                "status": "in_progress",
-            }))
+                "title": label,
+            })],
+            UiEvent::ToolCallFinished { id, ok, output, .. } => {
+                let mut updates = vec![json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "status": if *ok { "completed" } else { "failed" },
+                    "content": [{ "type": "content", "content": { "type": "text", "text": shown(output) } }],
+                })];
+                if let Some(steps) = self.proposed.remove(id) {
+                    if *ok {
+                        updates.push(plan_update(&steps));
+                        self.sent = Some(steps);
+                    }
+                }
+                updates
+            }
+            // Said in the conversation, because a failure the editor never
+            // shows is one nobody can act on.
+            UiEvent::Error { message } => vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("\n\n> {message}\n") }
+            })],
+            _ => Vec::new(),
         }
-        UiEvent::ToolProgress { id, label } => Some(json!({
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": id,
-            "title": label,
-        })),
-        UiEvent::ToolCallFinished { id, ok, output, .. } => Some(json!({
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": id,
-            "status": if *ok { "completed" } else { "failed" },
-            "content": [{ "type": "content", "content": { "type": "text", "text": shown(output) } }],
-        })),
-        // Said in the conversation, because a failure the editor never shows
-        // is one nobody can act on.
-        UiEvent::Error { message } => Some(json!({
-            "sessionUpdate": "agent_message_chunk",
-            "content": { "type": "text", "text": format!("\n\n> {message}\n") }
-        })),
-        _ => None,
     }
+}
+
+/// A plan as ACP's `plan` update. The editor replaces whatever plan it was
+/// showing with this one, so it's always the whole list.
+///
+/// Every entry is `medium`: ACP's entries carry a priority and Taurus's steps
+/// don't, and the order of the list already says what comes first.
+fn plan_update(steps: &[Step]) -> Value {
+    let entries: Vec<Value> = steps
+        .iter()
+        .map(|step| {
+            json!({
+                "content": step.text,
+                "priority": "medium",
+                "status": match step.state {
+                    StepState::Todo => "pending",
+                    StepState::Active => "in_progress",
+                    StepState::Done => "completed",
+                },
+            })
+        })
+        .collect();
+    json!({ "sessionUpdate": "plan", "entries": entries })
+}
+
+/// Whether every step of a plan is done, which is what has the host drop it
+/// when the next turn starts. See `taurus_tools::plan`.
+fn finished(steps: &[Step]) -> bool {
+    steps.iter().all(|s| s.state == StepState::Done)
 }
 
 fn shown(output: &str) -> String {
@@ -413,6 +483,22 @@ fn prompt_text(blocks: &[Value]) -> String {
     parts.join("\n\n")
 }
 
+/// The pictures in the editor's prompt, in the order it put them. One with
+/// no data (ACP lets an image be a `uri` alone) has nothing to send, and is
+/// left out.
+fn prompt_images(blocks: &[Value]) -> Vec<Attachment> {
+    blocks
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .filter_map(|block| {
+            Some(Attachment {
+                mime_type: block["mimeType"].as_str().unwrap_or_default().to_string(),
+                data: block["data"].as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn display_uri(uri: &str) -> String {
     uri.strip_prefix("file://").unwrap_or(uri).to_string()
 }
@@ -445,6 +531,10 @@ struct Conversation {
     model: String,
     /// The turn running now, if one is, so `session/cancel` can stop it.
     running: Mutex<Option<CancellationToken>>,
+    /// The editor is showing a plan with every step done. The host drops such
+    /// a plan when the next turn starts, and the editor, which keeps the last
+    /// plan it was sent, is told to drop it too.
+    finished_plan_shown: AtomicBool,
 }
 
 struct Server {
@@ -584,7 +674,7 @@ impl Server {
             "protocolVersion": asked.min(PROTOCOL_VERSION),
             "agentCapabilities": {
                 "loadSession": false,
-                "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": false, "sse": false }
             },
             "agentInfo": {
@@ -625,6 +715,7 @@ impl Server {
             provider,
             model,
             running: Mutex::new(None),
+            finished_plan_shown: AtomicBool::new(false),
         });
         self.sessions
             .lock()
@@ -695,8 +786,9 @@ impl Server {
         let (id, conversation) = self.conversation(params)?;
         let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
         let task = prompt_text(&blocks);
-        if task.trim().is_empty() {
-            return Err((INVALID_PARAMS, "the prompt has no text in it".into()));
+        let images = prompt_images(&blocks);
+        if task.trim().is_empty() && images.is_empty() {
+            return Err((INVALID_PARAMS, "the prompt has nothing in it".into()));
         }
 
         // One turn at a time in a conversation: the second waits here.
@@ -706,7 +798,7 @@ impl Server {
         let cancel = CancellationToken::new();
         *conversation.running.lock().unwrap() = Some(cancel.clone());
         let outcome = self
-            .turn(&id, &conversation, &mut state, &task, cancel)
+            .turn(&id, &conversation, &mut state, &task, &images, cancel)
             .await;
         *conversation.running.lock().unwrap() = None;
         drop(state);
@@ -723,6 +815,7 @@ impl Server {
         conversation: &Conversation,
         state: &mut (Session, SessionLog),
         task: &str,
+        images: &[Attachment],
         cancel: CancellationToken,
     ) -> Result<&'static str, String> {
         let (session, log) = state;
@@ -746,6 +839,36 @@ impl Server {
             None => task.to_string(),
         };
         let provider = host.provider(&conversation.provider).await?;
+        // Checked against this model before anything starts, as the app
+        // does: a picture the model can't read is a sentence to the person
+        // now, rather than a wire error naming a field a round trip later.
+        let pictures = if images.is_empty() {
+            Vec::new()
+        } else {
+            let capabilities = provider
+                .capabilities(&conversation.model)
+                .await
+                .map_err(|e| e.to_string())?;
+            match taurus_host::attach::to_blocks(images, &capabilities) {
+                Ok(blocks) => blocks,
+                Err(why) => {
+                    self.out.update(
+                        id,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": why }
+                        }),
+                    );
+                    return Ok("end_turn");
+                }
+            }
+        };
+        if conversation
+            .finished_plan_shown
+            .swap(false, Ordering::SeqCst)
+        {
+            self.out.update(id, plan_update(&[]));
+        }
         let agent = host
             .build_agent(
                 provider,
@@ -763,12 +886,13 @@ impl Server {
         let out = self.out.clone();
         let session_id = id.to_string();
         let forwarder = tokio::spawn(async move {
-            let mut names = HashMap::new();
+            let mut forwarding = Forwarder::default();
             while let Some(event) = rx.recv().await {
-                if let Some(update) = update_for(&event, &mut names) {
+                for update in forwarding.updates(&event) {
                     out.update(&session_id, update);
                 }
             }
+            forwarding.sent
         });
 
         let shared = Arc::new(tokio::sync::Mutex::new(std::mem::replace(
@@ -776,9 +900,22 @@ impl Server {
             SessionLog::disabled(),
         )));
         let agent = agent.with_recorder(Arc::new(sessions::SharedLog(shared.clone())));
-        let outcome = agent.run_turn(session, Message::user(prompt), tx).await;
+        // Pictures first, then the words, as the app sends them: a model
+        // answers "what's wrong here?" better having seen the thing.
+        let message = if pictures.is_empty() {
+            Message::user(prompt)
+        } else {
+            let mut content = pictures;
+            content.push(ContentBlock::text(prompt));
+            Message::new(Role::User, content)
+        };
+        let outcome = agent.run_turn(session, message, tx).await;
         drop(agent);
-        let _ = forwarder.await;
+        if let Ok(Some(plan)) = forwarder.await {
+            conversation
+                .finished_plan_shown
+                .store(finished(&plan), Ordering::SeqCst);
+        }
         *log = Arc::try_unwrap(shared)
             .map_err(|_| "the transcript was still in use after the turn".to_string())?
             .into_inner();
@@ -891,40 +1028,125 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_s_events_become_session_updates() {
-        let mut names = HashMap::new();
-        let started = update_for(
-            &UiEvent::ToolCallStarted {
-                id: "t1".into(),
-                name: "grep".into(),
-                preview: "Search for fn main".into(),
-                view: None,
-            },
-            &mut names,
-        )
-        .unwrap();
-        assert_eq!(started["sessionUpdate"], "tool_call");
-        assert_eq!(started["kind"], "search");
-        assert_eq!(started["status"], "in_progress");
+    fn a_prompt_s_images_are_kept_in_order_and_one_without_data_is_dropped() {
+        let images = prompt_images(&[
+            json!({"type": "image", "data": "AAAA", "mimeType": "image/png"}),
+            json!({"type": "text", "text": "these two"}),
+            json!({"type": "image", "uri": "https://example.com/a.png", "mimeType": "image/png"}),
+            json!({"type": "image", "data": "BBBB", "mimeType": "image/jpeg"}),
+        ]);
+        let got: Vec<(&str, &str)> = images
+            .iter()
+            .map(|a| (a.mime_type.as_str(), a.data.as_str()))
+            .collect();
+        assert_eq!(got, [("image/png", "AAAA"), ("image/jpeg", "BBBB")]);
+    }
 
-        let finished = update_for(
-            &UiEvent::ToolCallFinished {
-                id: "t1".into(),
-                ok: false,
-                output: "x".repeat(MAX_SHOWN_OUTPUT + 10),
-                images: vec![],
-            },
-            &mut names,
-        )
-        .unwrap();
-        assert_eq!(finished["status"], "failed");
-        let shown = finished["content"][0]["content"]["text"].as_str().unwrap();
+    #[test]
+    fn a_turn_s_events_become_session_updates() {
+        let mut forwarding = Forwarder::default();
+        let started = forwarding.updates(&UiEvent::ToolCallStarted {
+            id: "t1".into(),
+            name: "grep".into(),
+            preview: "Search for fn main".into(),
+            view: None,
+        });
+        assert_eq!(started[0]["sessionUpdate"], "tool_call");
+        assert_eq!(started[0]["kind"], "search");
+        assert_eq!(started[0]["status"], "in_progress");
+
+        let finished = forwarding.updates(&UiEvent::ToolCallFinished {
+            id: "t1".into(),
+            ok: false,
+            output: "x".repeat(MAX_SHOWN_OUTPUT + 10),
+            images: vec![],
+        });
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["status"], "failed");
+        let shown = finished[0]["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
         assert!(shown.ends_with("cut for display"));
 
-        let text = update_for(&UiEvent::TextDelta { text: "hi".into() }, &mut names).unwrap();
-        assert_eq!(text["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(text["content"]["text"], "hi");
-        assert!(update_for(&UiEvent::IterationStarted { iteration: 1 }, &mut names).is_none());
+        let text = forwarding.updates(&UiEvent::TextDelta { text: "hi".into() });
+        assert_eq!(text[0]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(text[0]["content"]["text"], "hi");
+        assert!(forwarding
+            .updates(&UiEvent::IterationStarted { iteration: 1 })
+            .is_empty());
+    }
+
+    fn step(text: &str, state: StepState) -> Step {
+        Step {
+            text: text.into(),
+            state,
+            active_form: None,
+            check: None,
+        }
+    }
+
+    fn plan_call(id: &str, steps: Vec<Step>) -> UiEvent {
+        UiEvent::ToolCallStarted {
+            id: id.into(),
+            name: "update_plan".into(),
+            preview: "Update the plan".into(),
+            view: Some(TranscriptView::Plan { steps }),
+        }
+    }
+
+    fn ended(id: &str, ok: bool) -> UiEvent {
+        UiEvent::ToolCallFinished {
+            id: id.into(),
+            ok,
+            output: String::new(),
+            images: vec![],
+        }
+    }
+
+    #[test]
+    fn a_plan_the_board_takes_is_sent_whole_after_its_call() {
+        let mut forwarding = Forwarder::default();
+        let steps = vec![
+            step("Read the parser", StepState::Done),
+            step("Add the token type", StepState::Active),
+            step("Run the tests", StepState::Todo),
+        ];
+        // Nothing yet: the call hasn't said whether the board took it.
+        let started = forwarding.updates(&plan_call("p1", steps.clone()));
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["kind"], "think");
+
+        let finished = forwarding.updates(&ended("p1", true));
+        assert_eq!(finished.len(), 2);
+        assert_eq!(
+            finished[1],
+            json!({"sessionUpdate": "plan", "entries": [
+                {"content": "Read the parser", "priority": "medium", "status": "completed"},
+                {"content": "Add the token type", "priority": "medium", "status": "in_progress"},
+                {"content": "Run the tests", "priority": "medium", "status": "pending"},
+            ]})
+        );
+        assert_eq!(forwarding.sent, Some(steps));
+    }
+
+    #[test]
+    fn a_plan_the_board_refused_never_reaches_the_editor() {
+        let mut forwarding = Forwarder::default();
+        forwarding.updates(&plan_call("p1", vec![step("One", StepState::Active)]));
+        let finished = forwarding.updates(&ended("p1", false));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["sessionUpdate"], "tool_call_update");
+        assert_eq!(forwarding.sent, None);
+    }
+
+    #[test]
+    fn a_plan_is_finished_only_when_every_step_is_done() {
+        assert!(finished(&[step("a", StepState::Done)]));
+        assert!(!finished(&[
+            step("a", StepState::Done),
+            step("b", StepState::Todo)
+        ]));
+        assert_eq!(plan_update(&[])["entries"], json!([]));
     }
 
     #[test]

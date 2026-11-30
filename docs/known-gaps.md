@@ -1434,10 +1434,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   a permission question still waiting is answered no, and anything that
   hasn't stopped ten seconds later is dropped where it is. A command a turn
   left running in the background is stopped with it.
-- `backlog` **Pictures and plans don't reach the editor.** An image pasted in the
-  editor's prompt is left out (`promptCapabilities.image` is false), and
-  Taurus's pinned plan isn't sent as an ACP `plan` update. Both are mappings
-  nobody has written yet.
+- `unverified` **Pasted images and the plan haven't been tried in a real editor.**
+  `taurus acp` accepts ACP image blocks and sends each accepted `update_plan`
+  list as a `plan` update, tested against a scripted editor only. It needs a
+  run in Zed with a vision model: paste a screenshot, and watch the plan view
+  fill and clear across two turns.
 - `limit` **Taurus doesn't host other agents.** It's an ACP agent, not an ACP client,
   so it can't run Claude Code, Codex or Goose inside its own window with its
   own undo record. That's the other half of the protocol, and the larger one.

@@ -191,6 +191,15 @@ It's the same agent as the app and the CLI, on the same host:
   is Taurus's own "always allow here", kept in the workspace's
   `permissions.json`, and it's offered only where Taurus would offer it, so
   not in a workspace you haven't trusted.
+- **You can paste a picture.** An image in the editor's prompt goes to the
+  model ahead of your words, checked first as it is in the app: if the model
+  can't read images, or the file isn't the image it says it is, the editor's
+  panel says so and nothing is sent.
+- **The plan shows up in the editor.** Each time the model writes or updates
+  its checklist, the editor gets the whole list, with each step pending, in
+  progress or done. A finished plan is cleared when your next message starts,
+  as the app's pinned panel does. You can't edit it from the editor; that's
+  the app's panel only.
 - **Every conversation is a Taurus conversation.** It has a transcript and an
   undo record, so `taurus sessions` lists it, `taurus rewind` undoes it, and
   the app can open it.
