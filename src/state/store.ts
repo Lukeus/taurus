@@ -570,6 +570,12 @@ interface Store {
    */
   syncPermission: () => Promise<void>;
   /**
+   * Re-reads the skill and agent proposals still waiting. They are raised once,
+   * as an event, so one raised during a reload or before the listener existed
+   * would otherwise never be seen, and its backend entry never answered.
+   */
+  syncProposals: () => Promise<void>;
+  /**
    * Releases the tool call parked behind a question card. One answer per
    * question, in order; an empty one is a skip, which every question allows.
    *
@@ -717,6 +723,19 @@ async function release(session: CreatedSession | null, replacement?: string) {
 let initialized = false;
 
 /**
+ * The unsubscribe of every app-lifetime listener `init` registers, so a hot
+ * reload of this module can take them down. Dropped, each reload of the store
+ * in development left the old set wired to a dead store, and Tauri keeps a
+ * listener's id for the webview's lifetime, so every later event was handed to
+ * each of them.
+ */
+const listeners: Array<Promise<() => void>> = [];
+function kept<T extends () => void>(listening: Promise<T>): Promise<T> {
+  listeners.push(listening);
+  return listening;
+}
+
+/**
  * Which request to change conversation is the latest. Two clicks are two round
  * trips, and the one that answers last isn't always the one asked last: a long
  * transcript clicked first would land over the short one clicked after it.
@@ -761,9 +780,26 @@ function turnStream(
    * a turn attached to partway through would start reading mid-sentence.
    */
   speak = false,
+  /**
+   * Whether this view is catching up on a turn already running. See
+   * `withoutRecordedProse`.
+   */
+  catchingUp = false,
 ) {
-  const stream = batchEvents((events) => {
+  let prose: "unknown" | "recorded" | "live" = catchingUp ? "unknown" : "live";
+  let roundOpened = false;
+  const stream = batchEvents((batch) => {
     if (watching !== stream || get().session?.id !== sessionId) return;
+    let events = batch;
+    if (prose !== "live") {
+      if (prose === "unknown") prose = recordedRound(get().entries) ? "recorded" : "live";
+      if (prose === "recorded") {
+        const caught = withoutRecordedProse(events, roundOpened);
+        events = caught.events;
+        roundOpened = caught.opened;
+        if (caught.done) prose = "live";
+      }
+    }
     // Checked per batch rather than once, so switching it off mid-reply
     // stops feeding the rest. What's already queued is the Stop button's.
     if (speak && get().status?.settings.speech?.read_aloud) speech.hear(events);
@@ -808,6 +844,52 @@ function turnStream(
   });
   watching = stream;
   return stream;
+}
+
+/**
+ * Whether the transcript just read already holds the round in progress.
+ *
+ * A round's calls are written down before they run, with the prose and
+ * reasoning that came before them, and a card read from disk has no start time.
+ * A running one of those means the replay's text for this round is already on
+ * screen.
+ */
+function recordedRound(entries: Entry[]): boolean {
+  return entries.some(
+    (e) => e.kind === "tool" && e.status === "running" && e.startedAt === undefined,
+  );
+}
+
+/**
+ * The replay of a round the transcript already holds, less its prose.
+ *
+ * Its text and reasoning are what the transcript drew; folded again they open a
+ * second bubble after the round's cards, saying the same thing. Everything up
+ * to the round's first call or the next round is dropped as prose; `done` once
+ * either arrives, after which nothing more is the transcript's.
+ *
+ * The replay opens with the round's own `iteration_started` — publishing one is
+ * what resets it — so that one is kept and is not the cut. `opened` carries
+ * whether it has gone by, for a replay split across batches.
+ */
+export function withoutRecordedProse(
+  events: UiEvent[],
+  opened = false,
+): { events: UiEvent[]; done: boolean; opened: boolean } {
+  let at = -1;
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (e.type === "tool_call_started" || (e.type === "iteration_started" && opened)) {
+      at = i;
+      break;
+    }
+    opened = true;
+  }
+  const head = at < 0 ? events : events.slice(0, at);
+  const kept = head.filter((e) => e.type !== "text_delta" && e.type !== "thinking_delta");
+  return at < 0
+    ? { events: kept, done: false, opened }
+    : { events: [...kept, ...events.slice(at)], done: true, opened };
 }
 
 /**
@@ -927,33 +1009,50 @@ export const useStore = create<Store>((set, get) => ({
     // raised before this listener existed, which is why that waits for it.
     void api
       .onPermissionRequest((permission) => set((s) => (s.permission ? {} : { permission })))
-      .then(() => get().syncPermission());
-    api.onSkillProposal((proposal) =>
-      set((s) => ({ proposals: [...s.proposals, proposal] })),
-    );
-    api.onAgentProposal((proposal) =>
-      set((s) => ({ agentProposals: [...s.agentProposals, proposal] })),
-    );
+      .then((off) => {
+        listeners.push(Promise.resolve(off));
+        return get().syncPermission();
+      });
+    // By id, so one that arrives both as the event and in the list below
+    // shows once.
+    void Promise.all([
+      kept(api.onSkillProposal((proposal) =>
+        set((s) =>
+          s.proposals.some((p) => p.id === proposal.id)
+            ? {}
+            : { proposals: [...s.proposals, proposal] },
+        ),
+      )),
+      kept(api.onAgentProposal((proposal) =>
+        set((s) =>
+          s.agentProposals.some((p) => p.id === proposal.id)
+            ? {}
+            : { agentProposals: [...s.agentProposals, proposal] },
+        ),
+      )),
+    ]).then(() => get().syncProposals());
 
     // The status above is the only one that is asked for. Every later change to
     // it is pushed — a reload, a workspace switch, a settings write, a turn
     // that left a note behind — so the rail's counts stop being as old as
     // whatever the user last happened to click.
-    api.onStatus((status) => set((s) => ({ status: settle(s.status, status) })));
-    void speech.listenForSpeech();
+    void kept(api.onStatus((status) => set((s) => ({ status: settle(s.status, status) }))));
+    void kept(speech.listenForSpeech());
 
     // One conversation at a time, merged into the list already held. This is
     // what puts a new conversation in the rail the moment its first question
     // reaches disk, rather than when the turn answering it is over.
-    api.onSession((session) =>
-      set((s) => ({ sessions: mergeSession(s.sessions, session, s.status) })),
+    void kept(
+      api.onSession((session) =>
+        set((s) => ({ sessions: mergeSession(s.sessions, session, s.status) })),
+      ),
     );
 
     // Whether a conversation is mid-turn, from the one place that knows it.
     // This is what ends a turn on screen that this window did not start — one
     // it attached to after a reload, or after looking at something else — and
     // what keeps the composer from offering to send into a turn still running.
-    api.onTurn(({ session, turn }) => {
+    void kept(api.onTurn(({ session, turn }) => {
       // The end of a turn overtakes the last of what it said, which is still
       // waiting out its frame in the batch. Closed first, that tail opened a
       // bubble of its own, cutting the answer's last sentence in two on screen
@@ -974,7 +1073,7 @@ export const useStore = create<Store>((set, get) => ({
       // Stop withdraws what the turn was waiting on, and no call is there to take
       // the dialog down in a window that only attached to it.
       if (!turn) void get().syncPermission();
-    });
+    }));
 
     // What was already running when this window opened. Everything after it is
     // the push above; this is the one read.
@@ -986,8 +1085,10 @@ export const useStore = create<Store>((set, get) => ({
     // The turn's own stream reports files as it changes them; this is the one
     // thing that takes them back off the list. Scoped to the conversation on
     // screen, because a rewind can be run against one that is not.
-    api.onChanged(({ session, files }) =>
-      set((s) => (s.session?.id === session ? { changed: files } : {})),
+    void kept(
+      api.onChanged(({ session, files }) =>
+        set((s) => (s.session?.id === session ? { changed: files } : {})),
+      ),
     );
 
     await get().adoptWorkspace(listing);
@@ -1071,8 +1172,6 @@ export const useStore = create<Store>((set, get) => ({
       agents: NO_AGENTS,
       delegates: [],
       error: null,
-      proposals: [],
-      agentProposals: [],
     });
     // Nothing to re-read. A new conversation has changed no files, and it is
     // not in the list until its first question reaches disk — which the list
@@ -1164,8 +1263,6 @@ export const useStore = create<Store>((set, get) => ({
         agents: NO_AGENTS,
         delegates,
         error: null,
-        proposals: [],
-        agentProposals: [],
       });
       // Its changed files, and not the list it was opened from.
       void get().refreshChanged();
@@ -1185,7 +1282,7 @@ export const useStore = create<Store>((set, get) => ({
     // Registered before the call, because the catch-up is sent during it: the
     // events of the round in progress arrive on this channel before the answer
     // saying there was one.
-    const stream = turnStream(sessionId, get, set);
+    const stream = turnStream(sessionId, get, set, false, true);
     let attached;
     try {
       attached = await api.attachSession(sessionId, stream.push);
@@ -1259,8 +1356,6 @@ export const useStore = create<Store>((set, get) => ({
       context: null,
       agents: NO_AGENTS,
       delegates: [],
-      proposals: [],
-      agentProposals: [],
     });
     try {
       await get().startSession(open.provider_id, open.model);
@@ -1739,6 +1834,33 @@ export const useStore = create<Store>((set, get) => ({
       // sign that anything had gone wrong.
       set({ permission, error: String(e) });
     }
+  },
+
+  syncProposals: async () => {
+    let skills: SkillProposal[];
+    let agents: AgentProposal[];
+    try {
+      const [listed, listedAgents] = await Promise.all([
+        api.listProposals(),
+        api.listAgentProposals(),
+      ]);
+      skills = listed ?? [];
+      agents = listedAgents ?? [];
+    } catch (e) {
+      console.warn("could not read which proposals are waiting", e);
+      return;
+    }
+    // Merged with what arrived while this was being read, by id.
+    set((s) => ({
+      proposals: [
+        ...s.proposals,
+        ...skills.filter((p) => !s.proposals.some((have) => have.id === p.id)),
+      ],
+      agentProposals: [
+        ...s.agentProposals,
+        ...agents.filter((p) => !s.agentProposals.some((have) => have.id === p.id)),
+      ],
+    }));
   },
 
   syncPermission: async () => {
@@ -3541,4 +3663,14 @@ function appendAssistant(
     ...entries,
     update({ kind: "assistant", id: nextId(), text: "", thinking: "", open: true }),
   ];
+}
+
+// A hot reload of this module starts a new store; the old one's listeners go
+// with the old module. See `listeners`.
+// Typed here rather than by pulling in all of `vite/client` for one field.
+const hot = (import.meta as ImportMeta & { hot?: { dispose(done: () => void): void } }).hot;
+if (hot) {
+  hot.dispose(() => {
+    for (const listening of listeners.splice(0)) void listening.then((off) => off());
+  });
 }

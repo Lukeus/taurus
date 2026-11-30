@@ -337,10 +337,19 @@ mod tests {
             ("EVENT_SESSION", EVENT_SESSION),
             ("EVENT_TURN", EVENT_TURN),
             ("EVENT_CHANGED", EVENT_CHANGED),
+            ("EVENT_SPEECH", crate::commands::EVENT_SPEECH),
+            ("EVENT_PREVIEW_LOOK", crate::preview::EVENT_PREVIEW_LOOK),
         ] {
             let line = format!("export const {name} = \"{value}\";");
             assert!(api.contains(&line), "src/lib/api.ts has no `{line}`");
         }
+        // The menu's is listened for where its commands are.
+        let commands = include_str!("../../src/lib/commands.ts");
+        let listened = format!("listen<string>(\"{}\"", crate::menu::EVENT);
+        assert!(
+            commands.contains(&listened),
+            "src/lib/commands.ts has no `{listened}`"
+        );
     }
 
     use super::*;
