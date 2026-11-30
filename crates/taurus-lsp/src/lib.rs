@@ -266,6 +266,9 @@ pub struct Lsp {
     /// Servers whose failure the model has already been told about, so it's
     /// told once and not on every edit.
     reported: Mutex<HashSet<String>>,
+    /// Servers looked for on the PATH and not found, and when. See
+    /// [`Lsp::installed`].
+    missing: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 impl Lsp {
@@ -278,6 +281,7 @@ impl Lsp {
             budget,
             slots: Mutex::default(),
             reported: Mutex::default(),
+            missing: Mutex::default(),
         }
     }
 
@@ -292,7 +296,10 @@ impl Lsp {
     /// The slot for `spec`, starting its server the first time it's asked
     /// for.
     fn slot(&self, spec: &ServerSpec) -> watch::Receiver<Slot> {
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = slots.get(&spec.name) {
             return slot.clone();
         }
@@ -320,6 +327,42 @@ impl Lsp {
         rx
     }
 
+    /// Whether `spec`'s program is there to start.
+    ///
+    /// Asked on every read and write of a file a server covers, and answered
+    /// by a stat of every PATH entry. So a server already started or starting
+    /// is taken as there, and one found missing is not looked for again for a
+    /// minute: long enough to spare a session of edits to C files on a machine
+    /// without clangd, short enough to notice one installed meanwhile.
+    fn installed(&self, spec: &ServerSpec) -> bool {
+        const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+        if self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&spec.name)
+        {
+            return true;
+        }
+        let mut missing = self
+            .missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if missing
+            .get(&spec.name)
+            .is_some_and(|at| at.elapsed() < RECHECK)
+        {
+            return false;
+        }
+        let found = command_for(spec).is_some();
+        if found {
+            missing.remove(&spec.name);
+        } else {
+            missing.insert(spec.name.clone(), std::time::Instant::now());
+        }
+        found
+    }
+
     /// Starts the server for `path` if there is one, without waiting. Called
     /// when a file is read, so the server is up by the time it's edited.
     pub fn warm(&self, path: &Path) {
@@ -327,7 +370,7 @@ impl Lsp {
             return;
         }
         if let Some((spec, _)) = self.spec_for(path) {
-            if command_for(spec).is_some() {
+            if self.installed(spec) {
                 self.slot(spec);
             }
         }
@@ -345,7 +388,7 @@ impl Lsp {
         let server = spec.name.clone();
         // A built-in that isn't installed is nobody's problem: not every
         // machine has clangd, and saying so on every C edit would be noise.
-        if command_for(spec).is_none() {
+        if !self.installed(spec) {
             return Outcome::NotCovered;
         }
         // Set before anything waits, starting the server and any check
@@ -388,7 +431,12 @@ impl Lsp {
     /// [`Outcome::Unavailable`] the first time for a server, and
     /// [`Outcome::NotCovered`] after that.
     fn unavailable(&self, server: String, reason: String) -> Outcome {
-        if self.reported.lock().unwrap().insert(server.clone()) {
+        if self
+            .reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(server.clone())
+        {
             Outcome::Unavailable { server, reason }
         } else {
             Outcome::NotCovered
@@ -397,7 +445,12 @@ impl Lsp {
 
     /// Ends every server this started.
     pub async fn shutdown(&self) {
-        let slots: Vec<_> = self.slots.lock().unwrap().drain().collect();
+        let slots: Vec<_> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .collect();
         for (_, slot) in slots {
             let state = slot.borrow().clone();
             if let Slot::Ready(server) = state {

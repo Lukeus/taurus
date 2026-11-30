@@ -278,20 +278,29 @@ impl Sweep {
     /// are read the moment it exits and can only be written down at the next
     /// tool call. Read then instead, they would take in whatever else changed
     /// in between and record it with this command's pre-image.
-    pub async fn diff(self, root: &Path) -> Diffed {
-        if let Some(reason) = self.abandoned {
+    pub async fn diff(mut self, root: &Path) -> Diffed {
+        if let Some(reason) = self.abandoned.take() {
             return Diffed::abandoned(reason);
         }
-
-        let scan = {
-            let root = root.to_path_buf();
-            let cache = self.cache.clone();
-            tokio::task::spawn_blocking(move || {
-                (current(&root, cache.as_deref()), git_state(&root))
-            })
+        // The walk and the comparison both off the runtime. The comparison is
+        // up to 50,000 lookups and a stat for every file the walk no longer
+        // sees, after every command, and it ran on the worker carrying the
+        // stream.
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || self.diff_now(&root))
             .await
-        };
-        let Ok((Some(now), git_now)) = scan else {
+            .unwrap_or_else(|e| {
+                Diffed::abandoned(format!(
+                    "Comparing the workspace after this command failed ({e}), so whatever it \
+                     changed was not recorded and cannot be undone."
+                ))
+            })
+    }
+
+    /// [`Sweep::diff`]'s work, on a blocking thread.
+    fn diff_now(self, root: &Path) -> Diffed {
+        let scan = (current(root, self.cache.as_deref()), git_state(root));
+        let (Some(now), git_now) = scan else {
             return Diffed::abandoned(
                 "The workspace could not be read after this command, so whatever it changed was \
                  not recorded and cannot be undone."

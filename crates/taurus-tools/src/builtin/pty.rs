@@ -270,20 +270,36 @@ pub fn sideload_status() -> Result<(), String> {
 /// The receiver resolves as soon as the process is spawned, so by the time
 /// there is anything to time out there is something to kill. A closed channel
 /// means the command never started, and there is nothing to do.
-async fn stop(
-    killer: tokio::sync::oneshot::Receiver<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
-) {
-    if let Ok(mut killer) = killer.await {
+///
+/// The whole session, not only its leader. A child under a pty leads a session
+/// and a process group of its own, and what it starts (`npm test`'s node, a
+/// test runner's workers) is in that group. Killing the leader alone left them
+/// running, and any of them still holding the terminal kept the read on the
+/// blocking pool waiting, which also kept the runtime from shutting down.
+async fn stop(killer: tokio::sync::oneshot::Receiver<Killer>) {
+    if let Ok((mut killer, leader)) = killer.await {
         let _ = killer.kill();
+        if let Some(group) = leader {
+            if let Err(error) = taurus_process::end_group_now(group) {
+                tracing::debug!(%error, "ending a terminal command's process group");
+            }
+        }
     }
 }
+
+/// What stops a pty child: its own killer, and the process id that leads its
+/// group, where the platform has one to end.
+type Killer = (
+    Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    Option<u32>,
+);
 
 /// The whole synchronous lifecycle, on a blocking thread.
 fn pump(
     builder: CommandBuilder,
     stdin: Option<String>,
     tx: mpsc::Sender<String>,
-    killer_tx: tokio::sync::oneshot::Sender<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    killer_tx: tokio::sync::oneshot::Sender<Killer>,
     printed: Arc<Mutex<Option<Capture>>>,
 ) -> Result<PtyOutput, PtyError> {
     // The one failure that means "this machine cannot do ptys" rather than
@@ -305,7 +321,10 @@ fn pump(
         .map_err(|e| ToolError::Failed(format!("cannot start command: {e}")))?;
 
     // Before anything that can block, so a timeout always has a way to end it.
-    let _ = killer_tx.send(child.clone_killer());
+    // A session leader's pid is its group's id. Windows has no group to end
+    // here, and its killer already ends the console's processes.
+    let leader = if cfg!(unix) { child.process_id() } else { None };
+    let _ = killer_tx.send((child.clone_killer(), leader));
 
     let mut reader = pair
         .master

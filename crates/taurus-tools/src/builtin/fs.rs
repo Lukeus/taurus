@@ -540,12 +540,20 @@ impl Tool for WriteFile {
         let head = on_disk
             .as_deref()
             .map_or(&[][..], |b| &b[..b.len().min(CRLF_SNIFF_BYTES as usize)]);
-        let content: Cow<str> = if crlf_in(head) {
-            Cow::Owned(to_crlf(content))
+        let content: String = if crlf_in(head) {
+            to_crlf(content)
         } else {
-            Cow::Borrowed(content)
+            content.to_string()
         };
-        crate::diff::against_read(workspace, &resolved, on_disk, &content)
+        // Off the runtime: a diff of a large file is CPU for as long as it
+        // takes, and this is beside the stream it interrupts.
+        let workspace = workspace.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::diff::against_read(&workspace, &resolved, on_disk, &content)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn execute(&self, input: serde_json::Value, ctx: &ToolContext) -> ToolResult {
@@ -630,12 +638,16 @@ impl Tool for EditFile {
         // Read without holding the runtime: this runs inside the permission
         // prompt, beside the stream it is interrupting.
         let original = tokio::fs::read_to_string(&path).await.ok()?;
-        let (updated, _) = apply_edit(&original, &input).ok()?;
-        Some(crate::diff::between(
-            crate::path_guard::display(workspace, &path),
-            &original,
-            &updated,
-        ))
+        let display = crate::path_guard::display(workspace, &path);
+        // The edit and the diff both off the runtime, for the reason
+        // `write_file`'s is.
+        tokio::task::spawn_blocking(move || {
+            let (updated, _) = apply_edit(&original, &input).ok()?;
+            Some(crate::diff::between(display, &original, &updated))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn execute(&self, input: serde_json::Value, ctx: &ToolContext) -> ToolResult {

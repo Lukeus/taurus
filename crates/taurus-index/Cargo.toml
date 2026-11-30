@@ -14,7 +14,8 @@ base64.workspace = true
 futures.workspace = true
 ignore.workspace = true
 schemars.workspace = true
-serde.workspace = true
+# `rc`, for an entry's vector held as an `Arc<str>`. See `Entry::vector`.
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

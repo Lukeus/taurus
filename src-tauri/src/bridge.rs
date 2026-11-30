@@ -310,14 +310,20 @@ impl TurnRecorder for UiSessionLog {
         }
     }
 
-    // One line each, so on the runtime: `record` moves its writes off it
-    // because a round is many lines, which these aren't.
+    // Off the runtime like `record`. One line each, but each is an open, a
+    // blocking file lock (which waits out the CLI writing the same
+    // transcript), a check of the tail and a write; and a turn's end also
+    // waits for the disk. The runtime they would block is the stream's.
     async fn turn_started(&self, id: &str, continues: bool) {
-        self.log.lock().await.start_turn(id, continues);
+        let mut log = self.log.clone().lock_owned().await;
+        let id = id.to_string();
+        let _ = tokio::task::spawn_blocking(move || log.start_turn(&id, continues)).await;
     }
 
     async fn turn_ended(&self, id: &str, outcome: &str) {
-        self.log.lock().await.end_turn(id, outcome);
+        let mut log = self.log.clone().lock_owned().await;
+        let (id, outcome) = (id.to_string(), outcome.to_string());
+        let _ = tokio::task::spawn_blocking(move || log.end_turn(&id, &outcome)).await;
     }
 }
 

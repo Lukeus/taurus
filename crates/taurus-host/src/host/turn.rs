@@ -257,7 +257,15 @@ impl Host {
         let instructions_section = instructions::section(&self.instructions.read().await);
         let person_section = self.profile.read().await.prompt_section();
         // This conversation's own notes are left out — see `memory::section`.
-        let memory_section = memory::section(&memory::load(&workspace), turn.session_id);
+        // Read off the runtime: a file read and a parse per turn, and the
+        // notes file can be locked by the CLI writing to it.
+        let notes = {
+            let workspace = workspace.clone();
+            tokio::task::spawn_blocking(move || memory::load(&workspace))
+                .await
+                .unwrap_or_default()
+        };
+        let memory_section = memory::section(&notes, turn.session_id);
         let synthesis = self.settings.read().await.skill_synthesis_enabled;
         let agent_synthesis = self.settings.read().await.agent_synthesis_enabled;
 
@@ -655,6 +663,9 @@ impl Host {
     /// the OS tidies up a child that outlived the call that spawned it.
     pub fn stop_background(&self) {
         self.jobs.stop_all();
+        // Synchronously, like the jobs: nothing async is sure to run after
+        // the window has gone.
+        self.mcp.end_all_now();
         // Asked to exit where there's a runtime to ask from. Either way the
         // handles go, which ends each server's own process, and a server
         // also exits by itself when this process does: it was told this
