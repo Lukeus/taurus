@@ -1283,6 +1283,13 @@ impl Tool for McpTool {
         Effect::Execute
     }
 
+    /// Nothing in the system prompt says when to reach for a server's tools,
+    /// and a server can bring dozens of them. Offered by name until needed,
+    /// when they would crowd the window.
+    fn deferrable(&self) -> bool {
+        true
+    }
+
     fn preview(&self, input: &serde_json::Value) -> String {
         format!(
             "{} via {} {}",

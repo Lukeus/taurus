@@ -1409,6 +1409,150 @@ async fn allowed_tools_restricts_what_the_model_is_offered() {
 }
 
 // ---------------------------------------------------------------------------
+// Deferred tools
+//
+// A tool that says it can wait — every MCP server's — is offered by name in
+// `load_tools` until the model asks for it, when the waiting tools would
+// crowd the window. See `taurus_core::deferred`.
+
+/// A tool from somewhere the system prompt says nothing about, with a schema
+/// the size of a real MCP server's.
+struct Remote(&'static str);
+
+#[async_trait::async_trait]
+impl taurus_tools::Tool for Remote {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        "Search the web for pages about a query. Returns titles, links and snippets."
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        let mut properties = serde_json::Map::new();
+        for n in 0..30 {
+            properties.insert(
+                format!("option_{n}"),
+                serde_json::json!({ "type": "string", "description": "x".repeat(240) }),
+            );
+        }
+        serde_json::json!({ "type": "object", "properties": properties })
+    }
+    fn effect(&self) -> taurus_tools::Effect {
+        taurus_tools::Effect::Execute
+    }
+    fn deferrable(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _: serde_json::Value, _: &ToolContext) -> taurus_tools::ToolResult {
+        Ok("three results".into())
+    }
+}
+
+fn with_remote(turns: Vec<ScriptedTurn>, context_length: u32) -> Harness {
+    let mut registry = ToolRegistry::with_builtins();
+    registry.register(Arc::new(Remote("mcp__web__search")));
+    harness_using(
+        FakeProvider::with_context_length(turns, context_length),
+        Box::new(AllowAll),
+        AgentConfig::default(),
+        registry,
+    )
+}
+
+fn offered(request: &taurus_provider::ChatRequest) -> Vec<&str> {
+    request.tools.iter().map(|t| t.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_tool_that_would_crowd_a_small_window_waits_to_be_loaded() {
+    let h = with_remote(
+        vec![
+            ScriptedTurn::tool_call(
+                "l1",
+                taurus_core::LOAD_TOOLS,
+                serde_json::json!({ "names": ["mcp__web__search"] }),
+            ),
+            ScriptedTurn::tool_call("s1", "mcp__web__search", serde_json::json!({})),
+            ScriptedTurn::text("Found three."),
+        ],
+        16_000,
+    );
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "search for it").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+
+    let requests = h.provider.requests().await;
+    assert_eq!(requests.len(), 3);
+    let first = offered(&requests[0]);
+    assert!(first.contains(&taurus_core::LOAD_TOOLS), "{first:?}");
+    assert!(!first.contains(&"mcp__web__search"), "{first:?}");
+    let listed = &requests[0]
+        .tools
+        .iter()
+        .find(|t| t.name == taurus_core::LOAD_TOOLS)
+        .unwrap()
+        .description;
+    assert!(
+        listed.contains("- mcp__web__search: Search the web"),
+        "{listed}"
+    );
+    // Loaded from the next step on, and kept.
+    assert!(offered(&requests[1]).contains(&"mcp__web__search"));
+    assert!(offered(&requests[2]).contains(&"mcp__web__search"));
+
+    // And a later turn in the same conversation still has it.
+    let next = with_remote(vec![ScriptedTurn::text("ok")], 16_000);
+    let _ = run(&next, &mut session, "again").await;
+    assert!(offered(&next.provider.last_request().await.unwrap()).contains(&"mcp__web__search"));
+}
+
+#[tokio::test]
+async fn a_tool_called_without_loading_it_runs_and_is_loaded() {
+    let h = with_remote(
+        vec![
+            ScriptedTurn::tool_call("s1", "mcp__web__search", serde_json::json!({})),
+            ScriptedTurn::text("Found three."),
+        ],
+        16_000,
+    );
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "search for it").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let answered = session.messages.iter().flat_map(|m| &m.content).any(|b| {
+        matches!(b, ContentBlock::ToolResult { content, is_error: false, .. }
+            if content.to_text().contains("three results"))
+    });
+    assert!(answered, "{:?}", session.messages);
+    let requests = h.provider.requests().await;
+    assert!(offered(&requests[1]).contains(&"mcp__web__search"));
+}
+
+#[tokio::test]
+async fn a_large_window_sends_every_tool_and_no_loader() {
+    let h = with_remote(vec![ScriptedTurn::text("ok")], 200_000);
+    let mut session = Session::new("fake");
+    let _ = run(&h, &mut session, "hi").await;
+    let request = h.provider.last_request().await.unwrap();
+    let names = offered(&request);
+    assert!(names.contains(&"mcp__web__search"), "{names:?}");
+    assert!(!names.contains(&taurus_core::LOAD_TOOLS), "{names:?}");
+}
+
+#[tokio::test]
+async fn nothing_waits_when_nothing_can() {
+    let h = harness_with(
+        vec![ScriptedTurn::text("ok")],
+        Box::new(AllowAll),
+        AgentConfig::default(),
+        8_000,
+    );
+    let mut session = Session::new("fake");
+    let _ = run(&h, &mut session, "hi").await;
+    let request = h.provider.last_request().await.unwrap();
+    assert!(!offered(&request).contains(&taurus_core::LOAD_TOOLS));
+}
+
+// ---------------------------------------------------------------------------
 // Transient failures
 //
 // `ProviderError::is_transient` classifies a 429 or a 5xx as worth another go.

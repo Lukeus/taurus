@@ -308,6 +308,11 @@ impl FakeProvider {
     pub async fn last_request(&self) -> Option<ChatRequest> {
         self.seen.lock().await.last().cloned()
     }
+
+    /// Every request served, oldest first.
+    pub async fn requests(&self) -> Vec<ChatRequest> {
+        self.seen.lock().await.clone()
+    }
 }
 
 #[async_trait]

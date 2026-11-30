@@ -824,6 +824,21 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether this tool's definition may be left out of requests until the
+    /// model asks for it.
+    ///
+    /// Every tool's schema is sent with every request, called or not. For the
+    /// tools the system prompt explains that is the point. For a tool nothing
+    /// in the prompt mentions — an MCP server's, chiefly, which can add
+    /// thousands of tokens a workspace may never use — a small window pays for
+    /// it on every step. A deferrable tool is offered by name and one line
+    /// until the model loads it. Whether that happens is the agent's decision,
+    /// by how much of the window these tools would take. See
+    /// `taurus_core::deferred`.
+    fn deferrable(&self) -> bool {
+        false
+    }
+
     /// What this call wants drawn in the transcript, instead of a row saying it
     /// happened.
     ///

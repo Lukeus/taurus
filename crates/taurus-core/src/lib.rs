@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod apply;
 pub mod compare;
+pub mod deferred;
 pub mod event;
 pub mod finish;
 pub mod propose;
@@ -19,6 +20,7 @@ mod trail;
 pub use agent::{Agent, AgentConfig, AgentError, TurnOutcome, TurnRecorder, PLANNING_NOTE};
 pub use apply::{ApplyDelegate, APPLY_TOOL};
 pub use compare::{CompareDelegates, COMPARE_TOOL};
+pub use deferred::{DeferTools, LOAD_TOOLS};
 pub use event::UiEvent;
 pub use finish::FINISH_TOOL;
 pub use propose::{ProposeAgent, PROPOSE_AGENT_TOOL};

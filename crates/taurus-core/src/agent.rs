@@ -5,6 +5,7 @@
 //! about Ollama, Tauri, or React: it drives [`Provider`] and [`ToolRegistry`]
 //! and reports progress on a channel.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use taurus_tools::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn, Instrument};
 
+use crate::deferred::DeferTools;
 use crate::event::{truncate_for_ui, ResultImage, UiEvent};
 use crate::session::{split_for_compaction, Session, TrimRules};
 
@@ -206,6 +208,8 @@ pub struct AgentConfig {
     /// 200k costs a fifth of that. It also sizes what one tool answer may take
     /// (see [`OutputBudget`]), for the same reason.
     pub context_limit: Option<u32>,
+    /// When a tool that can wait to be loaded does. See [`crate::deferred`].
+    pub defer_tools: DeferTools,
 }
 
 /// Asked once per turn, when the model stops having changed files it never
@@ -366,6 +370,7 @@ impl Default for AgentConfig {
             capture: crate::telemetry::Capture::MetadataOnly,
             context_strategy: crate::relay::ContextStrategy::Compact,
             context_limit: None,
+            defer_tools: DeferTools::Auto,
         }
     }
 }
@@ -665,8 +670,12 @@ pub struct Agent {
     /// A `OnceLock` rather than a field set in [`Agent::new`] because it is
     /// worth nothing to an agent whose turns never fill a window, and
     /// answering it means rendering every tool schema to a string. See
-    /// [`Agent::request_overhead`].
-    overhead: std::sync::OnceLock<u32>,
+    /// [`Agent::request_overhead`]. The system prompt's, and each offered
+    /// tool's by name.
+    overhead: std::sync::OnceLock<(u32, BTreeMap<String, u32>)>,
+    /// The deferrable tools that wait to be loaded, decided once the window
+    /// is known. See [`Agent::settle_deferral`].
+    deferred: std::sync::OnceLock<BTreeSet<String>>,
     /// The conversation is planning: [`PLANNING_NOTE`] rides on every request,
     /// and the nudges about unverified writes and open steps give way to one
     /// about a missing plan. See [`Agent::with_planning`].
@@ -692,10 +701,18 @@ pub struct TurnOutcome {
 impl Agent {
     pub fn new(
         provider: Arc<dyn Provider>,
-        registry: ToolRegistry,
+        mut registry: ToolRegistry,
         tools: ToolContext,
         config: AgentConfig,
     ) -> Self {
+        // Registered whenever there is something it could load, and offered
+        // only once that is decided — see `Agent::settle_deferral`. Not for an
+        // agent given a fixed set: what it was given is what it needs.
+        if config.allowed_tools.is_empty() && config.defer_tools != DeferTools::Never {
+            if let Some(load) = crate::deferred::LoadTools::for_registry(&registry) {
+                registry.register(Arc::new(load));
+            }
+        }
         Self {
             provider,
             registry,
@@ -704,6 +721,7 @@ impl Agent {
             plan: None,
             recorder: None,
             overhead: std::sync::OnceLock::new(),
+            deferred: std::sync::OnceLock::new(),
             planning: false,
             cut_off: std::sync::Mutex::new(None),
             lost_usage: std::sync::Mutex::new(TokenUsage::default()),
@@ -1173,7 +1191,7 @@ impl Agent {
                     let counted = error.overflowing_tokens().unwrap_or(window).max(window);
                     let estimated = session
                         .calibrated(session.estimated_tokens())
-                        .saturating_add(self.request_overhead());
+                        .saturating_add(self.request_overhead(&session.messages));
                     let shrink = (estimated as f32 / counted as f32).clamp(0.05, 1.0);
                     summarizing = self
                         .compact_if_needed(
@@ -1200,7 +1218,7 @@ impl Agent {
             // Before the answer is pushed: what the provider counted is what
             // was sent, and the estimate it is paired with has to be of the
             // same messages. See `Session::record_request`.
-            session.record_request(usage.input_tokens, self.request_overhead());
+            session.record_request(usage.input_tokens, self.request_overhead(&session.messages));
             session.add_usage(self.provider.id(), &session.model.clone(), usage);
 
             let has_tools = assistant.has_tool_use();
@@ -1795,7 +1813,18 @@ impl Agent {
     /// itself, and [`Agent::request_overhead`], which prices it. A budget
     /// computed over a different set than the one being sent is a budget for
     /// a request nobody made.
-    fn request_tools(&self) -> Vec<ToolDef> {
+    ///
+    /// Less the deferred tools `messages` hasn't loaded. See
+    /// [`crate::deferred`].
+    fn request_tools(&self, messages: &[Message]) -> Vec<ToolDef> {
+        let withheld = self.withheld(messages);
+        let mut tools = self.offered_tools();
+        tools.retain(|def| !withheld.contains(&def.name));
+        tools
+    }
+
+    /// Every tool this agent may call, deferred or not.
+    fn offered_tools(&self) -> Vec<ToolDef> {
         if self.config.allowed_tools.is_empty() {
             self.registry.definitions()
         } else {
@@ -1810,7 +1839,10 @@ impl Agent {
     /// as it stands on iteration nine, including the step it marked done on
     /// iteration eight.
     fn build_request(&self, session: &Session, vision: bool, window: Option<u32>) -> ChatRequest {
-        let tools = self.request_tools();
+        if let Some(window) = window {
+            self.settle_deferral(window);
+        }
+        let tools = self.request_tools(&session.messages);
 
         let mut messages = if vision {
             session.messages.clone()
@@ -2072,7 +2104,7 @@ impl Agent {
     /// The tool this turn offers that ends it, if there is one. See
     /// [`taurus_tools::Tool::ends_turn`].
     fn ending_tool(&self) -> Option<String> {
-        self.request_tools()
+        self.offered_tools()
             .into_iter()
             .map(|def| def.name)
             .find(|name| self.registry.get(name).is_some_and(|t| t.ends_turn()))
@@ -2410,6 +2442,7 @@ impl Agent {
             return summarizing;
         };
         let window = self.working_window(caps.context_length);
+        self.settle_deferral(window);
         // `shrink` is below one only when a request that was estimated to fit
         // didn't: the budget is cut by how far out the estimate was.
         let budget = (window.saturating_sub(self.reply_reserve(window)) as f32 * shrink) as u32;
@@ -2419,7 +2452,7 @@ impl Agent {
         // was quietly paying for them. It cannot: what they cost is a fact
         // about how much configuration a workspace has, and the headroom is a
         // fraction of a window.
-        let overhead = self.request_overhead();
+        let overhead = self.request_overhead(&session.messages);
         let used = session
             .calibrated(session.estimated_tokens())
             .saturating_add(overhead);
@@ -2752,24 +2785,66 @@ impl Agent {
     /// a sub-agent is given a handful, and charging it for the whole registry
     /// would have it summarizing against a window it was never spending.
     ///
-    /// Memoized, because it is asked on every iteration and nothing it reads
-    /// changes within a turn — the system prompt is fixed at construction and
-    /// the registry is not edited while a turn runs — while `definitions()`
-    /// clones every schema to answer.
-    fn request_overhead(&self) -> u32 {
-        *self.overhead.get_or_init(|| {
+    /// And over the tools `messages` has loaded: a deferred tool costs nothing
+    /// until it is. See [`crate::deferred`].
+    ///
+    /// The prices are memoized, because they are asked on every iteration and
+    /// nothing they read changes within a turn — the system prompt is fixed at
+    /// construction and the registry is not edited while a turn runs — while
+    /// `definitions()` clones every schema to answer. Which of them are summed
+    /// is worked out per call, since a load changes that mid-turn.
+    fn request_overhead(&self, messages: &[Message]) -> u32 {
+        let (system, tools) = self.overhead.get_or_init(|| {
             let system = crate::session::estimate_tokens(&self.config.system_prompt);
-            let tools: u32 = self
-                .request_tools()
+            let tools = self
+                .offered_tools()
                 .iter()
-                .map(|tool| {
-                    crate::session::estimate_tokens(&tool.name)
-                        + crate::session::estimate_tokens(&tool.description)
-                        + crate::session::estimate_tokens(&tool.input_schema.to_string())
-                })
-                .sum();
-            system.saturating_add(tools)
-        })
+                .map(|def| (def.name.clone(), crate::deferred::definition_cost(def)))
+                .collect();
+            (system, tools)
+        });
+        let withheld = self.withheld(messages);
+        let tools: u32 = tools
+            .iter()
+            .filter(|(name, _)| !withheld.contains(*name))
+            .map(|(_, cost)| cost)
+            .sum();
+        system.saturating_add(tools)
+    }
+
+    /// Decides, once, which deferrable tools wait to be loaded. Called with
+    /// the window wherever one is first known, before anything is sent or
+    /// priced. An agent that never learns its window defers nothing.
+    fn settle_deferral(&self, window: u32) {
+        self.deferred.get_or_init(|| {
+            if self.registry.get(crate::deferred::LOAD_TOOLS).is_none() {
+                return BTreeSet::new();
+            }
+            let tools = crate::deferred::deferrable(&self.registry);
+            let cost: u32 = tools.values().sum();
+            if !self.config.defer_tools.defers(cost, window) {
+                return BTreeSet::new();
+            }
+            info!(
+                tools = tools.len(),
+                tokens = cost,
+                window,
+                "offering tools by name until they're loaded"
+            );
+            tools.into_keys().collect()
+        });
+    }
+
+    /// The tools left out of a request over `messages`: the deferred ones it
+    /// hasn't loaded, or `load_tools` itself when nothing is deferred.
+    fn withheld(&self, messages: &[Message]) -> BTreeSet<String> {
+        match self.deferred.get().filter(|d| !d.is_empty()) {
+            Some(deferred) => {
+                let loaded = crate::deferred::loaded(messages, deferred);
+                deferred.difference(&loaded).cloned().collect()
+            }
+            None => BTreeSet::from([crate::deferred::LOAD_TOOLS.to_string()]),
+        }
     }
 
     /// Whether a repeat of this tool asks the same question twice.
@@ -2814,7 +2889,7 @@ impl Agent {
         // request that overflowed it is already cut by how far the estimate
         // was out. Sized from the whole window instead, the notes were asked
         // over the history that had just failed to fit, and overflowed too.
-        let room = budget.saturating_sub(self.request_overhead());
+        let room = budget.saturating_sub(self.request_overhead(&session.messages));
         let asked_over = fits_to_summarize(session, &messages, room);
         let mut asked = TokenUsage::default();
         let notes = self
@@ -2956,7 +3031,7 @@ impl Agent {
                 model: model.to_string(),
                 system: Some(self.config.system_prompt.clone()).filter(|s| !s.trim().is_empty()),
                 messages: history,
-                tools: self.request_tools(),
+                tools: self.request_tools(&messages),
                 temperature: self.config.temperature,
                 response_schema: Some(schema.clone()),
                 volatile_tail,

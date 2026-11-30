@@ -1585,7 +1585,7 @@ run `cargo run -p taurus-host --example relay` from
 
 **Nothing is advertised that the prompt can't explain.** Every tool schema
 goes out on every iteration of every turn, not once per session, so it's the
-one part of the prompt that's pure overhead. Three things keep it down.
+one part of the prompt that's pure overhead. Four things keep it down.
 
 Schemas are slimmed on the way out: `$schema`, the Rust struct name
 `schemars` leaves in `title`, `"default": null`, and integer-width formats are
@@ -1611,6 +1611,31 @@ A disabled tool isn't registered at all, so skills and sub-agents can't reach
 it either. A tool hidden from the model but still callable would be a
 permission gap posing as a token saving. A name matching nothing is reported,
 because otherwise a typo looks exactly like a tool that's quietly still on.
+
+**MCP tools wait to be loaded when they'd crowd the window.** Nothing in the
+prompt says when to reach for a server's tools, and a few servers can bring
+more schema than the system prompt itself: four of them came to 23 tools and
+about 4,400 tokens on every request in one workspace. When the tools that can
+wait would take more than a tenth of the model's window, they're left out of
+the request, and one small tool, `load_tools`, lists each by name and one line
+in its place. The model calls `load_tools` with the names it needs, or just
+calls one of them, and from its next step that tool's whole definition goes
+out with every request for the rest of the conversation. On a 32k local model
+that took the fixed part of each request from about 10,500 tokens to about
+6,500. On a 200k hosted window the same tools are under a tenth, so nothing
+changes there.
+
+The tenth is a trade against the cache. Tools lead every request, so a load
+changes the start of every request after it, and a hosted backend's cached
+prefix is spent once per load. A large window comes out ahead sending
+everything; a small one comes out ahead by a long way deferring. What's been
+loaded is read from the conversation itself, so it holds across turns and
+restarts, and a history compacted past the load offers the tool by name again.
+
+`defer_tools` in `settings.json` picks the rule: `auto` (the default), `always`
+to defer on any window, or `never` to send every tool every time. A project's
+file can set it too. Only MCP tools wait. Built-in tools are explained by the
+prompt, and a sub-agent given a fixed set of tools gets all of them.
 
 You can also name eight tools a turn adds for itself, though `taurus tools`
 doesn't list them. Settings › Tools does, marked "per turn" because they
