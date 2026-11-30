@@ -484,6 +484,12 @@ plan, and you're asked for a reply. Answering keeps it planning; Enter stops.
 Without a terminal, or with `--json`, it plans and stops, and prints the
 `taurus run --resume` line that carries the plan out.
 
+In `taurus repl`, `/plan split the parser in two` plans that one request and
+asks the same question. Whatever the answer, the conversation goes back to
+doing afterwards, so your next message isn't planned too. A plan you stop, or
+one interrupted with Ctrl-C, is dropped rather than left for the model to
+pick up as unfinished work.
+
 **While planning, nothing that changes anything is offered.** The tools that
 write, run commands, or apply a delegate's work aren't refused, they're absent
 from the request. A small model offered `write_file` and refused it spends the

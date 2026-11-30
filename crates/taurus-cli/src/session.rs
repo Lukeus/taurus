@@ -210,17 +210,30 @@ pub async fn run_once(
     let (mut session, mut log, provider_id, model) = open_session(runtime, resume, args).await?;
     let provider = runtime.host.provider(&provider_id).await?;
 
-    if plan {
-        runtime.host.set_planning(&session.id, true).await;
-    }
-
-    let mut ok = {
+    // Asked only with somebody at a terminal to answer; see [`planned`].
+    let asking = runtime.interactive && format == Format::Human;
+    let ok = if plan {
+        planned(
+            runtime,
+            &provider_id,
+            provider,
+            &model,
+            &mut session,
+            &mut log,
+            task,
+            format,
+            quiet,
+            verbose,
+            asking,
+        )
+        .await?
+    } else {
         let cancel = CancellationToken::new();
         let _interrupts = install_interrupt_handler(cancel.clone());
         turn(
             runtime,
             &provider_id,
-            provider.clone(),
+            provider,
             &model,
             &mut session,
             &mut log,
@@ -233,10 +246,61 @@ pub async fn run_once(
         .await?
     };
 
+    handle_proposals(runtime).await;
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Plans `task`, then asks whether to carry the plan out, revising it for as
+/// long as the answer is feedback. Returns whether the last turn finished.
+///
+/// Shared by `run --plan` and the REPL's `/plan`, so the two ask the same
+/// question and take the same answers. Without `asking` the plan is the
+/// result: it's printed with the `--resume` line that carries it out.
+///
+/// The conversation is left planning unless the plan was approved. Whether
+/// that matters is the caller's business: `run` exits, and the REPL goes on.
+#[allow(clippy::too_many_arguments)]
+async fn planned(
+    runtime: &Runtime,
+    provider_id: &str,
+    provider: Arc<dyn taurus_provider::Provider>,
+    model: &str,
+    session: &mut Session,
+    log: &mut SessionLog,
+    task: &str,
+    format: Format,
+    quiet: bool,
+    verbose: bool,
+    asking: bool,
+) -> Result<bool, String> {
+    runtime.host.set_planning(&session.id, true).await;
+
+    let mut ok = {
+        let cancel = CancellationToken::new();
+        let _interrupts = install_interrupt_handler(cancel.clone());
+        turn(
+            runtime,
+            provider_id,
+            provider.clone(),
+            model,
+            session,
+            log,
+            task,
+            format,
+            quiet,
+            verbose,
+            cancel,
+        )
+        .await?
+    };
+
     // Asked only after a planning turn that finished. One that failed or was
     // interrupted has left a plan nobody should be asked to approve.
-    let asking = runtime.interactive && format == Format::Human;
-    while plan && ok {
+    while ok {
         let steps = runtime.host.plan_steps(&session.id).await;
         // No plan usually means a question: the planning nudge tells the model
         // to ask one rather than guess. With somebody here, they answer it and
@@ -258,11 +322,11 @@ pub async fn run_once(
             let _interrupts = install_interrupt_handler(cancel.clone());
             ok = turn(
                 runtime,
-                &provider_id,
+                provider_id,
                 provider.clone(),
-                &model,
-                &mut session,
-                &mut log,
+                model,
+                session,
+                log,
                 reply.trim(),
                 format,
                 quiet,
@@ -313,11 +377,11 @@ pub async fn run_once(
         let _interrupts = install_interrupt_handler(cancel.clone());
         ok = turn(
             runtime,
-            &provider_id,
+            provider_id,
             provider.clone(),
-            &model,
-            &mut session,
-            &mut log,
+            model,
+            session,
+            log,
             &next,
             format,
             quiet,
@@ -329,13 +393,7 @@ pub async fn run_once(
             break;
         }
     }
-
-    handle_proposals(runtime).await;
-    Ok(if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(ok)
 }
 
 /// What the person said to a plan.
@@ -399,7 +457,7 @@ pub async fn repl(
     if !capabilities.native_tools {
         eprintln!("  {model} has no built-in tool calling; using prompted tool calls.");
     }
-    eprintln!("  Ctrl-D to exit, Ctrl-C to interrupt a turn.\n");
+    eprintln!("  {PLAN_COMMAND} <request> to plan before doing. Ctrl-D to exit, Ctrl-C to interrupt a turn.\n");
 
     let ended = converse(
         runtime,
@@ -453,6 +511,26 @@ async fn converse(
         if matches!(task, "exit" | "quit" | ":q") {
             break;
         }
+        if let Some(request) = plan_request(task) {
+            if request.is_empty() {
+                eprintln!("  {PLAN_COMMAND} needs something to plan: {PLAN_COMMAND} split the parser in two\n");
+                continue;
+            }
+            plan_then_do(
+                runtime,
+                provider_id,
+                provider.clone(),
+                model,
+                session,
+                log,
+                request,
+                true,
+            )
+            .await?;
+            handle_proposals(runtime).await;
+            eprintln!();
+            continue;
+        }
 
         // A fresh token per turn so an interrupted turn does not kill the next.
         let cancel = CancellationToken::new();
@@ -478,6 +556,60 @@ async fn converse(
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Plans one request in the REPL, the way `run --plan` does.
+const PLAN_COMMAND: &str = "/plan";
+
+/// The request after a leading `/plan`, empty when there's none, or `None`
+/// when the line is something else.
+///
+/// Checked before skills and sub-agents are, the way `/continue` is, so a
+/// skill called `plan` can't be reached from the REPL by its name. A word
+/// that only starts with it, like `/planner`, is still theirs.
+fn plan_request(task: &str) -> Option<&str> {
+    let rest = task.strip_prefix(PLAN_COMMAND)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// A REPL's `/plan`: plans, asks, and leaves the conversation doing again
+/// whatever the answer was.
+///
+/// `run --plan` can leave a conversation planning because the process ends
+/// with it. A REPL goes on, and a `/plan` that was stopped or interrupted
+/// shouldn't make every later message plan too. Its plan is dropped as well:
+/// left on the board, a plan somebody said no to would be restated to the
+/// model each turn as unfinished work to get on with.
+#[allow(clippy::too_many_arguments)]
+async fn plan_then_do(
+    runtime: &Runtime,
+    provider_id: &str,
+    provider: Arc<dyn taurus_provider::Provider>,
+    model: &str,
+    session: &mut Session,
+    log: &mut SessionLog,
+    request: &str,
+    asking: bool,
+) -> Result<bool, String> {
+    let ok = planned(
+        runtime,
+        provider_id,
+        provider,
+        model,
+        session,
+        log,
+        request,
+        Format::Human,
+        false,
+        false,
+        asking,
+    )
+    .await?;
+    if runtime.host.is_planning(&session.id).await {
+        runtime.host.set_planning(&session.id, false).await;
+        runtime.host.forget_plan(&session.id).await;
+    }
+    Ok(ok)
 }
 
 /// One turn, streamed to the terminal. Returns whether it completed cleanly.
@@ -896,6 +1028,63 @@ mod tests {
         handle_proposals(&runtime).await;
 
         assert!(runtime.agent_proposals.proposals.lock().await.is_empty());
+    }
+
+    #[test]
+    fn plan_takes_the_rest_of_the_line_as_its_request() {
+        assert_eq!(
+            plan_request("/plan split the parser in two"),
+            Some("split the parser in two")
+        );
+        assert_eq!(plan_request("/plan   tidy up  "), Some("tidy up"));
+        // Said alone, it's still the command, and the REPL asks what to plan.
+        assert_eq!(plan_request("/plan"), Some(""));
+        // Someone else's command that happens to start the same way.
+        assert_eq!(plan_request("/planner go"), None);
+        assert_eq!(plan_request("plan this"), None);
+    }
+
+    #[tokio::test]
+    async fn a_plan_in_the_repl_leaves_the_conversation_doing_again() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let runtime = runtime(workspace.path());
+        let mut session = Session::new("scripted");
+        let mut log = SessionLog::disabled();
+        let provider = FakeProvider::new(vec![
+            taurus_core::testing::ScriptedTurn::tool_call(
+                "t1",
+                "update_plan",
+                serde_json::json!({ "steps": [
+                    { "text": "Read src/parser.rs", "state": "todo" },
+                    { "text": "Move the tokenizer out", "state": "todo" },
+                ] }),
+            ),
+            taurus_core::testing::ScriptedTurn::text("That's the plan."),
+        ]);
+
+        // Nobody asked, so the plan is written and goes unapproved, which is
+        // the same place a REPL is left in by an answer of no.
+        let ok = plan_then_do(
+            &runtime,
+            "fake",
+            provider,
+            "scripted",
+            &mut session,
+            &mut log,
+            "split the parser in two",
+            false,
+        )
+        .await;
+
+        assert_eq!(ok, Ok(true));
+        assert!(
+            !runtime.host.is_planning(&session.id).await,
+            "the next message would plan too"
+        );
+        assert!(
+            runtime.host.plan_steps(&session.id).await.is_empty(),
+            "a plan nobody approved would be restated as work to get on with"
+        );
     }
 
     #[tokio::test]

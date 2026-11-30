@@ -1099,9 +1099,8 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   isn't on disk yet when you save. And if the model rewrites the plan while
   you're editing, your edit isn't merged into the new list. You start again
   from the current one.
-- `backlog` **Planning isn't in the REPL, and ACP can't approve.** `taurus repl` has
-  no `/plan`. In an editor, Plan is a session mode, and the editor's picker
-  is the whole interface: there's no Approve, and no comments on steps, so
+- `backlog` **ACP can't approve a plan.** In an editor, Plan is a session mode,
+  and the editor's picker is the whole interface: there's no Approve, and no comments on steps, so
   approving is switching back to Default and asking for the work in the next
   prompt. Taurus doesn't announce a mode change of its own, because it never
   makes one. See [Plan first](working-with-it.md#plan-first).

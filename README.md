@@ -69,7 +69,7 @@ cargo install --path crates/taurus-cli
 taurus repl                                     # interactive
 taurus run "summarize the modules in src/"      # one-shot
 taurus run --json "count the rust files" | jq   # for scripts
-taurus run --plan "split the parser in two"     # plan first, approve, then do it
+taurus run --plan "split the parser in two"     # plan first, approve, then do it (/plan in the REPL)
 taurus acp                                      # inside Zed or a JetBrains IDE, over ACP
 taurus rewind --to last                         # undo what the last turn wrote
 taurus fork --at last                           # try it again, keeping the first try
