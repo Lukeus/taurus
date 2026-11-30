@@ -38,7 +38,7 @@ use taurus_tools::{
 };
 
 pub use catalog::{catalog, Catalog};
-pub use config::{load, parse, McpConfig, ServerConfig};
+pub use config::{load, parse, McpConfig, OAuthClient, ServerConfig};
 pub use draft::{DraftMcpServer, DRAFT_MCP_TOOL};
 pub use prompts::{McpPrompt, McpPromptArgument};
 
@@ -178,6 +178,7 @@ enum Resolved {
     Http {
         url: String,
         headers: BTreeMap<String, String>,
+        oauth: Option<OAuthClient>,
     },
 }
 
@@ -257,7 +258,12 @@ fn resolve(name: &str, server: &ServerConfig, fill: Fill<'_>) -> Result<Resolved
                 env: expanded_env,
             })
         }
-        ServerConfig::Http { url, headers, .. } => {
+        ServerConfig::Http {
+            url,
+            headers,
+            oauth,
+            ..
+        } => {
             let url = expand(url, &NOT_HERE).map_err(|e| format!("url: {e}"))?;
             // Checked against the host the request actually goes to, after
             // the URL's own variables are filled in.
@@ -274,9 +280,32 @@ fn resolve(name: &str, server: &ServerConfig, fill: Fill<'_>) -> Result<Resolved
                     expand(value, &secrets).map_err(|e| format!("header '{header}': {e}"))?,
                 );
             }
+            // The secret goes to the server's authorization server, which isn't
+            // known until sign-in discovers it. The server's own host is what a
+            // saved credential is checked against, as for a header: it's the
+            // server that names its authorization server.
+            let oauth = match oauth {
+                Some(client) => Some(OAuthClient {
+                    client_id: client
+                        .client_id
+                        .as_deref()
+                        .map(|id| expand(id, &NOT_HERE))
+                        .transpose()
+                        .map_err(|e| format!("oauth.clientId: {e}"))?,
+                    client_secret: client
+                        .client_secret
+                        .as_deref()
+                        .map(|secret| expand(secret, &secrets))
+                        .transpose()
+                        .map_err(|e| format!("oauth.clientSecret: {e}"))?,
+                    callback_port: client.callback_port,
+                }),
+                None => None,
+            };
             Ok(Resolved::Http {
                 url,
                 headers: expanded,
+                oauth,
             })
         }
         // Layer merging resolves toggles against the server they name, so
@@ -613,12 +642,32 @@ impl McpManager {
     ///
     /// Two halves, because the middle belongs to whoever can open a window.
     /// See [`oauth::SignIn`].
-    pub async fn begin_sign_in(&self, name: &str, url: &str) -> Result<oauth::SignIn, String> {
+    ///
+    /// Takes the whole entry rather than its URL, because its `oauth` block
+    /// decides which client signs in, and is resolved the way a connection
+    /// resolves it, so a `${secret:NAME}` in it is held to the same rule.
+    /// `layer` is the layer that wrote the entry; see [`McpConfig::layers`].
+    pub async fn begin_sign_in(
+        &self,
+        name: &str,
+        server: &ServerConfig,
+        layer: Scope,
+    ) -> Result<oauth::SignIn, String> {
         let vault = self
             .vault
             .clone()
             .ok_or_else(|| "no credential store on this system to keep a sign-in in".to_string())?;
-        oauth::SignIn::begin(url, name, None, vault).await
+        let fill = Fill::Start {
+            credentials: self.credentials.as_deref(),
+            layer,
+        };
+        let Resolved::Http { url, oauth, .. } = resolve(name, server, fill)? else {
+            return Err(format!(
+                "'{name}' talks over stdio, which takes its credentials from the \
+                 environment rather than from a browser."
+            ));
+        };
+        oauth::SignIn::begin(&url, name, None, vault, oauth.as_ref()).await
     }
 
     /// Forgets one server's credentials. Local only — see [`oauth::sign_out`].
@@ -960,7 +1009,11 @@ async fn handshake(
                     }
                 }
             }
-            Resolved::Http { url, headers } => {
+            Resolved::Http {
+                url,
+                headers,
+                oauth,
+            } => {
                 let config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .custom_headers(http_headers(&headers)?);
 
@@ -973,7 +1026,7 @@ async fn handshake(
                  * server that needs signing in fails, says so, and waits.
                  */
                 let manager = match vault.clone() {
-                    Some(vault) => oauth::manager_for(&url, name, vault).await?,
+                    Some(vault) => oauth::manager_for(&url, name, vault, oauth.as_ref()).await?,
                     None => None,
                 };
 
@@ -2067,6 +2120,7 @@ mod tests {
         let server = ServerConfig::Http {
             url: "https://example.com/mcp".into(),
             headers: raw.clone(),
+            oauth: None,
             disabled: false,
         };
         match resolve("remote", &server, STARTED)? {
@@ -2093,6 +2147,7 @@ mod tests {
         ServerConfig::Http {
             url: "https://mcp.example.com/mcp".into(),
             headers: BTreeMap::from([("Authorization".to_string(), header.to_string())]),
+            oauth: None,
             disabled: false,
         }
     }
@@ -2142,6 +2197,56 @@ mod tests {
     }
 
     #[test]
+    fn an_oauth_client_secret_is_filled_in_like_a_header() {
+        let recorded = Recorded::default();
+        let start = Fill::Start {
+            credentials: Some(&recorded),
+            layer: Scope::Global,
+        };
+        let server = ServerConfig::Http {
+            url: "https://mcp.example.com/mcp".into(),
+            headers: BTreeMap::new(),
+            oauth: Some(OAuthClient {
+                client_id: Some("abc123".into()),
+                client_secret: Some("${secret:tracker}".into()),
+                callback_port: Some(8080),
+            }),
+            disabled: false,
+        };
+
+        let Resolved::Http { oauth, .. } = resolve("remote", &server, start).unwrap() else {
+            panic!("an HTTP entry resolved to something else");
+        };
+        assert_eq!(
+            oauth,
+            Some(OAuthClient {
+                client_id: Some("abc123".into()),
+                client_secret: Some("tracker-value".into()),
+                callback_port: Some(8080),
+            })
+        );
+        assert_eq!(
+            *recorded.0.lock().unwrap(),
+            vec![(
+                "tracker".to_string(),
+                Scope::Global,
+                Some("mcp.example.com".to_string())
+            )]
+        );
+
+        // Compared as written, so a reload doesn't read the keychain, and a
+        // changed client id restarts the server.
+        let Resolved::Http { oauth, .. } = resolve("remote", &server, Fill::Compare).unwrap()
+        else {
+            panic!("an HTTP entry resolved to something else");
+        };
+        assert_eq!(
+            oauth.and_then(|o| o.client_secret).as_deref(),
+            Some("${secret:tracker}")
+        );
+    }
+
+    #[test]
     fn a_comparison_never_asks_for_a_saved_credential() {
         // Asking is a keychain read, and a reload compares every server on
         // every folder switch.
@@ -2175,6 +2280,7 @@ mod tests {
         let in_url = ServerConfig::Http {
             url: "https://mcp.example.com/?key=${secret:linear}".into(),
             headers: BTreeMap::new(),
+            oauth: None,
             disabled: false,
         };
         assert!(resolve("remote", &in_url, start)
@@ -2259,6 +2365,7 @@ mod tests {
                 // Reserved by RFC 2606, so this cannot accidentally resolve.
                 url: "http://mcp.invalid/mcp".into(),
                 headers: Default::default(),
+                oauth: None,
                 disabled: false,
             },
         );
@@ -2844,6 +2951,7 @@ mod tests {
             // Reserved by RFC 2606, so this cannot accidentally resolve.
             url: "http://mcp.invalid/mcp".into(),
             headers: Default::default(),
+            oauth: None,
             disabled: false,
         };
         assert!(probe("remote", &server, None, None, Scope::Global)

@@ -236,6 +236,7 @@ impl McpServerView {
                 url,
                 headers,
                 disabled,
+                ..
             } => Self {
                 name,
                 scope,
@@ -414,6 +415,11 @@ impl McpServerDraft {
             McpTransport::Http => ServerConfig::Http {
                 url: self.url.trim().to_string(),
                 headers: merge_secrets(&self.headers, stored_headers(existing)),
+                // The panel has no fields for it, so what the file says is kept.
+                oauth: match existing {
+                    Some(ServerConfig::Http { oauth, .. }) => oauth.clone(),
+                    _ => None,
+                },
                 disabled: self.disabled,
             },
         }
@@ -595,6 +601,40 @@ mod tests {
             panic!("a stdio draft must write a stdio server");
         };
         assert_eq!(env["TOKEN"], "${GITHUB_TOKEN}");
+    }
+
+    #[test]
+    fn saving_from_the_panel_keeps_the_entrys_oauth_client() {
+        // The form has no fields for it, so a save that rebuilt the entry
+        // from the form alone would drop it, and the next sign-in would
+        // register a client the server refuses.
+        let client = taurus_mcp::OAuthClient {
+            client_id: Some("abc123".into()),
+            client_secret: Some("${secret:tracker}".into()),
+            callback_port: Some(8080),
+        };
+        let existing = ServerConfig::Http {
+            url: "https://mcp.tracker.example/mcp".into(),
+            headers: BTreeMap::new(),
+            oauth: Some(client.clone()),
+            disabled: false,
+        };
+        let draft = McpServerDraft {
+            name: "tracker".into(),
+            scope: Scope::Global,
+            transport: McpTransport::Http,
+            command: String::new(),
+            args: vec![],
+            env: vec![],
+            url: "https://mcp.tracker.example/v2/mcp".into(),
+            headers: vec![],
+            disabled: false,
+        };
+
+        let ServerConfig::Http { oauth, .. } = draft.to_config(Some(&existing)) else {
+            panic!("an HTTP draft must write an HTTP server");
+        };
+        assert_eq!(oauth, Some(client));
     }
 
     #[test]

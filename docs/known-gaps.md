@@ -1290,9 +1290,24 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 
 ## MCP servers
 
-- `backlog` **An MCP server's own OAuth client isn't used.** Taurus registers its own
-  client when you sign in. A plugin server that names one in `oauth` and only
-  accepts it won't let Taurus sign in. The plugin says which servers name one.
+- `limit` **A plugin's OAuth client is signed in without a secret.** Taurus uses
+  the `clientId` and `callbackPort` a plugin's server names, as Claude Code
+  does. Claude Code keeps the client's secret in its own keychain rather than
+  in the plugin, so there's nothing in the plugin for Taurus to read. A server
+  whose client needs a secret is added to your own `mcp.json` with
+  `oauth.clientSecret`. See [Signing in](configuration.md#signing-in).
+- `backlog` **Claude Code's `authServerMetadataUrl` and `scopes` aren't read.**
+  Taurus finds the authorization server and scopes from the server itself. A
+  server that relies on being told either won't sign in. The plugin names any
+  server that sets them. Reading them means passing the metadata URL to
+  `AuthorizationManager::set_metadata` and the scopes to `begin`, in
+  `taurus_mcp::oauth`.
+- `unverified` **The fixed `localhost` callback has run only against a mock server.**
+  A client the entry names is sent back to `http://localhost:<port>/callback`,
+  which is what Claude Code registers, while Taurus listens on 127.0.0.1
+  only. A browser that resolves `localhost` to `::1` first should fall back.
+  The run it needs: a real plugin server with a fixed `callbackPort`, signed
+  in from Chrome, Safari and Firefox.
 - `limit` **The agent won't install an MCP server for you.** `draft_mcp_server` hands
   back an entry, and adding it is up to you, in the MCP panel or in the file.
   The command line is all a review could show, and it doesn't say what the
@@ -1350,10 +1365,9 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   specification prefers a Client ID Metadata Document instead, which is an
   HTTPS URL the authorization server fetches to learn about the client. A
   desktop application has nowhere to host one, so that route is closed until
-  Taurus has a published document to point at. A server that offers neither,
-  and expects a client id issued by hand through a developer console, can't
-  be signed in to. The panel says so instead of failing at the redirect. If
-  that server also issues a plain token, the HTTP form takes it.
+  Taurus has a published document to point at. A server that offers neither
+  takes a client id issued through its developer console as `oauth.clientId`
+  in `mcp.json`. If it also issues a plain token, the HTTP form takes it.
 - `limit` **Signing out is local.** It removes Taurus's copy of the tokens from the
   keychain. The grant itself lives at the authorization server. It stays
   there until you remove the application in that provider's own settings,

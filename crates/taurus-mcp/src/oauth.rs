@@ -39,7 +39,8 @@ use std::time::Duration;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
-    AuthError, AuthorizationCallback, AuthorizationManager, CredentialStore, StoredCredentials,
+    AuthError, AuthorizationCallback, AuthorizationManager, CredentialStore, OAuthClientConfig,
+    StoredCredentials,
 };
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::streamable_http_client::{
@@ -48,6 +49,8 @@ use rmcp::transport::streamable_http_client::{
 use taurus_tools::SecretVault;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+
+use crate::OAuthClient;
 
 /// How long the browser has to come back before the listener gives up.
 ///
@@ -65,6 +68,14 @@ const MAX_REQUEST_LINE: u64 = 16 * 1024;
 /// The field in a stored blob that says which server the tokens were issued
 /// for. Beside `rmcp`'s own fields, which ignore it.
 const RESOURCE_FIELD: &str = "taurus_resource";
+
+/// The field in a stored blob that says whose client the tokens were issued
+/// to: [`CONFIGURED`] for one the entry named, anything else for one Taurus
+/// registered. Tokens only refresh under the client they were issued to, so a
+/// sign-in made under one isn't handed to the other.
+const CLIENT_FIELD: &str = "taurus_client";
+const CONFIGURED: &str = "configured";
+const REGISTERED: &str = "registered";
 
 /// What Taurus calls itself when registering with an authorization server.
 ///
@@ -98,6 +109,9 @@ struct VaultStore {
     key: String,
     /// The server this store hands tokens to.
     resource: String,
+    /// Whether the client is one the entry named, rather than one Taurus
+    /// registered. Written into the blob; see [`CLIENT_FIELD`].
+    configured: bool,
 }
 
 /// What a stored blob says about the server it's for.
@@ -135,6 +149,33 @@ fn same_server(a: &str, b: &str) -> bool {
     normal(a) == normal(b)
 }
 
+/// Whether a stored blob was made with the client the entry names now: the
+/// same configured client id, or, when the entry names none, a client Taurus
+/// registered. A refresh token only works for the client it was issued to, and
+/// a configured client's secret mustn't go out beside another client's id.
+///
+/// A blob without [`CLIENT_FIELD`] predates configured clients, so Taurus
+/// registered its client.
+fn same_client(raw: &str, client: Option<&str>) -> bool {
+    let Ok(blob) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let configured = blob.get(CLIENT_FIELD).and_then(|c| c.as_str()) == Some(CONFIGURED);
+    let stored_id = blob.get("client_id").and_then(|c| c.as_str());
+    match client {
+        Some(id) => configured && stored_id == Some(id),
+        None => !configured,
+    }
+}
+
+/// The client id an entry names, if it names one that isn't blank.
+fn configured_id(client: Option<&OAuthClient>) -> Option<&str> {
+    client
+        .and_then(|c| c.client_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
 /// A URL for a message: no query, which is where a URL carries a secret.
 fn shown(url: &str) -> String {
     match reqwest::Url::parse(url.trim()) {
@@ -169,6 +210,12 @@ impl CredentialStore for VaultStore {
             .map_err(|e| AuthError::InternalError(e.to_string()))?;
         if let Some(fields) = blob.as_object_mut() {
             fields.insert(RESOURCE_FIELD.into(), self.resource.clone().into());
+            let client = if self.configured {
+                CONFIGURED
+            } else {
+                REGISTERED
+            };
+            fields.insert(CLIENT_FIELD.into(), client.into());
         }
         let raw = blob.to_string();
         self.vault
@@ -207,28 +254,49 @@ pub fn sign_out(vault: &Arc<dyn SecretVault>, server: &str) -> Result<(), String
 ///
 /// Port zero: the OS picks. A fixed port would collide with a second window, and
 /// worse, would let anything else on the machine claim it first and receive an
-/// authorization code meant for this process.
+/// authorization code meant for this process. It's used only when an entry's
+/// `oauth.callbackPort` names one, because a client registered ahead of time
+/// may have been registered with exactly one redirect URI.
 struct Loopback {
     listener: TcpListener,
     port: u16,
+    /// The host the redirect URI names. The listener is on 127.0.0.1 either
+    /// way; see [`Loopback::bind`].
+    host: &'static str,
 }
 
 impl Loopback {
-    async fn bind() -> Result<Self, String> {
+    /// `localhost` is for a client the entry names. Claude Code sends
+    /// `http://localhost:<port>/callback`, so that's what a plugin's client was
+    /// registered with, and an authorization server may compare the host as
+    /// text. A client Taurus registers itself is registered with 127.0.0.1,
+    /// which can't resolve anywhere else.
+    async fn bind(port: Option<u16>, localhost: bool) -> Result<Self, String> {
         // 127.0.0.1 rather than 0.0.0.0. The difference is whether the rest of
         // the network can reach the socket the authorization code arrives on.
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let listener = TcpListener::bind(("127.0.0.1", port.unwrap_or(0)))
             .await
-            .map_err(|e| format!("could not listen for the browser to come back: {e}"))?;
+            .map_err(|e| match port {
+                Some(port) => format!(
+                    "could not listen on port {port}, which the server's OAuth settings name \
+                     for the browser to come back to: {e}. Close whatever holds it and try again."
+                ),
+                None => format!("could not listen for the browser to come back: {e}"),
+            })?;
         let port = listener
             .local_addr()
             .map_err(|e| format!("could not read the callback port: {e}"))?
             .port();
-        Ok(Self { listener, port })
+        let host = if localhost { "localhost" } else { "127.0.0.1" };
+        Ok(Self {
+            listener,
+            port,
+            host,
+        })
     }
 
     fn redirect_uri(&self) -> String {
-        format!("http://127.0.0.1:{}/callback", self.port)
+        format!("http://{}:{}/callback", self.host, self.port)
     }
 
     /// Waits for the browser, and answers it with something readable.
@@ -369,13 +437,26 @@ impl SignIn {
     /// and the scopes this particular resource wants, both of which are better
     /// than anything that can be guessed from the server's URL alone — see the
     /// scope selection strategy in the MCP authorization specification.
+    ///
+    /// `client` is the entry's `oauth` block, with its variables filled in.
+    /// When it names a client id, that client signs in and nothing is
+    /// registered.
     pub async fn begin(
         url: &str,
         server: &str,
         challenge: Option<&str>,
         vault: Arc<dyn SecretVault>,
+        client: Option<&OAuthClient>,
     ) -> Result<Self, String> {
-        let loopback = Loopback::bind().await?;
+        let configured = configured_id(client);
+        let secret = client
+            .and_then(|c| c.client_secret.as_deref())
+            .filter(|s| !s.is_empty());
+        if configured.is_none() && secret.is_some() {
+            return Err("`oauth.clientSecret` needs the `clientId` it belongs to".into());
+        }
+        let port = client.and_then(|c| c.callback_port);
+        let loopback = Loopback::bind(port, configured.is_some()).await?;
         let redirect_uri = loopback.redirect_uri();
 
         let mut manager = AuthorizationManager::new(url)
@@ -401,26 +482,47 @@ impl SignIn {
                  nothing to sign in to. If it takes a token instead, add it as a header."
             ));
         }
+        // Resolving only reports what it found. Registering or configuring a
+        // client reads the endpoints from the manager, and without this finds
+        // none and says the server doesn't support authorization.
+        manager.set_metadata(resolution.metadata);
 
         let scopes = manager.get_current_scopes().await;
         let borrowed: Vec<&str> = scopes.iter().map(String::as_str).collect();
 
-        // Dynamic registration, which is the only route open to a desktop
-        // application. The specification now prefers a Client ID Metadata
-        // Document — an https URL the authorization server fetches — and
-        // Taurus has nowhere to host one, so this is the fallback the
-        // specification keeps for exactly that case.
-        manager
-            .register_client(CLIENT_NAME, &redirect_uri, &borrowed)
-            .await
-            .map_err(|e| match e {
-                AuthError::RegistrationFailed(_) => format!(
-                    "{url} does not offer dynamic client registration, so Taurus \
-                     cannot register itself. A server that issues personal access \
-                     tokens can be added with an Authorization header instead."
-                ),
-                other => describe(other, url),
-            })?;
+        if let Some(id) = configured {
+            // A client registered ahead of time, which some servers require
+            // and which is the only one they'll accept. PKCE still applies:
+            // `get_authorization_url` adds the challenge whatever the client,
+            // and refuses a server that can't take an S256 one.
+            let mut config = OAuthClientConfig::new(id, &redirect_uri).with_scopes(scopes.clone());
+            if let Some(secret) = secret {
+                config = config.with_client_secret(secret);
+            }
+            manager
+                .configure_client(config)
+                .map_err(|e| describe(e, url))?;
+        } else {
+            // Dynamic registration, which is the only route open to a desktop
+            // application without a client of its own. The specification now
+            // prefers a Client ID Metadata Document — an https URL the
+            // authorization server fetches — and Taurus has nowhere to host
+            // one, so this is the fallback the specification keeps for exactly
+            // that case.
+            manager
+                .register_client(CLIENT_NAME, &redirect_uri, &borrowed)
+                .await
+                .map_err(|e| match e {
+                    AuthError::RegistrationFailed(_) => format!(
+                        "{url} does not offer dynamic client registration, so Taurus \
+                         cannot register itself. A server that issues personal access \
+                         tokens can be added with an Authorization header instead, and \
+                         one that gave you an OAuth client id can be given it as \
+                         `oauth.clientId`."
+                    ),
+                    other => describe(other, url),
+                })?;
+        }
 
         let authorization_url = manager
             .get_authorization_url(&borrowed)
@@ -433,6 +535,7 @@ impl SignIn {
             vault,
             key: vault_key(server),
             resource: url.to_string(),
+            configured: configured.is_some(),
         });
 
         Ok(Self {
@@ -591,15 +694,22 @@ impl<C: StreamableHttpClient + Clone + Send + Sync + 'static> StreamableHttpClie
 /// stops there with nothing sent to the server. That covers a sign-in made for
 /// another URL under this name, and one saved before sign-ins recorded their
 /// URL: those can't be told apart from each other, so neither is trusted, and
-/// signing in again once is the way forward.
+/// signing in again once is the way forward. It also covers a sign-in made with
+/// another OAuth client than the one `client` names, or made with a configured
+/// client the entry no longer names: its refresh token belongs to that client.
 pub async fn manager_for(
     url: &str,
     server: &str,
     vault: Arc<dyn SecretVault>,
+    client: Option<&OAuthClient>,
 ) -> Result<Option<AuthorizationManager>, String> {
     let Some(raw) = vault.read(&vault_key(server)) else {
         return Ok(None);
     };
+    let configured = configured_id(client);
+    let secret = client
+        .and_then(|c| c.client_secret.as_deref())
+        .filter(|s| !s.is_empty());
     match binding(&raw, url) {
         Binding::Matches => {}
         Binding::Other(stored) => {
@@ -617,6 +727,13 @@ pub async fn manager_for(
             ))
         }
     }
+    if !same_client(&raw, configured) {
+        return Err(format!(
+            "the stored sign-in for '{server}' was made with a different OAuth client than the \
+             entry names now, and its tokens only work for that client. Press Sign out, then \
+             Sign in again."
+        ));
+    }
 
     let unusable = |e: AuthError| {
         format!("the stored sign-in for '{server}' couldn't be prepared: {e}. If this keeps happening, press Sign out, then Sign in again.")
@@ -626,6 +743,7 @@ pub async fn manager_for(
         vault,
         key: vault_key(server),
         resource: url.to_string(),
+        configured: configured.is_some(),
     });
     // Loads the stored client id and tokens. False means they're gone: the
     // server's authorization server has changed, so they no longer apply.
@@ -634,6 +752,13 @@ pub async fn manager_for(
             "the stored sign-in for '{server}' no longer applies: its authorization server has \
              changed. Press Sign out, then Sign in again."
         ));
+    }
+    // `initialize_from_store` sets up the stored client id alone. A configured
+    // client's secret lives in the entry, not the blob, and a refresh for a
+    // confidential client fails without it.
+    if let (Some(id), Some(secret)) = (configured, secret) {
+        let config = OAuthClientConfig::new(id, url).with_client_secret(secret);
+        manager.configure_client(config).map_err(unusable)?;
     }
     Ok(Some(manager))
 }
@@ -684,6 +809,7 @@ mod tests {
             vault: vault.clone(),
             key: vault_key("linear"),
             resource: url.to_string(),
+            configured: false,
         }
     }
 
@@ -718,7 +844,7 @@ mod tests {
             .await
             .unwrap();
 
-        let refused = manager_for("https://staging.example/mcp", "linear", vault)
+        let refused = manager_for("https://staging.example/mcp", "linear", vault, None)
             .await
             .err()
             .expect("the token isn't this server's");
@@ -739,7 +865,7 @@ mod tests {
         let store = store_for(&vault, "https://linear.example/mcp");
         assert!(store.load().await.unwrap().is_none());
 
-        let refused = manager_for("https://linear.example/mcp", "linear", vault)
+        let refused = manager_for("https://linear.example/mcp", "linear", vault, None)
             .await
             .err()
             .expect("an unbound sign-in isn't used");
@@ -749,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_stored_is_not_an_error() {
         let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
-        let found = manager_for("https://linear.example/mcp", "linear", vault).await;
+        let found = manager_for("https://linear.example/mcp", "linear", vault, None).await;
         assert!(matches!(found, Ok(None)));
     }
 
@@ -772,7 +898,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_that_says_nothing_does_not_hold_up_the_browser() {
-        let loopback = Loopback::bind().await.unwrap();
+        let loopback = Loopback::bind(None, false).await.unwrap();
         let port = loopback.port;
         let waiting = tokio::spawn(loopback.wait(Some("xyz".into())));
 
@@ -795,7 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_requests_on_the_port_do_not_end_the_sign_in() {
-        let loopback = Loopback::bind().await.unwrap();
+        let loopback = Loopback::bind(None, false).await.unwrap();
         let port = loopback.port;
         let waiting = tokio::spawn(loopback.wait(Some("xyz".into())));
 
@@ -810,7 +936,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusing_consent_is_not_called_signed_in() {
-        let loopback = Loopback::bind().await.unwrap();
+        let loopback = Loopback::bind(None, false).await.unwrap();
         let port = loopback.port;
         let waiting = tokio::spawn(loopback.wait(Some("xyz".into())));
 
@@ -839,7 +965,7 @@ mod tests {
     async fn the_callback_listens_only_on_loopback() {
         // The difference between this and 0.0.0.0 is whether the rest of the
         // network can reach the socket an authorization code arrives on.
-        let loopback = Loopback::bind().await.unwrap();
+        let loopback = Loopback::bind(None, false).await.unwrap();
         let addr = loopback.listener.local_addr().unwrap();
         assert!(addr.ip().is_loopback(), "{addr}");
         assert_ne!(addr.port(), 0, "the OS picks a real port");
@@ -848,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_callback_url_is_rebuilt_from_the_request_line() {
-        let loopback = Loopback::bind().await.unwrap();
+        let loopback = Loopback::bind(None, false).await.unwrap();
         let port = loopback.port;
         let waiting = tokio::spawn(loopback.wait(Some("xyz".into())));
 
@@ -865,5 +991,379 @@ mod tests {
             url,
             format!("http://127.0.0.1:{port}/callback?code=abc&state=xyz&iss=https%3A%2F%2Fa")
         );
+    }
+
+    /// One request the stand-in authorization server was sent.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+        body: String,
+    }
+
+    /// A protected resource and its authorization server on one loopback
+    /// port, recording every request, so a test can say what was and wasn't
+    /// asked for. It serves what a sign-in needs and nothing more: discovery,
+    /// `/register`, and `/token`.
+    struct AuthServer {
+        base: String,
+        seen: Arc<std::sync::Mutex<Vec<Seen>>>,
+    }
+
+    impl AuthServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (serving, record) = (base.clone(), seen.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(answer(stream, serving.clone(), record.clone()));
+                }
+            });
+            Self { base, seen }
+        }
+
+        fn mcp_url(&self) -> String {
+            format!("{}/mcp", self.base)
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn asked_for(&self, path: &str) -> bool {
+            self.seen().iter().any(|seen| seen.path == path)
+        }
+    }
+
+    async fn answer(
+        stream: tokio::net::TcpStream,
+        base: String,
+        seen: Arc<std::sync::Mutex<Vec<Seen>>>,
+    ) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let target = parts.next().unwrap_or_default().to_string();
+        let path = target.split('?').next().unwrap_or_default().to_string();
+        let (mut length, mut authorization) = (0usize, None);
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).await.unwrap();
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap_or(0),
+                    "authorization" => authorization = Some(value.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        // A registration is answered with the redirect URIs it asked for.
+        let redirect_uris = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|asked| asked.get("redirect_uris").cloned())
+            .unwrap_or_default();
+        seen.lock().unwrap().push(Seen {
+            method,
+            path: path.clone(),
+            authorization,
+            body,
+        });
+
+        let (status, json) = if path.starts_with("/.well-known/oauth-protected-resource") {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": [base],
+                }),
+            )
+        } else if path.starts_with("/.well-known/oauth-authorization-server") {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                }),
+            )
+        } else if path == "/register" {
+            (
+                "201 Created",
+                serde_json::json!({
+                    "client_id": "registered",
+                    "redirect_uris": redirect_uris,
+                }),
+            )
+        } else if path == "/token" {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "access_token": "access",
+                    "token_type": "Bearer",
+                    "refresh_token": "refresh",
+                    "expires_in": 3600,
+                }),
+            )
+        } else {
+            ("404 Not Found", serde_json::json!({}))
+        };
+        let json = json.to_string();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        let mut stream = reader.into_inner();
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+    }
+
+    /// Plays the browser: follows the authorization URL back to the
+    /// redirect URI it names, as the authorization server would send it, and
+    /// finishes the sign-in.
+    async fn come_back(sign_in: SignIn) -> Result<(), String> {
+        let authorization = reqwest::Url::parse(&sign_in.authorization_url).unwrap();
+        let redirect = query_value(&authorization, "redirect_uri").unwrap();
+        let state = query_value(&authorization, "state").unwrap();
+        let port = reqwest::Url::parse(&redirect).unwrap().port().unwrap();
+        let finishing = tokio::spawn(sign_in.finish());
+        answer_to(
+            port,
+            &format!("GET /callback?code=abc&state={state} HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        soon(finishing).await
+    }
+
+    fn plugin_client(secret: Option<&str>) -> OAuthClient {
+        OAuthClient {
+            client_id: Some("plugin-client".into()),
+            client_secret: secret.map(String::from),
+            callback_port: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_client_signs_in_without_registering() {
+        let server = AuthServer::start().await;
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        let client = plugin_client(Some("hunter2"));
+
+        let sign_in = SignIn::begin(
+            &server.mcp_url(),
+            "plugin",
+            None,
+            vault.clone(),
+            Some(&client),
+        )
+        .await
+        .unwrap();
+        let authorization = reqwest::Url::parse(&sign_in.authorization_url).unwrap();
+        assert_eq!(
+            query_value(&authorization, "client_id").as_deref(),
+            Some("plugin-client")
+        );
+        // PKCE, whoever the client is.
+        assert!(query_value(&authorization, "code_challenge").is_some());
+        assert_eq!(
+            query_value(&authorization, "code_challenge_method").as_deref(),
+            Some("S256")
+        );
+        // The host Claude Code registers a plugin's client with.
+        let redirect = query_value(&authorization, "redirect_uri").unwrap();
+        assert!(redirect.starts_with("http://localhost:"), "{redirect}");
+
+        come_back(sign_in).await.unwrap();
+
+        assert!(!server.asked_for("/register"), "{:?}", server.seen());
+        let token = server
+            .seen()
+            .into_iter()
+            .find(|seen| seen.path == "/token")
+            .expect("the code was exchanged");
+        assert_eq!(token.method, "POST");
+        assert!(token.body.contains("code_verifier="), "{}", token.body);
+        // The secret goes with the exchange, in whichever of the two places
+        // the client puts it.
+        let basic = token
+            .authorization
+            .as_deref()
+            .and_then(|value| value.strip_prefix("Basic "))
+            .map(|encoded| {
+                use base64::Engine;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap();
+                String::from_utf8(decoded).unwrap()
+            });
+        assert!(
+            token.body.contains("client_secret=hunter2")
+                || basic.as_deref() == Some("plugin-client:hunter2"),
+            "{token:?}"
+        );
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&vault.read(&vault_key("plugin")).unwrap()).unwrap();
+        assert_eq!(stored["client_id"], "plugin-client");
+        assert_eq!(stored[CLIENT_FIELD], CONFIGURED);
+        // The secret is the entry's to hold, not the sign-in's.
+        assert!(!stored.to_string().contains("hunter2"));
+        // And a connection picks it up from the entry again.
+        let reused = manager_for(&server.mcp_url(), "plugin", vault, Some(&client)).await;
+        assert!(matches!(reused, Ok(Some(_))), "{:?}", reused.err());
+    }
+
+    #[tokio::test]
+    async fn with_no_client_named_taurus_still_registers_its_own() {
+        let server = AuthServer::start().await;
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+
+        let sign_in = SignIn::begin(&server.mcp_url(), "plugin", None, vault.clone(), None)
+            .await
+            .unwrap();
+        let authorization = reqwest::Url::parse(&sign_in.authorization_url).unwrap();
+        assert_eq!(
+            query_value(&authorization, "client_id").as_deref(),
+            Some("registered")
+        );
+        come_back(sign_in).await.unwrap();
+
+        assert!(server.asked_for("/register"));
+        let stored: serde_json::Value =
+            serde_json::from_str(&vault.read(&vault_key("plugin")).unwrap()).unwrap();
+        assert_eq!(stored[CLIENT_FIELD], REGISTERED);
+    }
+
+    #[tokio::test]
+    async fn a_callback_port_the_entry_names_is_the_one_listened_on() {
+        let server = AuthServer::start().await;
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        // A port that was free a moment ago.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let client = OAuthClient {
+            callback_port: Some(port),
+            ..plugin_client(None)
+        };
+
+        let sign_in = SignIn::begin(&server.mcp_url(), "plugin", None, vault, Some(&client))
+            .await
+            .unwrap();
+        let authorization = reqwest::Url::parse(&sign_in.authorization_url).unwrap();
+        assert_eq!(
+            query_value(&authorization, "redirect_uri"),
+            Some(format!("http://localhost:{port}/callback"))
+        );
+        come_back(sign_in).await.unwrap();
+        assert!(!server.asked_for("/register"));
+    }
+
+    #[tokio::test]
+    async fn a_taken_callback_port_says_which_port_and_why() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        let refused = Loopback::bind(Some(port), true)
+            .await
+            .err()
+            .expect("the port is taken");
+        assert!(refused.contains(&port.to_string()), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_without_a_client_id_is_refused_before_anything_is_sent() {
+        let server = AuthServer::start().await;
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        let client = OAuthClient {
+            client_secret: Some("hunter2".into()),
+            ..OAuthClient::default()
+        };
+        let refused = SignIn::begin(&server.mcp_url(), "plugin", None, vault, Some(&client))
+            .await
+            .err()
+            .expect("a secret alone names no client");
+        assert!(refused.contains("clientId"), "{refused}");
+        assert!(server.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_only_reused_by_the_client_it_was_made_with() {
+        let server = AuthServer::start().await;
+        let url = server.mcp_url();
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        let client = plugin_client(None);
+        let sign_in = SignIn::begin(&url, "plugin", None, vault.clone(), Some(&client))
+            .await
+            .unwrap();
+        come_back(sign_in).await.unwrap();
+
+        // The client that made it.
+        let reused = manager_for(&url, "plugin", vault.clone(), Some(&client)).await;
+        assert!(matches!(reused, Ok(Some(_))), "{:?}", reused.err());
+        // The entry no longer names it: Taurus would refresh as a client the
+        // tokens weren't issued to.
+        let dropped = manager_for(&url, "plugin", vault.clone(), None)
+            .await
+            .err()
+            .expect("not this sign-in's client");
+        assert!(dropped.contains("Sign in again"), "{dropped}");
+        // The entry names another.
+        let other = OAuthClient {
+            client_id: Some("another-client".into()),
+            ..client.clone()
+        };
+        assert!(manager_for(&url, "plugin", vault.clone(), Some(&other))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_registered_sign_in_is_not_handed_to_a_configured_client() {
+        // The other way round: signed in before the plugin named a client.
+        let server = AuthServer::start().await;
+        let url = server.mcp_url();
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        let sign_in = SignIn::begin(&url, "plugin", None, vault.clone(), None)
+            .await
+            .unwrap();
+        come_back(sign_in).await.unwrap();
+
+        assert!(matches!(
+            manager_for(&url, "plugin", vault.clone(), None).await,
+            Ok(Some(_))
+        ));
+        let refused = manager_for(&url, "plugin", vault, Some(&plugin_client(None)))
+            .await
+            .err()
+            .expect("registered, not configured");
+        assert!(refused.contains("different OAuth client"), "{refused}");
+    }
+
+    #[test]
+    fn a_sign_in_from_before_configured_clients_counts_as_registered() {
+        // Every blob already in a keychain, written before the field existed.
+        let old = r#"{"client_id":"registered","token_response":null}"#;
+        assert!(same_client(old, None));
+        assert!(!same_client(old, Some("registered")));
     }
 }

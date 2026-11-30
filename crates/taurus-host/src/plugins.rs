@@ -1562,9 +1562,11 @@ fn merge_mcp(
     }
 }
 
-/// Says which servers name an OAuth client of their own. Claude Code signs in
-/// with it; Taurus registers its own client with the server, which a server
-/// that only accepts the named one will refuse.
+/// Says which parts of a server's `oauth` block Taurus passes over. Its
+/// `clientId` and `callbackPort` are used to sign in, by `taurus_mcp::oauth`.
+/// The rest are Claude Code's ways of finding the authorization server or
+/// choosing scopes, and Taurus discovers both from the server instead, which
+/// works unless the server relies on being told.
 fn note_oauth(text: &str, warnings: &mut Vec<String>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
@@ -1573,10 +1575,19 @@ fn note_oauth(text: &str, warnings: &mut Vec<String>) {
         return;
     };
     for (server, config) in servers {
-        if config.get("oauth").is_some() {
+        let Some(oauth) = config.get("oauth").and_then(|o| o.as_object()) else {
+            continue;
+        };
+        let unused: Vec<&str> = oauth
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !matches!(*key, "clientId" | "clientSecret" | "callbackPort"))
+            .collect();
+        if !unused.is_empty() {
             warnings.push(format!(
-                "MCP server \"{server}\" names its own OAuth client, which Taurus doesn't use; \
-                 if signing in fails, the server only accepts that client"
+                "MCP server \"{server}\" sets oauth.{} for Claude Code, which Taurus doesn't \
+                 read; it finds the authorization server and scopes from the server itself",
+                unused.join(", oauth.")
             ));
         }
     }
@@ -1671,6 +1682,7 @@ impl Vars {
             ServerConfig::Http {
                 url,
                 headers,
+                oauth,
                 disabled,
             } => ServerConfig::Http {
                 url: self.fill(&url),
@@ -1678,6 +1690,7 @@ impl Vars {
                     .into_iter()
                     .map(|(k, v)| (k, self.fill(&v)))
                     .collect(),
+                oauth,
                 disabled,
             },
             toggle => toggle,
@@ -1871,6 +1884,46 @@ mod tests {
             ["plugin_mail_docs"]
         );
         assert!(plugin.summary.warnings[0].contains("\"gmail\" has no address"));
+    }
+
+    #[test]
+    fn a_servers_own_oauth_client_comes_through_to_sign_in_with() {
+        let _home = isolated_home();
+        let root = dir(Scope::Global, None).unwrap().join("tracker");
+        write(
+            &root,
+            &[(
+                ".mcp.json",
+                r#"{"mcpServers": {
+                    "issues": {"type": "http", "url": "https://issues.invalid/mcp",
+                        "oauth": {"clientId": "abc123", "callbackPort": 8080}},
+                    "wiki": {"type": "http", "url": "https://wiki.invalid/mcp",
+                        "oauth": {"clientId": "def456",
+                            "authServerMetadataUrl": "https://auth.invalid/.well-known/openid-configuration"}}}}"#,
+            )],
+        );
+        let found = installed(None);
+        let plugin = &found[0];
+        let servers = &plugin.mcp().servers;
+        let taurus_mcp::ServerConfig::Http { oauth, .. } = &servers["plugin_tracker_issues"] else {
+            panic!("{servers:?}");
+        };
+        assert_eq!(
+            oauth.as_ref(),
+            Some(&taurus_mcp::OAuthClient {
+                client_id: Some("abc123".into()),
+                client_secret: None,
+                callback_port: Some(8080),
+            })
+        );
+        // Used, so only the part that isn't is mentioned.
+        let warnings = &plugin.summary.warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("\"wiki\""), "{warnings:?}");
+        assert!(
+            warnings[0].contains("oauth.authServerMetadataUrl"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
