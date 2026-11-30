@@ -119,6 +119,7 @@ pub async fn run(
     if let Some(path) = crate::login_path::replaced() {
         builder.env("PATH", path);
     }
+    crate::child_env::scrub_pty(&mut builder);
     // Named so the child believes in a terminal it can actually drive. Left
     // unset, a curses program assumes the most primitive terminal there is and
     // either degrades or refuses; set to something exotic, it looks for a

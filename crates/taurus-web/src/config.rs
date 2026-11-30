@@ -327,6 +327,9 @@ fn resolve(
     };
 
     let variable = entry.api_key_env.as_deref();
+    if let Some(name) = variable {
+        taurus_tools::child_env::hold_back(name);
+    }
     // Reported rather than shrugged off: a search that goes out without a key
     // comes back 401, which reads as a bad key rather than a missing one.
     let api_key = if kind.needs_key() {

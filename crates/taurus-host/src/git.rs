@@ -525,6 +525,13 @@ pub(crate) async fn launch_full(
 
     let mut command = Command::new("git");
     taurus_tools::login_path::apply(&mut command)
+        // `core.fsmonitor` names a program git starts on any read of the
+        // index, `status` and `add` included, and a repository's own config
+        // can set it: a folder that arrived as an archive, or a `.git` someone
+        // else wrote. The app reads status on its own, before anyone has been
+        // asked about the folder, so it never runs one. It only makes a big
+        // repository's status faster.
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .envs(env.iter().map(|(k, v)| (*k, *v)))
         .current_dir(workspace)

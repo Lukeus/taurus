@@ -14,7 +14,8 @@ program name, one for each program the line runs, so approving `git` doesn't
 also approve `rm`. A call that
 names a URL is keyed the same way, by that URL's host. Approving `fetch_url`
 for `docs.rs` is a decision about one site, not a standing grant to reach
-anywhere. A skill script is keyed by the skill, the script, and what's in the
+anywhere. A URL whose host can't be read, like `https:///x.test`, is asked
+about every time and never offered "Always". A skill script is keyed by the skill, the script, and what's in the
 skill's folder, so allowing one script doesn't allow every other, and a script
 edited since you allowed it, or a file beside it, is asked about again. A
 grant saved before this, by `run_skill_script` alone, no longer covers a
@@ -156,8 +157,10 @@ nobody can list every variable some program runs something from. The list is in
 - `.taurus/permissions.json`, `hooks.json`, `mcp.json`, `providers.json`,
   `search.json`, `settings.json` (it can name a language server, which is a
   program that starts on its own), and anything under `.taurus/plugins`
-- `.git/hooks/*` and `.git/config`, in the repository or in a submodule's
-  `.git/modules`
+- `.git/hooks/*`, `.git/config` and `.git/commondir`, in the repository or in
+  a submodule's `.git/modules`. `commondir` says where the rest of the git
+  directory is, so pointing it elsewhere hands git a config and hooks in a
+  folder nothing else protects.
 - wherever `core.hooksPath` sends git instead, like husky's `.husky/_`. For a
   folder named `_`, which is husky's, the folder above it counts too, because
   husky's scripts there run the ones a project writes in `.husky`. Every value
@@ -189,8 +192,13 @@ So are the settings that have git run something, whether through `git config` or
 `git rebase -x`, `git submodule foreach`, `git bisect run`, `git filter-branch`
 and `--upload-pack`, along with `git clone -u`, which is its short name, and
 `--exec`, which names the same program for `archive`, `ls-remote`, `push` and
-`fetch-pack`. Reading a setting isn't asked about, and neither is
-`git config user.name me`.
+`fetch-pack`. Options are read the way git reads them: shortened (`--exe`,
+`--upload-pa=x`), glued to their value (`-x'make'`), or at the end of a run of
+short flags (`-ix make`). A key whose name ends in `cmd`, `command` or `tunnel`
+counts however the rest is spelled (`trailer.<t>.cmd`, `sendemail.tocmd`,
+`gpg.ssh.defaultKeyCommand`), and so do `interactive.diffFilter`,
+`sendemail.smtpServer` and `protocol.*`, which can turn on `ext::` URLs. Reading
+a setting isn't asked about, and neither is `git config user.name me`.
 
 `awk` with `system(`, `getline`, a pipe to a quoted command or a `>` after `print`
 counts as running code written into the line, and so does `sed` with `e`, `s///e`,
@@ -230,8 +238,9 @@ already throwaway.
 
 What's in the set:
 
-- in the workspace: `.git/hooks/*` (and a submodule's, and a linked worktree's),
-  the `.taurus` files listed above, and `.taurus/plugins/*`. `*.sample` isn't.
+- in the workspace: `.git/hooks/*` and `.git/commondir` (and a submodule's,
+  and a linked worktree's), the `.taurus` files listed above, and
+  `.taurus/plugins/*`. `*.sample` isn't.
 - wherever `core.hooksPath` sends git, as it was when the command started
 - global: `permissions.json` and `hooks.json` in the config home, and
   `~/.gitconfig` and `~/.config/git/config` when the config home is `~/.taurus`
@@ -270,8 +279,8 @@ removed in the app.
 scripts under the same rule do too. `--dangerously-allow-all` and a call you
 approved don't. The system itself refuses a write to:
 
-- in the workspace: `.git/hooks` (a submodule's too), the `.taurus` files above,
-  and `.taurus/plugins`
+- in the workspace: `.git/hooks` and `.git/commondir` (a submodule's too), the
+  `.taurus` files above, and `.taurus/plugins`
 - wherever `core.hooksPath` sends git, in the workspace or not
 - in your home: `~/.taurus` in full, `~/.ssh`, `~/.gnupg`, `~/.aws`, `.zshrc`,
   `.zshenv`, `.zprofile`, `.zlogin`, `.bashrc`, `.bash_profile`, `.bash_login`,
@@ -289,7 +298,7 @@ asked about next time, since approved it runs without the list.
 | | Enforced |
 | --- | --- |
 | macOS | `sandbox-exec`. It follows the path the system resolves, so a symlink, a hard link and `.GIT/HOOKS` are refused, and so is creating a listed path that isn't there yet. Renaming or removing a folder above a listed path is refused too. |
-| Linux | `bwrap`, if it's installed and user namespaces are on. A read-only bind needs something to bind over, so **a listed path that doesn't exist yet isn't protected**, and a folder above one can be renamed. Not run yet on a real Linux machine by us: see [Known gaps](known-gaps.md). |
+| Linux | `bwrap`, if it's installed and user namespaces are on. A read-only bind needs something to bind over, so **a listed path that doesn't exist yet isn't protected** (a main repository's `.git/commondir` usually doesn't, and only the look afterwards catches one being made), and a folder above one can be renamed. Not run yet on a real Linux machine by us: see [Known gaps](known-gaps.md). |
 | Windows | Nothing. |
 
 A delegate working in its own copy of the workspace (see
@@ -530,6 +539,22 @@ opened are the same state on disk. That's what lets a `git pull` that adds a
 server ask again.
 
 ## Running commands
+
+**A command the model runs doesn't see your provider keys.** Taurus reads a key
+from a variable when you name one (`api_key_env`, for a provider, a search
+backend or a speech engine), and a key exported in the shell that started it
+is in its environment. Every child would inherit it, so `printenv`, or any
+program a grant covers that prints its environment, would put the key in a
+tool result that goes to the provider and into the transcript. So
+`run_command`, in both its forms, background commands and skill scripts start
+without every variable Taurus has read a key from, and without any variable
+whose name ends in `_API_KEY`. `TAURUS_PASS_ENV`, a comma-separated list of
+names, lets ones you name through, for a project whose tests call a provider
+with your key. Hooks, MCP servers, language servers and the terminal tab are
+yours to configure and keep the whole environment: they often need a token
+from it, and they aren't the model's choice of program. Taurus's own git calls
+also run with `core.fsmonitor` off, so a repository's settings can't start a
+program before you've been asked about the folder.
 
 Every result starts with the exit code, `Exit code 0` included, so a
 successful build that printed warnings doesn't read like a failed one.

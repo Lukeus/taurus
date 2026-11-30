@@ -506,7 +506,7 @@ pub(super) fn timed_out(after: Duration, pty: bool, printed: &str) -> String {
 /// timeout ends it, rather than taking keystrokes meant for Taurus.
 fn piped(program: String, args: Vec<String>, cwd: &std::path::Path, stdin: bool) -> Command {
     let mut command = Command::new(program);
-    crate::login_path::apply(&mut command)
+    crate::child_env::scrub(crate::login_path::apply(&mut command))
         .args(args)
         .current_dir(cwd)
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })

@@ -1348,9 +1348,14 @@ fn clone(
     into: &Path,
 ) -> Result<(String, Option<String>), String> {
     let mut command = std::process::Command::new("git");
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["clone", "--quiet", "--depth", "1"]);
+    command.env("GIT_TERMINAL_PROMPT", "0").args([
+        "-c",
+        "core.fsmonitor=false",
+        "clone",
+        "--quiet",
+        "--depth",
+        "1",
+    ]);
     if let Some(git_ref) = git_ref {
         command.args(["--branch", git_ref]);
     }
@@ -1366,6 +1371,7 @@ fn clone(
     }
     let rev_parse = |args: &[&str]| -> Result<String, String> {
         let out = std::process::Command::new("git")
+            .args(["-c", "core.fsmonitor=false"])
             .arg("-C")
             .arg(into)
             .arg("rev-parse")
