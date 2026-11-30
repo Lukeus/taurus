@@ -1,0 +1,5 @@
+{
+  "about": "An edit to a file with CRLF line endings and tab indentation. The grader fails a rewrite that changes either, or touches lines it wasn't asked to, which is where exact-match edit tools and whole-file rewrites go wrong.",
+  "prompt": "In queue_limits.py, raise MAX_ITEMS from 50 to 100, and add a function `is_full(queue)` after `remaining` that returns True when the queue has no room left. Match the file's existing style.",
+  "max_iterations": 20
+}

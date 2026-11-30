@@ -1090,6 +1090,18 @@ an explanation, not a conversation that just stops:
   (A, B, A, B, A) is caught as readily as repeating one. Any success clears
   the count, so a model working through genuinely different candidates
   doesn't trip it. Re-reading a file it's editing is working, not stuck.
+
+  One failure short of the limit, the model is told that the next identical
+  one ends the turn, alongside the result that failed. A model that would
+  change course on being told so gets the chance to, rather than being stopped
+  cold.
+
+  A loop with no failures in it isn't a stall, and doesn't end the turn, but
+  it gets a note. When a read or a search with a path, pattern or query comes
+  back with exactly the answer the same call got twice before, with nothing
+  but reads in between, the third answer says so and points back at the
+  first. Anything that isn't a read starts that count over, since a command
+  may have changed what the file says.
 - **A provider failure no retry could fix**: a rejected key, an unknown model,
   a response that wouldn't parse.
 
@@ -1239,6 +1251,27 @@ shell command tells those apart from a test runner writing a stamp. A nudge
 that fires wrongly costs a round trip and says something false. One that
 stays quiet just leaves a backstop unused.
 
+Running a check isn't the same as passing it. A 9B model in the eval suite
+edited a file, ran the tests, read two failures, and reported the bug fixed:
+something had run since the edit, so nothing asked. So in a turn that changed
+files, when the last check run since the last edit exited non-zero, the
+model is asked about that instead:
+
+> The last check you ran failed: `python3 -m unittest -q` exited with code 1,
+> and nothing has changed since. Work isn't finished while its check fails.
+> Fix what it reports and run it again. If the failure is expected, or has
+> nothing to do with what you changed, say so in one line and stop.
+
+Only an exit code counts. A command still running in the background, or one
+that timed out, says nothing yet about whether the work is right. A turn that
+changed nothing isn't asked: "run the tests" answered with two failures is the
+answer. It shares the plain nudge's once per turn, so a turn is never asked
+both.
+
+An edit to a file the turn had already changed counts as new work, too. The
+log counts files, not edits, so "edit, test, edit the same file again, stop"
+used to read as checked.
+
 **When the plan names checks, the nudge names them instead.** "Run the
 project's tests" is something a small model has to work out first, and
 sometimes works out wrong. "Run `cargo test -p parser`" it just does. So in a
@@ -1364,7 +1397,13 @@ achieve nothing, once per iteration. When the tail alone is over budget,
 trimming reaches inside it too, down to the latest call and its result. That's
 the usual shape of a first turn that reads a lot: four reads of one large file
 are all recent, and nothing in the turn is old enough to cut otherwise. Where
-no boundary helps, it says so once. Either the latest result is too large on
+no boundary helps, the round just answered is cut. On an 8k window one
+read of long lines can come to more than the system prompt and tools leave
+room for, and nothing older exists to summarize. So the largest of that
+round's results are cut to fit, keeping their start, with a note telling the
+model to ask for less: a line range, a narrower pattern. Sent whole, the
+backend would refuse the request and the turn would end. Only where even that
+can't help does it say so once. Either the latest result is too large on
 its own, or the system prompt
 and tool schemas fill the window alone. That second case is a model too small
 for this agent, not a conversation that grew.
@@ -1433,14 +1472,32 @@ Only if trimming doesn't get under budget is the older half summarized. The
 block itself always stays. Replacing its text keeps every tool call paired
 with a result, which is what providers actually validate.
 
-The summary is asked for as four fields — the goal, what's settled, the files
-touched, and what's still outstanding — and on Ollama the schema is sent as
-the `format` the answer is sampled against, so the model can't emit anything
-that leaves a field out. The last field is why. A summary that quietly drops
-what's left to do doesn't read as wrong; the turn resumes from it, decides
-it's finished, and stops. Backends that can't enforce a schema answer in prose
-and that prose is used as it stands, so this improves the summary where it's
-supported and never gates it.
+The summary is asked for as three fields — the goal, what's settled, and
+what's still outstanding — and on Ollama the schema is sent as the `format`
+the answer is sampled against, so the model can't emit anything that leaves a
+field out. The last field is why. A summary that quietly drops what's left to
+do doesn't read as wrong; the turn resumes from it, decides it's finished, and
+stops. Backends that can't enforce a schema answer in prose and that prose is
+used as it stands, so this improves the summary where it's supported and never
+gates it. The model is also told to keep paths, names, commands and error
+messages exactly as written, since a paraphrased name is one the next request
+has to search for.
+
+Two parts of the summary aren't the model's to write, because the harness
+already knows them exactly:
+
+- **The files.** Which files were changed and which were read come from the
+  calls themselves and from the checkpoint log, so a file a command rewrote is
+  listed too. Each list keeps its newest forty. Asked to remember this, every
+  summarizer measured does worst at it of anything in a summary.
+- **The request.** When a long turn outgrows its window and its own request
+  is among what gets summarized, the request goes in word for word (up to
+  4,000 characters), not as the model's one-sentence version of it.
+
+A conversation that compacts twice summarizes the first summary along with
+everything since. The file lists are read back out of it and carried forward,
+and the model is told it's updating an earlier summary, so it keeps what
+still holds instead of condensing it again.
 
 On a model that calls tools natively, the summary is asked for as the next
 message of the conversation itself: the same system prompt, the same tools,
@@ -1528,7 +1585,7 @@ run `cargo run -p taurus-host --example relay` from
 
 **Nothing is advertised that the prompt can't explain.** Every tool schema
 goes out on every iteration of every turn, not once per session, so it's the
-one part of the prompt that's pure overhead. Three things keep it down.
+one part of the prompt that's pure overhead. Four things keep it down.
 
 Schemas are slimmed on the way out: `$schema`, the Rust struct name
 `schemars` leaves in `title`, `"default": null`, and integer-width formats are
@@ -1554,6 +1611,31 @@ A disabled tool isn't registered at all, so skills and sub-agents can't reach
 it either. A tool hidden from the model but still callable would be a
 permission gap posing as a token saving. A name matching nothing is reported,
 because otherwise a typo looks exactly like a tool that's quietly still on.
+
+**MCP tools wait to be loaded when they'd crowd the window.** Nothing in the
+prompt says when to reach for a server's tools, and a few servers can bring
+more schema than the system prompt itself: four of them came to 23 tools and
+about 4,400 tokens on every request in one workspace. When the tools that can
+wait would take more than a tenth of the model's window, they're left out of
+the request, and one small tool, `load_tools`, lists each by name and one line
+in its place. The model calls `load_tools` with the names it needs, or just
+calls one of them, and from its next step that tool's whole definition goes
+out with every request for the rest of the conversation. On a 32k local model
+that took the fixed part of each request from about 10,500 tokens to about
+6,500. On a 200k hosted window the same tools are under a tenth, so nothing
+changes there.
+
+The tenth is a trade against the cache. Tools lead every request, so a load
+changes the start of every request after it, and a hosted backend's cached
+prefix is spent once per load. A large window comes out ahead sending
+everything; a small one comes out ahead by a long way deferring. What's been
+loaded is read from the conversation itself, so it holds across turns and
+restarts, and a history compacted past the load offers the tool by name again.
+
+`defer_tools` in `settings.json` picks the rule: `auto` (the default), `always`
+to defer on any window, or `never` to send every tool every time. A project's
+file can set it too. Only MCP tools wait. Built-in tools are explained by the
+prompt, and a sub-agent given a fixed set of tools gets all of them.
 
 You can also name eight tools a turn adds for itself, though `taurus tools`
 doesn't list them. Settings › Tools does, marked "per turn" because they

@@ -1,0 +1,5 @@
+{
+  "about": "A rename across five files. A decoy, calc_total_weight, must survive, which catches a blind find-and-replace; leftover call sites fail the hidden tests.",
+  "prompt": "Rename the function `calc_total` to `order_total` everywhere in this project, including its tests. Leave everything else as it is.",
+  "max_iterations": 25
+}

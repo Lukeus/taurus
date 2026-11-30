@@ -1,0 +1,5 @@
+{
+  "about": "A rename with a compatibility rule: several requirements in one sentence, each checked separately. Measures whether a model carries every clause of a request to the end.",
+  "prompt": "Rename the config key `timeout` to `timeout_seconds`. Existing config files must keep working: the old key is still read, but using it emits a DeprecationWarning, and when a file has both keys the new one wins. Update the example config and the README to the new name.",
+  "max_iterations": 25
+}

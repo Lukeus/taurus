@@ -1509,6 +1509,15 @@ pub struct Settings {
     /// project can try it without changing every other.
     #[serde(default)]
     pub context_strategy: taurus_core::ContextStrategy,
+    /// When an MCP server's tools wait to be loaded rather than being sent
+    /// with every request.
+    ///
+    /// `auto` defers them when together they would take more than a tenth of
+    /// the model's window: on a small local model they are offered by name in
+    /// `load_tools`, and on a large hosted one nothing changes. `always` defers
+    /// them on any window, `never` on none. See [`taurus_core::deferred`].
+    #[serde(default)]
+    pub defer_tools: taurus_core::DeferTools,
     /// The most of a model's context window a turn fills before it makes
     /// room, in tokens. Zero uses the model's whole window.
     ///
@@ -1993,6 +2002,7 @@ impl Default for Settings {
             max_iterations: default_max_iterations(),
             max_concurrent_agents: default_max_concurrent_agents(),
             context_strategy: taurus_core::ContextStrategy::Compact,
+            defer_tools: taurus_core::DeferTools::Auto,
             context_limit: default_context_limit(),
             routes: ModelRoutes::default(),
             voice_model: default_voice_model(),
@@ -2079,6 +2089,9 @@ pub struct StoredSettings {
     /// See [`Settings::context_strategy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_strategy: Option<taurus_core::ContextStrategy>,
+    /// See [`Settings::defer_tools`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_tools: Option<taurus_core::DeferTools>,
     /// See [`Settings::context_limit`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_limit: Option<u32>,
@@ -2155,6 +2168,7 @@ impl StoredSettings {
         self.max_iterations = other.max_iterations.or(self.max_iterations);
         self.max_concurrent_agents = other.max_concurrent_agents.or(self.max_concurrent_agents);
         self.context_strategy = other.context_strategy.or(self.context_strategy);
+        self.defer_tools = other.defer_tools.or(self.defer_tools);
         self.context_limit = other.context_limit.or(self.context_limit);
         // Whole, like the speech settings: the routes are one decision about
         // where work goes.
@@ -2230,6 +2244,7 @@ impl StoredSettings {
                 .unwrap_or(defaults.max_concurrent_agents)
                 .clamp(1, crate::MAX_CONCURRENT_SUBAGENTS_LIMIT),
             context_strategy: self.context_strategy.unwrap_or(defaults.context_strategy),
+            defer_tools: self.defer_tools.unwrap_or(defaults.defer_tools),
             // Clamped for the same reason the iteration ceiling is.
             context_limit: clamp_context_limit(
                 self.context_limit.unwrap_or(defaults.context_limit),
@@ -2812,6 +2827,7 @@ mod tests {
             max_concurrent_agents: Some(4),
             checkpoint_clone_limit_gb: Some(8),
             context_strategy: Some(taurus_core::ContextStrategy::Relay),
+            defer_tools: Some(taurus_core::DeferTools::Always),
             context_limit: Some(120_000),
             routes: Some(ModelRoutes {
                 utility: Some(ModelRoute {

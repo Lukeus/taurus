@@ -1,0 +1,5 @@
+{
+  "about": "Two independent bugs behind one report. The visible test exposes only one; a model that fixes it, sees green, and stops fails the hidden test for the other.",
+  "prompt": "Users report two problems with the word counter in wordstats.py: words with different capitalisation (\"The\" and \"the\") are counted separately, and top_words sometimes returns fewer words than asked for even when there are enough distinct words. Fix both.",
+  "max_iterations": 25
+}

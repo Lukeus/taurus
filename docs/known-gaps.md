@@ -158,27 +158,33 @@ the backlog, and they're the minority.
   stopped or broken off partway is counted for what the backend reported
   before it ended: on Anthropic, which reports a request's input as its stream
   opens, that's the input; elsewhere it's usually nothing.
-- **Tool output is capped per call, not per round.** Each call's answer is
-  held to a share of the window, with a floor so a small window still gets a
-  useful answer. Six reads side by side on an 8k model can each sit at the
-  floor, and a round's own results are the one part compaction can't cut, so
-  the turn reports a window too small for its latest results. Splitting the
-  share across the round's calls doesn't get under the floors; a second pass
-  that shortens the largest results once a round passes its share would.
+- **A round's results can still outgrow a tiny window.** Each call's answer
+  is held to a share of the window, and when a round's own results still
+  don't fit beside the system prompt and the tools, the largest are cut to the
+  room that's left, keeping their start, with a note telling the model to ask
+  for less. Each keeps at least 400 characters, so a round of many calls on a
+  window too small for even that is reported as not fitting rather than cut to
+  nothing.
 - **A harness notice can follow a user message.** The stall notice and the
   check asked for after `finish` go in as messages of their own after a round
   of results, so two user messages can sit side by side. Every hosted API
   here accepts that and joins them; a strict chat template on a local model
   might not. Appending each notice to the message before it, as the plan
   reminder is, would close it.
-- **Every enabled tool goes out with every request.** Nothing filters tools by
-  relevance or loads them on demand, and an MCP server's tools are sent whole
-  unless **Compact schemas** is on in the MCP panel, which keeps their shape
-  and drops most of their prose. That is a smaller tool list, not a shorter
-  one. The Context panel names the heaviest schemas, and Settings › Tools is
-  where you drop one. The tool list also changes when an MCP server connects or
-  drops. Tools come first in a request, so the next request after that misses
-  a hosted backend's prompt cache entirely.
+- **Only MCP tools load on demand, and only on a window they'd crowd.** Under
+  `defer_tools: auto` an MCP server's tools wait behind `load_tools` when
+  together they'd take more than a tenth of the window, and are otherwise sent
+  whole, unless **Compact schemas** is on in the MCP panel, which keeps their
+  shape and drops most of their prose. Built-in tools always go out, including
+  the data and notebook tools a workspace may never use. Nothing filters tools
+  by relevance. Settings › Tools is where you drop one. The tool list also
+  changes when an MCP server connects or drops, or a deferred tool is loaded.
+  Tools come first in a request, so the next request after that misses a
+  hosted backend's prompt cache entirely.
+- **The Context panel and `taurus usage` price every tool, deferred or not.**
+  Their "sent with every request" figure counts every schema, so on a window
+  where MCP tools wait to be loaded it overstates the fixed cost by what those
+  tools add.
 - **A cache entry on Anthropic lasts five minutes.** Taurus asks for the
   default lifetime. A pause longer than that between messages means the next
   one writes the conversation into the cache again, at a quarter over the
