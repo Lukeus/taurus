@@ -753,7 +753,8 @@ and the key in the keychain](screenshots/speech.png)
 | OpenAI or a compatible server | OpenAI's `/v1/audio/speech`, or any server with the same shape, such as Kokoro-FastAPI running locally or an Azure deployment behind APIM ([which needs a key header](configuration.md#reading-replies-aloud-through-the-same-gateway)). Set its address, model and voice. | Each sentence, to the address you set |
 
 Only the sentence being spoken is sent, never the rest of the conversation.
-Keys go in the OS keychain, as provider keys do. ElevenLabs also reads
+Keys go in the OS keychain, as provider keys do, from here or with
+`taurus key set elevenlabs --speech` (or `openai`). ElevenLabs also reads
 `ELEVENLABS_API_KEY` if it's set. The OpenAI-shaped service reads no
 environment variable unless you name one. `OPENAI_API_KEY` is usually
 exported for a model provider, and reading it here would send it to whatever

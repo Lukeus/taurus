@@ -304,7 +304,7 @@ credential store, under the service `taurus` and the provider's id:
 Web-search backends use the same store under `search:<id>`, since you choose
 both kinds of id and a backend and a provider may well share a name. Speech
 services use `speech:elevenlabs` and `speech:openai`, stored from
-**Settings › Voice**.
+**Settings › Voice** or with `--speech`.
 
 Or from a terminal:
 
@@ -313,7 +313,8 @@ taurus key set openai        # prompts, input not echoed
 taurus key set openai < key.txt
 pass show openai | taurus key set openai
 taurus key set brave --search   # the same, for a web-search backend
-taurus key status            # where every key comes from, both kinds
+taurus key set elevenlabs --speech   # or for a speech service
+taurus key status            # where every key comes from, every kind
 taurus key clear openai
 ```
 

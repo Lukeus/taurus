@@ -2112,9 +2112,10 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 - `unverified` **The Windows voice is checked by CI's build, not by ear.** The WinRT calls
   compile there, but nobody has listened to a reply on Windows yet. The same
   is true of `espeak-ng` on Linux.
-- `backlog` **The CLI doesn't read aloud, and `taurus key` doesn't store speech keys.**
-  Both are in the desktop app only. `ELEVENLABS_API_KEY`, or the variable
-  you name for the OpenAI-shaped service, works without the keychain.
+- `backlog` **The CLI doesn't read aloud.** Reading a reply is in the desktop app
+  only. `taurus-cli` doesn't depend on `taurus-speech`, so it's that crate's
+  player behind a flag on `run` and `repl`. Its keys can be stored from the
+  CLI: `taurus key set elevenlabs --speech`.
 - `limit` **A reply is only read in the window that sent it.** Come back to a turn
   that's still running, and it isn't read: joining partway would start
   mid-sentence. Its **Read aloud** button reads it once it's done.
