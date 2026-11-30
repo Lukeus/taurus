@@ -40,7 +40,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::nomic_bert;
 
 pub use catalog::{spec, Spec, DEFAULT_MODEL, MODELS};
-pub use local::{Local, PROVIDER_ID};
+pub use local::{default_threads, Local, PROVIDER_ID};
 pub use models::Models;
 
 #[derive(Debug, thiserror::Error)]

@@ -7633,6 +7633,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "futures",
+ "rayon",
  "reqwest",
  "serde_json",
  "sha2",

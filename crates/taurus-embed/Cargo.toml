@@ -14,6 +14,7 @@ candle-transformers.workspace = true
 tokenizers.workspace = true
 serde_json.workspace = true
 futures.workspace = true
+rayon = "1.12"
 reqwest.workspace = true
 sha2 = "0.10"
 taurus-provider.workspace = true

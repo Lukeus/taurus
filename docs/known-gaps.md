@@ -1466,15 +1466,23 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   lands badly returns three confident near-misses. The tool says they're
   leads, not answers, and that's all it can do about it. Where you know the
   literal text, grep is exact and this is only close.
-- `backlog` **Built-in search embeds on the CPU, and uses every core while it does.**
+- `backlog` **Built-in search embeds on the CPU.**
   The models Taurus runs itself (**On this computer**) go through candle,
   which is pure Rust and builds on all three platforms. It has no GPU path
   here. The first index of this repository took about 29 minutes on an M4
-  Max, against 9 through Ollama on the GPU. Nothing caps the threads, so the
-  machine runs hot for that first index. Closing it means candle's Metal and
-  CUDA back ends, each its own build and test matrix, or onnxruntime, which
-  ships as a C++ prebuilt with no build for Intel macOS. A thread cap is the
-  cheap half and isn't built yet.
+  Max, against 9 through Ollama on the GPU. Closing it means candle's Metal
+  and CUDA back ends, each its own build and test matrix, or onnxruntime,
+  which ships as a C++ prebuilt with no build for Intel macOS.
+- `measured` **Built-in search embeds on half the cores on Windows and Linux.**
+  `embedding_threads` (0, meaning half, by default) sizes a rayon pool that
+  candle's `gemm` multiplies run in. Candle's own element-wise pool stays at
+  the physical core count, and on macOS Accelerate does the multiplies
+  outside the pool on about one core, so the setting does nothing there.
+  `TAURUS_EMBED_THREADS=n cargo test --release -p taurus-embed -- --ignored
+  time_a_fixed_batch` (256 passages) on an 18-core M5 Max built without
+  Accelerate, 2026-11-30, two runs each: all 18 threads took 57–74 s and
+  425–435 s of CPU; 9 took 49–76 s and 288–355 s; 4 took 77–128 s. Wanted:
+  a run on real Windows and Linux hardware on a quiet machine.
 - `limit` **The rules for what isn't embedded only see names and first lines.** A
   vendored library copied into a folder with an ordinary name, like
   `src/lib/jquery.js` unminified, gets embedded; `.taurus/index-ignore` is

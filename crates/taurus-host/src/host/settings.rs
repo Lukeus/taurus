@@ -546,6 +546,10 @@ impl Host {
                 .files()
                 .ready(spec)
                 .map_err(|e| format!("semantic search is off until its model is ready: {e}"))?;
+            // Read here because every index build and search resolves its
+            // backend through this, so a changed setting holds from the next.
+            let threads = self.settings.read().await.embedding_threads;
+            self.local_embeddings.set_threads(threads as usize);
             return Ok(Arc::clone(&self.local_embeddings) as Arc<dyn taurus_provider::Provider>);
         }
         if deferred {

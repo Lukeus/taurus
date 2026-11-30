@@ -1788,6 +1788,13 @@ against 9 through Ollama. After that, only changed files are embedded, and a
 search embeds one short question. The model holds about 550 MB of memory
 while it's in use and is let go after five idle minutes.
 
+On Windows and Linux it embeds on half the cores, so the rest of the
+machine stays usable through a first index. On a test machine, half took no
+longer than all of them. `"embedding_threads"` in `settings.json` changes
+that, and `0` means half. On macOS the heavy work goes through Apple's
+Accelerate, which keeps about one core busy on its own, and the setting
+does nothing there.
+
 **Questions and passages are prefixed the way the model was trained.**
 `nomic-embed-text` expects `search_query: ` before a question and
 `search_document: ` before a passage. CodeRankEmbed, `mxbai-embed-large` and

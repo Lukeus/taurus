@@ -1423,6 +1423,16 @@ pub struct Settings {
     /// get it.
     #[serde(default)]
     pub embedding_provider: String,
+    /// How many threads the models Taurus runs itself (`builtin`) may embed
+    /// on. Zero means half the cores.
+    ///
+    /// Half because a first index runs for many minutes, and the editor, the
+    /// chat and a build should still have room while it does. It bounds
+    /// candle's matrix multiplies on Windows and Linux; on macOS those go
+    /// through Accelerate, which keeps about one core busy on its own and
+    /// isn't reached by this. `taurus_embed::Local` has the detail.
+    #[serde(default)]
+    pub embedding_threads: u32,
     /// Reranking model that reorders `search_code`'s shortlist before the model
     /// reads it. Empty means the similarity order is the answer.
     ///
@@ -2096,6 +2106,7 @@ impl Default for Settings {
             theme_id: String::new(),
             embedding_model: String::new(),
             embedding_provider: String::new(),
+            embedding_threads: 0,
             rerank_model: String::new(),
             rerank_provider: String::new(),
             otlp_endpoint: String::new(),
@@ -2164,6 +2175,10 @@ pub struct StoredSettings {
     /// See [`Settings::embedding_provider`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_provider: Option<String>,
+    /// See [`Settings::embedding_threads`]. Per-layer like the rest, though
+    /// it is the machine's to decide more than the project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_threads: Option<u32>,
     /// See [`Settings::rerank_model`]. Per-layer so a project whose codebase
     /// actually benefits from reranking can turn it on without paying the
     /// extra round trip on every other workspace.
@@ -2267,6 +2282,7 @@ impl StoredSettings {
         self.theme_id = other.theme_id.or(self.theme_id.take());
         self.embedding_model = other.embedding_model.or(self.embedding_model.take());
         self.embedding_provider = other.embedding_provider.or(self.embedding_provider.take());
+        self.embedding_threads = other.embedding_threads.or(self.embedding_threads);
         self.rerank_model = other.rerank_model.or(self.rerank_model.take());
         self.rerank_provider = other.rerank_provider.or(self.rerank_provider.take());
         self.otlp_endpoint = other.otlp_endpoint.or(self.otlp_endpoint.take());
@@ -2332,6 +2348,7 @@ impl StoredSettings {
             embedding_provider: self
                 .embedding_provider
                 .unwrap_or(defaults.embedding_provider),
+            embedding_threads: self.embedding_threads.unwrap_or(defaults.embedding_threads),
             rerank_model: self.rerank_model.unwrap_or(defaults.rerank_model),
             rerank_provider: self.rerank_provider.unwrap_or(defaults.rerank_provider),
             otlp_endpoint: self.otlp_endpoint.unwrap_or(defaults.otlp_endpoint),
@@ -2931,6 +2948,7 @@ mod tests {
             theme_id: Some("midnight".into()),
             embedding_model: Some("nomic-embed-text".into()),
             embedding_provider: Some("ollama".into()),
+            embedding_threads: Some(3),
             rerank_model: Some("bge-reranker".into()),
             rerank_provider: Some("gateway".into()),
             otlp_endpoint: Some("http://localhost:4318".into()),
