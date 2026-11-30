@@ -690,6 +690,18 @@ pub struct Agent {
     lost_usage: std::sync::Mutex<TokenUsage>,
 }
 
+/// The part of a model's window of `model_window` a turn works in, under
+/// [`AgentConfig::context_limit`] `limit`.
+///
+/// Public because the usage report needs the same window the agent decides
+/// deferral on, and the two must not work it out differently.
+pub fn working_window(model_window: u32, limit: Option<u32>) -> u32 {
+    match limit {
+        Some(limit) if limit > 0 && model_window > 0 => model_window.min(limit),
+        _ => model_window,
+    }
+}
+
 /// What a completed turn produced.
 #[derive(Debug)]
 pub struct TurnOutcome {
@@ -1467,43 +1479,62 @@ impl Agent {
                 results.push(ContentBlock::text(reread_note(&asked_again)));
             }
 
-            session.push(Message::new(Role::User, results));
-            // Once a round, so a long delegation that dies half way through
-            // leaves the rounds it did finish rather than nothing at all.
-            self.persist(session).await;
-
-            if self.config.stall_limit > 0 && repeats >= self.config.stall_limit {
-                // "The same failure", not "the same call": what is counted is a
-                // round arriving at an outcome it has already reached, which a
-                // reworded retry of one call does as surely as sending it
-                // twice. See `FailedCall::repeats`.
-                let message = format!(
-                    "Stopped after the same failure came back {repeats} times with nothing \
-                     succeeding in between. Nothing about it will succeed on a further attempt; a \
-                     different approach is needed, or the obstacle needs reporting."
-                );
-                // Recorded in the transcript, so a resumed session can see why
-                // it stopped rather than finding a turn that simply ends.
-                session.push(Message::user(message.clone()));
-                let _ = ui.send(UiEvent::Error { message }).await;
-                info!(repeats, "stopping a stalled turn");
-                return Err(AgentError::Stalled(repeats));
-            }
-
+            // "The same failure", not "the same call": what is counted is a
+            // round arriving at an outcome it has already reached, which a
+            // reworded retry of one call does as surely as sending it twice.
+            // See `FailedCall::repeats`.
+            let stalled =
+                (self.config.stall_limit > 0 && repeats >= self.config.stall_limit).then(|| {
+                    format!(
+                        "Stopped after the same failure came back {repeats} times with nothing \
+                         succeeding in between. Nothing about it will succeed on a further \
+                         attempt; a different approach is needed, or the obstacle needs \
+                         reporting."
+                    )
+                });
             // A tool that ends the turn — a delegate's `finish` — ends it
             // here, with its result on record. The nudges a plain answer would
             // have met still apply: a delegate that reports done on work it
             // never ran gets asked to check it, and reports again.
-            if ended {
-                if let Some(nudge) = self.owed_nudge(
+            let nudge = if ended && stalled.is_none() {
+                self.owed_nudge(
                     unverified,
                     &ran,
                     captured > started_with,
                     failed_check.as_ref(),
                     &mut nudged,
                     &mut plan_nudged,
-                ) {
-                    session.push(Message::user(nudge));
+                )
+            } else {
+                None
+            };
+            // Both ride in the round's results rather than following them as a
+            // message of their own: two user messages side by side is a shape
+            // a strict chat template can refuse. Decided before the push,
+            // because the transcript only appends, and a message changed after
+            // it's written is changed in memory alone. The stop notice is
+            // recorded so a resumed session can see why it stopped rather than
+            // finding a turn that simply ends.
+            if let Some(message) = &stalled {
+                results.push(ContentBlock::text(message.clone()));
+            }
+            if let Some(nudge) = nudge.clone() {
+                results.push(ContentBlock::text(nudge));
+            }
+
+            session.push(Message::new(Role::User, results));
+            // Once a round, so a long delegation that dies half way through
+            // leaves the rounds it did finish rather than nothing at all.
+            self.persist(session).await;
+
+            if let Some(message) = stalled {
+                let _ = ui.send(UiEvent::Error { message }).await;
+                info!(repeats, "stopping a stalled turn");
+                return Err(AgentError::Stalled(repeats));
+            }
+
+            if ended {
+                if nudge.is_some() {
                     continue;
                 }
                 let _ = ui
@@ -2374,10 +2405,7 @@ impl Agent {
     /// The part of the model's window this turn works in. See
     /// [`AgentConfig::context_limit`].
     fn working_window(&self, model_window: u32) -> u32 {
-        match self.config.context_limit {
-            Some(limit) if limit > 0 && model_window > 0 => model_window.min(limit),
-            _ => model_window,
-        }
+        working_window(model_window, self.config.context_limit)
     }
 
     /// What the recent messages kept verbatim cost, calibrated: the part of
@@ -2820,11 +2848,11 @@ impl Agent {
             if self.registry.get(crate::deferred::LOAD_TOOLS).is_none() {
                 return BTreeSet::new();
             }
-            let tools = crate::deferred::deferrable(&self.registry);
-            let cost: u32 = tools.values().sum();
-            if !self.config.defer_tools.defers(cost, window) {
+            let tools = crate::deferred::decide(&self.registry, self.config.defer_tools, window);
+            if tools.is_empty() {
                 return BTreeSet::new();
             }
+            let cost: u32 = tools.values().sum();
             info!(
                 tools = tools.len(),
                 tokens = cost,

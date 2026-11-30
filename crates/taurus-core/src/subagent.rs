@@ -1498,6 +1498,21 @@ mod tests {
             out.contains("nothing to run against"),
             "the later report wins: {out}"
         );
+        // The nudge rides in with `finish`'s result rather than following it
+        // as a second user message, which a strict chat template can refuse.
+        use taurus_provider::{ContentBlock, Role};
+        let asked = provider.requests().await[2].messages.clone();
+        assert!(
+            asked
+                .windows(2)
+                .all(|pair| !(pair[0].role == Role::User && pair[1].role == Role::User)),
+            "{asked:?}"
+        );
+        let last = asked.last().unwrap();
+        assert!(last
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. })));
     }
 
     #[tokio::test]

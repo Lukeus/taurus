@@ -10,6 +10,7 @@ mod ask;
 mod data_cmd;
 mod delegates_cmd;
 mod doctor_cmd;
+mod embeddings_cmd;
 mod fork_cmd;
 mod hooks_cmd;
 mod key_cmd;
@@ -261,6 +262,14 @@ enum Command {
     /// Check everything a run depends on: config files, providers, MCP
     /// servers and language servers. Changes nothing.
     Doctor {
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+    /// List and download the embedding models Taurus runs itself, for
+    /// semantic search with no model server.
+    Embeddings {
+        #[command(subcommand)]
+        command: embeddings_cmd::EmbeddingsCommand,
         #[command(flatten)]
         session: SessionArgs,
     },
@@ -638,6 +647,11 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             data_cmd::run(&runtime.host, command).await
         }
 
+        Command::Embeddings { command, session } => {
+            let host = build_host(&session, Policy::default(), servers).await?.host;
+            embeddings_cmd::run(&host, command).await
+        }
+
         Command::Key { command, session } => {
             let host = build_host(&session, Policy::default(), servers).await?.host;
             key_cmd::run(&host, command).await
@@ -749,8 +763,32 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Usage { session, id, all } => {
             let host = build_host(&session, Policy::default(), servers).await?.host;
             let workspace = host.workspace().await;
-            let fixed =
-                usage_cmd::Fixed::new(&host.system_prompt().await, host.tool_definitions().await);
+            // The model the conversation's next request would go to, as
+            // `run --resume` would pick it with the same flags: its window
+            // decides which tools wait to be loaded. `--all` totals many, so
+            // it's the model a new one would start on. A backend that can't be
+            // reached leaves the window unknown, and every tool is priced as
+            // sent.
+            let one = (!all)
+                .then(|| {
+                    id.clone()
+                        .or_else(|| taurus_host::sessions::latest(&workspace).map(|s| s.id))
+                })
+                .flatten();
+            let (provider, model) = one
+                .and_then(|id| session::resumed_choice(&id, &session))
+                .unwrap_or_else(|| (session.provider.clone(), session.model.clone()));
+            let window = match host
+                .resolve_model(provider.as_deref(), model.as_deref())
+                .await
+            {
+                Ok((provider_id, model)) => host.working_window(&provider_id, &model).await,
+                Err(_) => None,
+            };
+            let fixed = usage_cmd::Fixed::offered(
+                &host.system_prompt().await,
+                host.tool_offer(window).await,
+            );
             usage_cmd::run(&workspace, id.as_deref(), all, &fixed)
         }
     }
@@ -805,6 +843,7 @@ impl Servers {
             | Command::Notes { .. }
             | Command::Agents { .. }
             | Command::Data { .. }
+            | Command::Embeddings { .. }
             | Command::Key { .. }
             | Command::Models { .. } => Self::Leave,
         }

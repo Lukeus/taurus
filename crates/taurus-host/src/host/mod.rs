@@ -1545,6 +1545,7 @@ fn located(agent: &AgentDefinition) -> String {
 mod catalog;
 mod data;
 mod delegates;
+mod embeddings;
 mod library;
 mod mcp;
 mod notes;
@@ -1552,6 +1553,7 @@ mod providers;
 mod routes;
 mod settings;
 
+pub use embeddings::BuiltinEmbeddingModel;
 pub use routes::Job as RouteJob;
 mod turn;
 mod workspace;

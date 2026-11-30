@@ -3019,6 +3019,13 @@ body.resizing-y iframe {
   stroke: var(--rule);
   stroke-width: 1;
 }
+/* What a shape draws over itself: a cylinder's lip, a subroutine's bars, a
+   double circle's inner ring. Part of the outline, so in the outline's colour. */
+.flow-detail {
+  fill: none;
+  stroke: var(--rule);
+  stroke-width: 1;
+}
 .flow-name {
   fill: var(--text);
   font-family: var(--mono);

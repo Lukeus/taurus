@@ -166,6 +166,10 @@ nobody can list every variable some program runs something from. The list is in
   husky's scripts there run the ones a project writes in `.husky`. Every value
   in the repository's settings and in yours counts, not only the one git would
   settle on. `include.path` isn't followed.
+- a hook manager's file at the top of the working tree, which it reads and then
+  runs on the next commit: pre-commit's `.pre-commit-config.yaml`, lefthook's
+  `lefthook.yml` (and `.lefthook.yml`, `.config/lefthook.yml`, its other
+  formats and its `-local` file), and overcommit's `.overcommit.yml`
 
 Otherwise a grant to edit source could give itself every other grant. Any tool
 that names the file it writes is held to this, `run_recipe`'s output included.

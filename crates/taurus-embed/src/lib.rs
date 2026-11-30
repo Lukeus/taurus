@@ -40,7 +40,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::nomic_bert;
 
 pub use catalog::{spec, Spec, DEFAULT_MODEL, MODELS};
-pub use local::{Local, PROVIDER_ID};
+pub use local::{default_threads, Local, PROVIDER_ID};
 pub use models::Models;
 
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +50,10 @@ pub enum EmbedError {
         catalog::known_ids()
     )]
     UnknownModel { name: String },
-    #[error("{0} isn't downloaded yet. Download it under Settings → Search.")]
+    #[error(
+        "{0} isn't downloaded yet. Download it under Settings → Search, or with \
+         `taurus embeddings download {0}`."
+    )]
     ModelMissing(String),
     #[error("couldn't load {path}: {reason}. Delete the model under Settings → Search and download it again.")]
     Load { path: String, reason: String },

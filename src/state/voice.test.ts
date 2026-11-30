@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => {}
 
 import { clock, megabytes, useVoice } from "./voice";
 
-const status = (installed: boolean) => ({
+const status = (installed: boolean, dictation: "local" | "openai" = "local") => ({
   model: "base.en",
   models: [
     { id: "tiny.en", summary: "", bytes: 32_166_155, english_only: true, installed: false },
@@ -28,6 +28,7 @@ const status = (installed: boolean) => ({
   languages: [{ code: "en", name: "English" }],
   microphone: "MacBook Pro Microphone",
   folder: "/home/me/.taurus/models/whisper",
+  dictation,
 });
 
 /** Answers each command the way the backend would, from a table. */
@@ -68,6 +69,15 @@ describe("pressing the mic", () => {
     expect(phase.kind === "offer" && phase.model.id).toBe("base.en");
     expect(calls("voice_start")).toHaveLength(0);
     expect(calls("voice_download")).toHaveLength(0);
+  });
+
+  it("listens without a model when a service transcribes", async () => {
+    backend({ voice_status: () => status(false, "openai"), voice_stop: () => "hello" });
+    await useVoice.getState().press();
+    expect(useVoice.getState().phase.kind).toBe("listening");
+    expect(calls("voice_download")).toHaveLength(0);
+    await useVoice.getState().press();
+    expect(useVoice.getState().heard).toEqual({ text: "hello" });
   });
 
   it("listens, then hands over what it heard", async () => {

@@ -1,4 +1,4 @@
-import { STAGE_LABEL_Y, type FlowLayout } from "../lib/flow";
+import { outline, STAGE_LABEL_Y, type Box, type FlowLayout } from "../lib/flow";
 
 /**
  * A flow diagram, drawn.
@@ -52,20 +52,13 @@ export function FlowDiagram({
           {plan.arrows.map((arrow, i) => (
             <g key={i} className={`flow-arrow${arrow.back ? " back" : ""}`}>
               <path className="flow-line" d={arrow.path} fill="none" />
-              <path className="flow-head" d={arrow.head} />
+              {arrow.head && <path className="flow-head" d={arrow.head} />}
             </g>
           ))}
 
           {plan.boxes.map((box) => (
             <g key={box.key} className="flow-node">
-              <rect
-                className="flow-rect"
-                x={box.x}
-                y={box.y}
-                width={box.width}
-                height={box.height}
-                rx={7}
-              />
+              <Outline box={box} />
               <text
                 className="flow-name"
                 x={box.x + box.width / 2}
@@ -109,5 +102,34 @@ export function FlowDiagram({
         </g>
       </svg>
     </div>
+  );
+}
+
+/**
+ * A box's outline. The plain box stays the `<rect>` it always was, so a
+ * `show_flow` card draws exactly what it did; every other shape is a path the
+ * layout worked out inside the same bounds.
+ */
+function Outline({ box }: { box: Box }) {
+  const shape = outline(box);
+  if (!shape) {
+    return (
+      <rect
+        className="flow-rect"
+        x={box.x}
+        y={box.y}
+        width={box.width}
+        height={box.height}
+        rx={7}
+      />
+    );
+  }
+  return (
+    <>
+      <path className="flow-rect" d={shape.outline} />
+      {shape.detail.map((d, i) => (
+        <path key={i} className="flow-detail" d={d} />
+      ))}
+    </>
   );
 }

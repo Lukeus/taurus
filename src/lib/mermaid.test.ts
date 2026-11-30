@@ -83,10 +83,10 @@ describe("reading a flowchart's header", () => {
 });
 
 describe("reading a flowchart's nodes", () => {
-  it("reads the text out of every shape, and draws them all as boxes", () => {
-    // A diamond for a decision is a real loss and it is written down as one.
+  it("reads the text and the shape out of every shape", () => {
     // Reading the text out is not optional: `A{Is it cached?}` with the shape
-    // unparsed is a box labelled `A`.
+    // unparsed is a box labelled `A`. The shape is kept too, because the
+    // diamond is what says "this is where it branches".
     const source = [
       "flowchart LR",
       "  a[square] --> b(round)",
@@ -98,22 +98,45 @@ describe("reading a flowchart's nodes", () => {
       "  g --> h{{hexagon}}",
       "  h --> i[/parallelogram/]",
       "  i --> j>flag]",
+      "  j --> k(((double)))",
+      "  k --> l[\\back\\]",
+      "  l --> m[/trapezoid\\]",
+      "  m --> n[\\upside down/]",
     ].join("\n");
-    const labels = asFlow(source).input.stages.flatMap((s) =>
-      s.nodes.map((n) => n.label),
+    const nodes = asFlow(source).input.stages.flatMap((s) =>
+      s.nodes.map((n) => `${n.label}:${n.shape ?? "box"}`),
     );
-    expect(labels).toEqual([
-      "square",
-      "round",
-      "stadium",
-      "subroutine",
-      "cylinder",
-      "circle",
-      "diamond",
-      "hexagon",
-      "parallelogram",
-      "flag",
+    expect(nodes).toEqual([
+      "square:box",
+      "round:box",
+      "stadium:stadium",
+      "subroutine:subroutine",
+      "cylinder:cylinder",
+      "circle:circle",
+      "diamond:diamond",
+      "hexagon:hexagon",
+      "parallelogram:lean-right",
+      "flag:flag",
+      "double:double-circle",
+      "back:lean-left",
+      "trapezoid:trapezoid",
+      "upside down:trapezoid-alt",
     ]);
+  });
+
+  it("leaves a plain box's shape unsaid, as a show_flow payload does", () => {
+    const { input } = asFlow("flowchart LR\n  a[Client] --> b");
+    expect(input.stages.flatMap((s) => s.nodes).map((n) => "shape" in n)).toEqual([
+      false,
+      false,
+    ]);
+  });
+
+  it("takes the shape from the mention that gave the label", () => {
+    // `a --> b` then `b{Cached?}` is the usual order, and the diamond belongs
+    // to `b` however late it was declared.
+    const { input } = asFlow("flowchart LR\n  a --> b\n  b{Cached?}");
+    expect(input.stages[1].nodes[0]).toMatchObject({ label: "Cached?", shape: "diamond" });
   });
 
   it("keeps a bracket that is inside quotes", () => {
@@ -200,6 +223,20 @@ describe("reading a flowchart's links", () => {
   it("reads an arrowhead as an arrowhead rather than the start of a label", () => {
     const { input } = asFlow("flowchart LR\n  a --x b --> c\n  c --o d");
     expect(arrows(input)).toEqual(["a -> b", "b -> c", "c -> d"]);
+  });
+
+  it("keeps which head each link ends in", () => {
+    const ends = (line: string) =>
+      asFlow(`flowchart LR\n  ${line}`).input.edges.map((e) => e.end ?? "arrow");
+    expect(ends("a --> b")).toEqual(["arrow"]);
+    expect(ends("a --o b")).toEqual(["circle"]);
+    expect(ends("a --x b")).toEqual(["cross"]);
+    expect(ends("a --- b")).toEqual(["none"]);
+    expect(ends("a -.- b")).toEqual(["none"]);
+    expect(ends("a ==> b")).toEqual(["arrow"]);
+    expect(ends("a -- maybe --x b")).toEqual(["cross"]);
+    expect(ends("a -- just joined --- b")).toEqual(["none"]);
+    expect(ends("a <--> b")).toEqual(["arrow", "arrow"]);
   });
 
   it("takes a single dash inside a middle label as text", () => {

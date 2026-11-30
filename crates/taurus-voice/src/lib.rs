@@ -1,11 +1,13 @@
 //! Speech input: the microphone, and turning what it heard into text.
 //!
-//! Everything runs on this machine. Audio goes from the default input device
-//! into memory, through whisper.cpp, and out as a string; nothing is written to
-//! disk and nothing is sent anywhere. The one network call in the crate is the
-//! model download in [`models`], which a person starts.
+//! By default everything runs on this machine. Audio goes from the default
+//! input device into memory, through whisper.cpp, and out as a string; nothing
+//! is written to disk and nothing is sent anywhere. The network calls in the
+//! crate are the model download in [`models`], which a person starts, and
+//! [`remote`], which only runs when somebody has picked a transcription
+//! service in Settings.
 //!
-//! Three parts, used in this order:
+//! Three parts, used in this order, and a fourth in place of the third:
 //!
 //! - [`models`] — the speech models Taurus knows, pinned by size and checksum,
 //!   and fetching one the first time it is wanted. Not bundled: a 60 MB file in
@@ -14,6 +16,9 @@
 //!   level while it runs and handing back 16 kHz mono when it stops.
 //! - [`transcribe`] — whisper.cpp over that audio, with the workspace's names
 //!   offered as a hint so a project's own words come back spelled right.
+//! - [`remote`] — the same recording sent to a service shaped like OpenAI's
+//!   `/v1/audio/transcriptions`, with the same hint, for a machine too slow
+//!   for whisper.cpp.
 //!
 //! [`Voice`] holds the state the three share: at most one recording, and the
 //! model that was loaded last.
@@ -21,6 +26,7 @@
 pub mod capture;
 pub mod languages;
 pub mod models;
+pub mod remote;
 mod resample;
 pub mod transcribe;
 
@@ -112,6 +118,10 @@ pub enum VoiceError {
     Load { path: String, reason: String },
     #[error("Transcribing failed: {0}")]
     Transcribe(String),
+    /// The transcription service couldn't be reached or said no. The text
+    /// already says what to do about it.
+    #[error("{0}")]
+    Service(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -140,6 +150,9 @@ pub struct Voice {
     models: Models,
     engine: Engine,
     recording: Mutex<Option<Recording>>,
+    /// For [`remote`]. Kept, so a second dictation reuses the connection the
+    /// first one opened.
+    http: reqwest::Client,
 }
 
 impl Voice {
@@ -150,6 +163,10 @@ impl Voice {
             models: Models::new(dir),
             engine: Engine::default(),
             recording: Mutex::new(None),
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -223,5 +240,25 @@ impl Voice {
         let path = self.models.ready(spec)?;
         self.engine
             .transcribe(spec, language, &path, audio, hint, abort)
+    }
+
+    /// Turns captured audio into text on `service` instead, expecting
+    /// `language` the way [`Voice::transcribe`] does, or detecting it for
+    /// [`AUTO`].
+    ///
+    /// Stopped by dropping the future: the caller races it against a cancel.
+    pub async fn transcribe_on(
+        &self,
+        service: &remote::Service,
+        language: &str,
+        audio: &Captured,
+        hint: &str,
+    ) -> Result<String, VoiceError> {
+        let language = languages::language(language)?;
+        let ask = remote::Ask {
+            language: (language != AUTO).then_some(language),
+            prompt: hint,
+        };
+        remote::transcribe(&self.http, service, audio, ask).await
     }
 }

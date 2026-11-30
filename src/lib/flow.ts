@@ -43,13 +43,46 @@ export type FlowNodeIn = {
   label: string;
   /** A second, quieter line inside the box. */
   note?: string | null;
+  /** The outline drawn around it. A plain box when absent. */
+  shape?: FlowShape;
 };
+
+/**
+ * The outlines a box can have, which are Mermaid's.
+ *
+ * `show_flow` never sets one: its boxes are components and every one is the
+ * same kind of thing. A Mermaid flowchart is more often a procedure, where the
+ * diamond is what says "this is where it branches", so a fence keeps the shape
+ * it was written with.
+ */
+export type FlowShape =
+  | "box"
+  | "stadium"
+  | "subroutine"
+  | "cylinder"
+  | "circle"
+  | "double-circle"
+  | "diamond"
+  | "hexagon"
+  | "lean-right"
+  | "lean-left"
+  | "trapezoid"
+  | "trapezoid-alt"
+  | "flag";
+
+/** What sits at the arrow's far end. An ordinary arrowhead when absent. */
+export type FlowEnd = "arrow" | "circle" | "cross" | "none";
 
 /** One column: everything at the same depth. */
 export type FlowStageIn = { name?: string | null; nodes: FlowNodeIn[] };
 
 /** One arrow. `from` and `to` are node keys. */
-export type FlowEdgeIn = { from: string; to: string; label?: string | null };
+export type FlowEdgeIn = {
+  from: string;
+  to: string;
+  label?: string | null;
+  end?: FlowEnd;
+};
 
 export type FlowInput = {
   title: string;
@@ -78,6 +111,7 @@ export type Box = {
   key: string;
   label: string;
   note: string | null;
+  shape: FlowShape;
   stage: number;
   x: number;
   y: number;
@@ -139,15 +173,7 @@ export function plan(input: FlowInput): FlowLayout {
   // Each column is as wide as it needs to be, so one long label costs width
   // once rather than across every stage.
   const widths = stages.map((stage) =>
-    stage.nodes.reduce(
-      (max, node) =>
-        Math.max(
-          max,
-          textWidth(node.label, NAME_SIZE) + 26,
-          node.note ? textWidth(node.note, NOTE_SIZE) + 22 : 0,
-        ),
-      NODE_MIN_W,
-    ),
+    stage.nodes.reduce((max, node) => Math.max(max, fit(node)), NODE_MIN_W),
   );
   const heights = stages.map((stage) =>
     stage.nodes.reduce(
@@ -169,6 +195,7 @@ export function plan(input: FlowInput): FlowLayout {
         key: node.key,
         label: node.label,
         note: node.note ?? null,
+        shape: node.shape ?? "box",
         stage: s,
         x: left(s),
         y,
@@ -191,7 +218,13 @@ export function plan(input: FlowInput): FlowLayout {
     const from = at.get(edge.from);
     const to = at.get(edge.to);
     if (!from || !to) continue;
-    routes.push({ from, to, label: edge.label ?? null, kind: kindOf(from, to) });
+    routes.push({
+      from,
+      to,
+      label: edge.label ?? null,
+      end: edge.end ?? "arrow",
+      kind: kindOf(from, to),
+    });
   }
 
   // Every backward run is measured from the same floor: the deepest box in the
@@ -272,7 +305,7 @@ function kindOf(from: Box, to: Box): Kind {
   return "under";
 }
 
-type Route = { from: Box; to: Box; label: string | null; kind: Kind };
+type Route = { from: Box; to: Box; label: string | null; end: FlowEnd; kind: Kind };
 
 /**
  * One arrow, routed.
@@ -300,7 +333,7 @@ type Route = { from: Box; to: Box; label: string | null; kind: Kind };
  * start [`STAGE_H`] below them, and a ring [`SELF_LOOP`] tall clears both.
  */
 function arrow(route: Route, at: { floor: number; lane: number }): Arrow {
-  const { from, to, label } = route;
+  const { from, to, label, end } = route;
 
   if (route.kind === "forward") {
     const x1 = from.x + from.width;
@@ -310,7 +343,7 @@ function arrow(route: Route, at: { floor: number; lane: number }): Arrow {
     const bend = Math.max((x2 - x1) / 2, 18);
     return {
       path: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`,
-      head: head(x2, y2, "right"),
+      head: head(x2, y2, "right", end),
       label,
       // Above the midpoint of the curve, which for a cubic with symmetric
       // handles is the average of the two ends.
@@ -327,7 +360,7 @@ function arrow(route: Route, at: { floor: number; lane: number }): Arrow {
     const top = from.y - SELF_LOOP - at.lane * SELF_LANE;
     return {
       path: `M ${out} ${from.y} V ${top} H ${back} V ${from.y}`,
-      head: head(back, from.y, "down"),
+      head: head(back, from.y, "down", end),
       label,
       // Beside the ring rather than above it. Centred above, a label on the
       // top box of a named stage would sit in the stage heading's line.
@@ -347,7 +380,7 @@ function arrow(route: Route, at: { floor: number; lane: number }): Arrow {
     const out = from.x - SIDE_LOOP - at.lane * SIDE_LANE;
     return {
       path: `M ${from.x} ${y1} H ${out} V ${y2} H ${to.x}`,
-      head: head(to.x, y2, "right"),
+      head: head(to.x, y2, "right", end),
       label,
       labelAt: { x: out - 4, y: (y1 + y2) / 2, anchor: "end" },
       // Routed like a loop and **not drawn as one**. The route is geometry —
@@ -370,7 +403,7 @@ function arrow(route: Route, at: { floor: number; lane: number }): Arrow {
   const drop = at.floor + BOTTOM_LOOP + at.lane * BOTTOM_LANE;
   return {
     path: `M ${x1} ${y1} V ${drop} H ${x2} V ${y2}`,
-    head: head(x2, y2, "up"),
+    head: head(x2, y2, "up", end),
     label,
     labelAt: { x: (x1 + x2) / 2, y: drop + 13 },
     back: true,
@@ -461,6 +494,14 @@ const NAME_SIZE = 12.5;
 const NOTE_SIZE = 10.5;
 /** See `SequenceCard` — text is estimated, not measured, so layout stays pure. */
 const ADVANCE = 0.6;
+/** How far a hexagon's points, a parallelogram's lean and a flag's notch reach. */
+const SLANT = 10;
+/** Where a subroutine's inner bars sit, in from each side. */
+const SUBROUTINE_INSET = 7;
+/** Half the height of a cylinder's top and bottom ellipses. */
+const CYLINDER_LIP = 5;
+/** Between a double circle's two rings. */
+const DOUBLE_GAP = 4;
 
 /** How far a same-stage loop reaches left of its column. */
 const SIDE_LOOP = 22;
@@ -489,14 +530,249 @@ function labelWidth(label: string | null): number {
 }
 
 /**
- * The arrowhead, as a filled triangle. A path per arrow rather than a shared
+ * The arrowhead, as a filled path. A path per arrow rather than a shared
  * `<marker>`, which would be addressed by a document id two cards could
  * collide on.
+ *
+ * Mermaid's `--o` and `--x` end in a dot and a cross, and `---` in nothing at
+ * all. All three are filled shapes too, so every end is styled by the one
+ * `.flow-head` rule and a dashed loop's end fades with its line.
  */
-function head(x: number, y: number, pointing: "right" | "up" | "down"): string {
+function head(
+  x: number,
+  y: number,
+  pointing: "right" | "up" | "down",
+  end: FlowEnd = "arrow",
+): string {
+  if (end === "none") return "";
+  // The direction the line travels in, so the dot and the cross can sit just
+  // inside the box edge whichever way the line arrives.
+  const [ux, uy] = pointing === "up" ? [0, -1] : pointing === "down" ? [0, 1] : [1, 0];
+  if (end === "circle") {
+    const cx = x - ux * 4;
+    const cy = y - uy * 4;
+    return `M ${cx - 4} ${cy} A 4 4 0 1 0 ${cx + 4} ${cy} A 4 4 0 1 0 ${cx - 4} ${cy} Z`;
+  }
+  if (end === "cross") {
+    const cx = x - ux * 5;
+    const cy = y - uy * 5;
+    // Two bars wound the same way, so where they overlap is filled rather
+    // than punched out.
+    const r = Math.SQRT1_2;
+    return `${bar(cx, cy, r, r)} ${bar(cx, cy, r, -r)}`;
+  }
   if (pointing === "up") return `M ${x} ${y} L ${x - 4} ${y + 7} L ${x + 4} ${y + 7} Z`;
   if (pointing === "down") return `M ${x} ${y} L ${x - 4} ${y - 7} L ${x + 4} ${y - 7} Z`;
   return `M ${x} ${y} L ${x - 7} ${y - 4} L ${x - 7} ${y + 4} Z`;
+}
+
+/** One stroke of a cross: 9px long and 2px thick, centred on `cx, cy`. */
+function bar(cx: number, cy: number, dx: number, dy: number): string {
+  const a = 4.5;
+  const t = 1;
+  // Perpendicular, always turned the same way, which is what keeps the two
+  // bars of a cross wound alike.
+  const px = -dy;
+  const py = dx;
+  const corners = [
+    [cx + a * dx + t * px, cy + a * dy + t * py],
+    [cx + a * dx - t * px, cy + a * dy - t * py],
+    [cx - a * dx - t * px, cy - a * dy - t * py],
+    [cx - a * dx + t * px, cy - a * dy + t * py],
+  ];
+  return `M ${corners.map(([px, py]) => `${round(px)} ${round(py)}`).join(" L ")} Z`;
+}
+
+function round(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * How wide a box has to be for its text to stay inside its outline.
+ *
+ * A box with square sides has the whole width for its text, and the 26px is
+ * margin. A diamond or an ellipse narrows towards the top and bottom, so its
+ * text has to fit across the outline at the height the text actually reaches,
+ * not at the middle. Each line is checked at its own furthest point from the
+ * centre: the label alone sits on the centre line, and with a note the label
+ * rides high and the note low, which is why a diamond with a note is wider
+ * than one without.
+ *
+ * The shapes that only lean or notch their sides (parallelogram, trapezoid,
+ * flag, hexagon, stadium) take less from the sides than the existing margin
+ * at any height the text reaches, so they keep the plain width.
+ */
+function fit(node: FlowNodeIn): number {
+  const name = textWidth(node.label, NAME_SIZE);
+  const note = node.note ? textWidth(node.note, NOTE_SIZE) : 0;
+  const plain = Math.max(name + 26, node.note ? note + 22 : 0);
+  const shape = node.shape ?? "box";
+
+  if (shape === "subroutine") return plain + 2 * SUBROUTINE_INSET;
+  if (shape !== "diamond" && shape !== "circle" && shape !== "double-circle") {
+    return plain;
+  }
+
+  const half = (node.note ? NODE_H_NOTE : NODE_H) / 2;
+  // How far each line's ink reaches from the box's centre line. The label is
+  // drawn at `y + 19` with a note and on the centre without; see FlowDiagram.
+  const lines = node.note
+    ? [
+        { width: name, reach: half - 12 },
+        { width: note, reach: 39 - half },
+      ]
+    : [{ width: name, reach: 8 }];
+  const across = (reach: number) =>
+    shape === "diamond" ? 1 - reach / half : Math.sqrt(1 - (reach / half) ** 2);
+  const inner = shape === "double-circle" ? 2 * DOUBLE_GAP : 0;
+  return Math.max(
+    plain,
+    ...lines.map((line) => Math.ceil((line.width + 12) / across(line.reach)) + inner),
+  );
+}
+
+/**
+ * A box's outline, inside the bounds the layout gave it.
+ *
+ * `outline` is the filled shape, and `detail` is any line drawn over it — the
+ * front lip of a cylinder, the bars of a subroutine, the inner ring of a
+ * double circle. `null` for a plain box, which keeps drawing the `<rect>` it
+ * always has.
+ *
+ * Every outline meets the box's bounds at the middle of each side, because
+ * that is where the arrows end: a forward arrow arrives at the left edge's
+ * midpoint, a loop leaves the top or bottom centre. A diamond's tips, an
+ * ellipse's sides and a hexagon's points all sit there already. The leaning
+ * shapes and the flag lean across the box edge rather than inside it, a few
+ * pixels out at the corners, so their sides still cross it where the arrow
+ * lands instead of leaving the head floating short.
+ */
+export function outline(box: Box): { outline: string; detail: string[] } | null {
+  const { x, y, width: w, height: h } = box;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const right = x + w;
+  const bottom = y + h;
+  const poly = (points: [number, number][]) =>
+    `M ${points.map(([px, py]) => `${round(px)} ${round(py)}`).join(" L ")} Z`;
+  const ellipse = (rx: number, ry: number) =>
+    `M ${round(cx - rx)} ${round(cy)} A ${round(rx)} ${round(ry)} 0 1 0 ${round(cx + rx)} ${round(cy)} ` +
+    `A ${round(rx)} ${round(ry)} 0 1 0 ${round(cx - rx)} ${round(cy)} Z`;
+
+  switch (box.shape) {
+    case "box":
+      return null;
+    case "stadium": {
+      const r = h / 2;
+      return {
+        outline: `M ${x + r} ${y} H ${right - r} A ${r} ${r} 0 0 1 ${right - r} ${bottom} H ${x + r} A ${r} ${r} 0 0 1 ${x + r} ${y} Z`,
+        detail: [],
+      };
+    }
+    case "subroutine":
+      return {
+        outline: poly([
+          [x, y],
+          [right, y],
+          [right, bottom],
+          [x, bottom],
+        ]),
+        detail: [
+          `M ${x + SUBROUTINE_INSET} ${y} V ${bottom}`,
+          `M ${right - SUBROUTINE_INSET} ${y} V ${bottom}`,
+        ],
+      };
+    case "cylinder": {
+      const ry = CYLINDER_LIP;
+      const rx = w / 2;
+      return {
+        outline:
+          `M ${x} ${y + ry} A ${rx} ${ry} 0 0 1 ${right} ${y + ry} V ${bottom - ry} ` +
+          `A ${rx} ${ry} 0 0 1 ${x} ${bottom - ry} Z`,
+        detail: [`M ${x} ${y + ry} A ${rx} ${ry} 0 0 0 ${right} ${y + ry}`],
+      };
+    }
+    case "circle":
+      return { outline: ellipse(w / 2, h / 2), detail: [] };
+    case "double-circle":
+      return {
+        outline: ellipse(w / 2, h / 2),
+        detail: [ellipse(w / 2 - DOUBLE_GAP, h / 2 - DOUBLE_GAP)],
+      };
+    case "diamond":
+      return {
+        outline: poly([
+          [cx, y],
+          [right, cy],
+          [cx, bottom],
+          [x, cy],
+        ]),
+        detail: [],
+      };
+    case "hexagon":
+      return {
+        outline: poly([
+          [x, cy],
+          [x + SLANT, y],
+          [right - SLANT, y],
+          [right, cy],
+          [right - SLANT, bottom],
+          [x + SLANT, bottom],
+        ]),
+        detail: [],
+      };
+    case "lean-right":
+      return {
+        outline: poly([
+          [x + SLANT / 2, y],
+          [right + SLANT / 2, y],
+          [right - SLANT / 2, bottom],
+          [x - SLANT / 2, bottom],
+        ]),
+        detail: [],
+      };
+    case "lean-left":
+      return {
+        outline: poly([
+          [x - SLANT / 2, y],
+          [right - SLANT / 2, y],
+          [right + SLANT / 2, bottom],
+          [x + SLANT / 2, bottom],
+        ]),
+        detail: [],
+      };
+    case "trapezoid":
+      return {
+        outline: poly([
+          [x + SLANT / 2, y],
+          [right - SLANT / 2, y],
+          [right + SLANT / 2, bottom],
+          [x - SLANT / 2, bottom],
+        ]),
+        detail: [],
+      };
+    case "trapezoid-alt":
+      return {
+        outline: poly([
+          [x - SLANT / 2, y],
+          [right + SLANT / 2, y],
+          [right - SLANT / 2, bottom],
+          [x + SLANT / 2, bottom],
+        ]),
+        detail: [],
+      };
+    case "flag":
+      return {
+        outline: poly([
+          [x - SLANT, y],
+          [right, y],
+          [right, bottom],
+          [x - SLANT, bottom],
+          [x, cy],
+        ]),
+        detail: [],
+      };
+  }
 }
 
 /** What a screen reader is told, since the picture says nothing to one. */
@@ -541,7 +817,8 @@ export function mermaid(input: FlowInput): string {
     if (named) lines.push(`    subgraph s${s}[${named}]`);
     for (const node of stage.nodes) {
       const text = node.note ? `${node.label}<br/>${node.note}` : node.label;
-      lines.push(`    ${named ? "    " : ""}${alias.get(node.key)}["${text}"]`);
+      const [open, close] = BRACKETS[node.shape ?? "box"];
+      lines.push(`    ${named ? "    " : ""}${alias.get(node.key)}${open}"${text}"${close}`);
     }
     if (named) lines.push("    end");
   });
@@ -549,9 +826,34 @@ export function mermaid(input: FlowInput): string {
     const from = alias.get(edge.from);
     const to = alias.get(edge.to);
     if (!from || !to) continue;
+    const link = LINKS[edge.end ?? "arrow"];
     lines.push(
-      edge.label ? `    ${from} -->|${edge.label}| ${to}` : `    ${from} --> ${to}`,
+      edge.label ? `    ${from} ${link}|${edge.label}| ${to}` : `    ${from} ${link} ${to}`,
     );
   }
   return lines.join("\n");
 }
+
+/** How each shape is spelled in Mermaid, so a fence copied back out keeps it. */
+const BRACKETS: Record<FlowShape, [open: string, close: string]> = {
+  box: ["[", "]"],
+  stadium: ["([", "])"],
+  subroutine: ["[[", "]]"],
+  cylinder: ["[(", ")]"],
+  circle: ["((", "))"],
+  "double-circle": ["(((", ")))"],
+  diamond: ["{", "}"],
+  hexagon: ["{{", "}}"],
+  "lean-right": ["[/", "/]"],
+  "lean-left": ["[\\", "\\]"],
+  trapezoid: ["[/", "\\]"],
+  "trapezoid-alt": ["[\\", "/]"],
+  flag: [">", "]"],
+};
+
+const LINKS: Record<FlowEnd, string> = {
+  arrow: "-->",
+  circle: "--o",
+  cross: "--x",
+  none: "---",
+};

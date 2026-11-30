@@ -1,6 +1,15 @@
 import { describe as suite, expect, it } from "vitest";
 
-import { describe, fromView, mermaid, plan, type FlowInput } from "./flow";
+import {
+  describe,
+  fromView,
+  mermaid,
+  outline,
+  plan,
+  type FlowEnd,
+  type FlowInput,
+  type FlowNodeIn,
+} from "./flow";
 import type { TranscriptView } from "./api";
 
 type FlowView = Extract<TranscriptView, { type: "flow" }>;
@@ -404,5 +413,172 @@ suite("describing a flow for a screen reader", () => {
     // An unnamed stage still says which depth it is.
     expect(text).toContain("Stage 3: Postgres");
     expect(text).toContain("Client to API, POST /orders");
+  });
+});
+
+/** One stage per node, joined left to right — enough to put a shape on screen. */
+function shaped(nodes: FlowNodeIn[], edges: FlowInput["edges"] = []): FlowInput {
+  return {
+    title: "Shapes",
+    stages: nodes.map((node) => ({ name: null, nodes: [node] })),
+    edges,
+  };
+}
+
+/** What the layout assumes a label is wide, so the tests check its own claim. */
+const estimate = (text: string, size: number) => text.length * size * 0.6;
+
+suite("drawing a node's shape", () => {
+  it("draws a plain box as the rectangle it always was", () => {
+    const { boxes } = layout();
+    expect(boxes.every((box) => box.shape === "box")).toBe(true);
+    expect(boxes.map(outline)).toEqual(boxes.map(() => null));
+  });
+
+  it("widens a diamond until its label fits across it", () => {
+    // A diamond narrows to a point at the top and bottom, so a label that fits
+    // a box of the same width runs out through its sides.
+    const label = "Is it cached?";
+    const [box, diamond] = plan(
+      shaped([
+        { key: "a", label },
+        { key: "b", label, shape: "diamond" },
+      ]),
+    ).boxes;
+    expect(diamond.width).toBeGreaterThan(box.width);
+
+    // Across the diamond at the height the label's ink reaches, which is
+    // about 8px off the centre line.
+    const half = diamond.height / 2;
+    const across = diamond.width * (1 - 8 / half);
+    expect(across).toBeGreaterThan(estimate(label, 12.5));
+  });
+
+  it("widens a diamond with a note more, because its label rides high", () => {
+    const [plain, noted] = plan(
+      shaped([
+        { key: "a", label: "Retry?", shape: "diamond" },
+        { key: "b", label: "Retry?", note: "x3", shape: "diamond" },
+      ]),
+    ).boxes;
+    expect(noted.width).toBeGreaterThan(plain.width);
+    // The label's ink starts 12px below the top, 14px off the centre line.
+    const half = noted.height / 2;
+    const across = noted.width * (1 - (half - 12) / half);
+    expect(across).toBeGreaterThan(estimate("Retry?", 12.5));
+  });
+
+  it("widens a long ellipse a little, and leaves a leaning shape alone", () => {
+    // An ellipse is nearly full width 8px off its centre line, so the box's
+    // own margin covers it until the label gets long.
+    const label = "A label long enough to need it";
+    const boxes = plan(
+      shaped([
+        { key: "a", label },
+        { key: "b", label, shape: "circle" },
+        { key: "c", label, shape: "lean-right" },
+        { key: "d", label, shape: "hexagon" },
+        { key: "e", label, shape: "subroutine" },
+      ]),
+    ).boxes;
+    const widths = boxes.map((box) => box.width);
+    expect(widths[1]).toBeGreaterThan(widths[0]);
+    const half = boxes[1].height / 2;
+    const across = boxes[1].width * Math.sqrt(1 - (8 / half) ** 2);
+    expect(across).toBeGreaterThan(estimate(label, 12.5));
+    expect(widths[2]).toBe(widths[0]);
+    expect(widths[3]).toBe(widths[0]);
+    // A subroutine's inner bars take room from both sides.
+    expect(widths[4]).toBeGreaterThan(widths[0]);
+  });
+
+  it("meets the box where the arrows end, whatever the shape", () => {
+    // A forward arrow lands on the left edge's midpoint and leaves the right
+    // one; an outline that misses those points leaves the head in mid-air.
+    for (const shape of ["diamond", "hexagon", "flag"] as const) {
+      const [box] = plan(shaped([{ key: "a", label: "Decide", shape }])).boxes;
+      const d = outline(box)!.outline;
+      const midY = box.y + box.height / 2;
+      expect(d, shape).toContain(`${box.x} ${midY}`);
+      if (shape !== "flag") {
+        expect(d, shape).toContain(`${box.x + box.width} ${midY}`);
+      }
+    }
+    // A leaning side crosses the box edge at mid-height: half its lean inside
+    // at one corner and half outside at the other.
+    for (const shape of ["lean-right", "trapezoid"] as const) {
+      const [box] = plan(shaped([{ key: "a", label: "Decide", shape }])).boxes;
+      expect(outline(box)!.outline, shape).toContain(`${box.x - 5} ${box.y + box.height}`);
+      expect(outline(box)!.outline, shape).toContain(`${box.x + 5} ${box.y}`);
+    }
+  });
+
+  it("draws the lines a shape carries over itself", () => {
+    const boxes = plan(
+      shaped([
+        { key: "a", label: "db", shape: "cylinder" },
+        { key: "b", label: "call", shape: "subroutine" },
+        { key: "c", label: "end", shape: "double-circle" },
+        { key: "d", label: "go", shape: "stadium" },
+      ]),
+    ).boxes;
+    expect(boxes.map((box) => outline(box)!.detail.length)).toEqual([1, 2, 1, 0]);
+  });
+
+  it("copies a shape back out as the brackets it was read from", () => {
+    const text = mermaid(
+      shaped([
+        { key: "a", label: "Cached?", shape: "diamond" },
+        { key: "b", label: "Store", shape: "cylinder" },
+        { key: "c", label: "Plain" },
+      ]),
+    );
+    expect(text).toContain('n0{"Cached?"}');
+    expect(text).toContain('n1[("Store")]');
+    expect(text).toContain('n2["Plain"]');
+  });
+});
+
+suite("ending an arrow", () => {
+  const ends = (end?: FlowEnd) =>
+    plan(
+      shaped(
+        [
+          { key: "a", label: "a" },
+          { key: "b", label: "b" },
+        ],
+        [{ from: "a", to: "b", end }],
+      ),
+    ).arrows[0].head;
+
+  it("keeps the triangle for an ordinary arrow", () => {
+    expect(ends()).toBe(ends("arrow"));
+    expect(ends()).toMatch(/^M [\d.]+ [\d.]+ L/);
+  });
+
+  it("draws a dot, a cross, or nothing for the other heads", () => {
+    expect(ends("circle")).toContain(" A 4 4 ");
+    // Two bars, each a closed path of its own.
+    expect(ends("cross").match(/Z/g)).toHaveLength(2);
+    expect(ends("none")).toBe("");
+  });
+
+  it("copies each head back out as the link it was read from", () => {
+    const text = mermaid(
+      shaped(
+        [
+          { key: "a", label: "a" },
+          { key: "b", label: "b" },
+        ],
+        [
+          { from: "a", to: "b", end: "circle" },
+          { from: "a", to: "b", end: "cross", label: "fails" },
+          { from: "a", to: "b", end: "none" },
+        ],
+      ),
+    );
+    expect(text).toContain("n0 --o n1");
+    expect(text).toContain("n0 --x|fails| n1");
+    expect(text).toContain("n0 --- n1");
   });
 });

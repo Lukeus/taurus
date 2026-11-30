@@ -313,6 +313,22 @@ impl Host {
         })
     }
 
+    /// The window a turn on `model` from `provider_id` would work in: the
+    /// model's own, held to the context limit in Settings.
+    ///
+    /// `None` when the backend can't be reached to say. Asking means building
+    /// the provider, which reads its key, and on Ollama one request to the
+    /// server, so it's for a question somebody asked rather than a refresh.
+    pub async fn working_window(&self, provider_id: &str, model: &str) -> Option<u32> {
+        let provider = self.provider(provider_id).await.ok()?;
+        let caps = provider.capabilities(model).await.ok()?;
+        let limit = self.settings.read().await.context_limit;
+        Some(taurus_core::working_window(
+            caps.context_length,
+            (limit > 0).then_some(limit),
+        ))
+    }
+
     /// Picks a provider and model, preferring the caller's choice, then what
     /// was used last, then whatever the backend offers first.
     pub async fn resolve_model(

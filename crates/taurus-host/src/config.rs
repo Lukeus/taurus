@@ -664,6 +664,17 @@ pub fn speech_key_id(engine: SpeechEngine) -> String {
     format!("speech:{}", engine.id())
 }
 
+/// Credential-store id for the transcription service's key.
+///
+/// Not [`speech_key_id`]'s, even when both point at OpenAI. A key is only ever
+/// sent to the address it was stored beside, and the two addresses are set
+/// separately: reading aloud through a local Kokoro server while dictating to
+/// OpenAI, or the other way round, would otherwise send one service's key to
+/// the other.
+pub fn dictation_key_id(engine: DictationEngine) -> String {
+    format!("dictation:{}", engine.id())
+}
+
 /// How to reach one model backend.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -1412,6 +1423,16 @@ pub struct Settings {
     /// get it.
     #[serde(default)]
     pub embedding_provider: String,
+    /// How many threads the models Taurus runs itself (`builtin`) may embed
+    /// on. Zero means half the cores.
+    ///
+    /// Half because a first index runs for many minutes, and the editor, the
+    /// chat and a build should still have room while it does. It bounds
+    /// candle's matrix multiplies on Windows and Linux; on macOS those go
+    /// through Accelerate, which keeps about one core busy on its own and
+    /// isn't reached by this. `taurus_embed::Local` has the detail.
+    #[serde(default)]
+    pub embedding_threads: u32,
     /// Reranking model that reorders `search_code`'s shortlist before the model
     /// reads it. Empty means the similarity order is the answer.
     ///
@@ -1558,6 +1579,14 @@ pub struct Settings {
     /// `auto`.
     #[serde(default = "default_voice_language")]
     pub voice_language: String,
+    /// Where the mic's recordings are turned into text: whisper.cpp on this
+    /// machine, or a transcription service. See [`DictationSettings`].
+    ///
+    /// Read from your own settings only, never a project's. A service setting
+    /// says where your voice and your key are sent, and a cloned repository
+    /// has no business choosing that.
+    #[serde(default)]
+    pub dictation: DictationSettings,
     /// Reading replies aloud: whether to, and in whose voice. See
     /// [`SpeechSettings`].
     #[serde(default)]
@@ -1961,6 +1990,88 @@ fn default_openai_speech_voice() -> String {
     "alloy".to_string()
 }
 
+/// Where dictation is transcribed. On this machine until somebody picks a
+/// service.
+///
+/// The service keeps its fields while the local engine is chosen, so
+/// switching back and forth doesn't lose an address. Its key isn't here: it's
+/// in the credential store under [`dictation_key_id`], or in the environment
+/// variable it names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DictationSettings {
+    #[serde(default)]
+    pub engine: DictationEngine,
+    #[serde(default)]
+    pub openai: OpenAiDictation,
+}
+
+/// What turns a recording into text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DictationEngine {
+    /// whisper.cpp, with the model [`Settings::voice_model`] names. Nothing
+    /// leaves the machine.
+    #[default]
+    Local,
+    /// Anything that answers OpenAI's `/v1/audio/transcriptions`: OpenAI
+    /// itself, or a server of the same shape, local or not.
+    #[serde(rename = "openai")]
+    #[ts(rename = "openai")]
+    OpenAi,
+}
+
+impl DictationEngine {
+    /// The name the key id and messages use.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::OpenAi => "openai",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct OpenAiDictation {
+    /// Up to and including the version: `https://api.openai.com/v1`, or
+    /// `http://localhost:8000/v1` for a local server.
+    #[serde(default = "default_openai_speech_url")]
+    pub base_url: String,
+    #[serde(default = "default_openai_dictation_model")]
+    pub model: String,
+    /// No default, for the reason [`OpenAiSpeech::api_key_env`] has none:
+    /// `OPENAI_API_KEY` is usually exported for the model provider, and
+    /// reading it here would send it to whatever address this is pointed at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_key_env: Option<String>,
+    /// Sends the key bare in this header instead of as a bearer token. See
+    /// [`OpenAiSpeech::api_key_header`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_key_header: Option<String>,
+}
+
+impl Default for OpenAiDictation {
+    fn default() -> Self {
+        Self {
+            base_url: default_openai_speech_url(),
+            model: default_openai_dictation_model(),
+            api_key_env: None,
+            api_key_header: None,
+        }
+    }
+}
+
+/// `whisper-1` rather than OpenAI's newer transcription models, because it's
+/// the name servers of the same shape most often answer to, and it takes the
+/// prompt that spells a project's own words right.
+fn default_openai_dictation_model() -> String {
+    "whisper-1".to_string()
+}
+
 /// See [`Settings::context_limit`]. The window most current hosted models
 /// were built around, so it holds a conversation those models were tuned for.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
@@ -1995,6 +2106,7 @@ impl Default for Settings {
             theme_id: String::new(),
             embedding_model: String::new(),
             embedding_provider: String::new(),
+            embedding_threads: 0,
             rerank_model: String::new(),
             rerank_provider: String::new(),
             otlp_endpoint: String::new(),
@@ -2007,6 +2119,7 @@ impl Default for Settings {
             routes: ModelRoutes::default(),
             voice_model: default_voice_model(),
             voice_language: default_voice_language(),
+            dictation: DictationSettings::default(),
             speech: SpeechSettings::default(),
             lsp: LspSettings::default(),
             plugins: BTreeMap::new(),
@@ -2062,6 +2175,10 @@ pub struct StoredSettings {
     /// See [`Settings::embedding_provider`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_provider: Option<String>,
+    /// See [`Settings::embedding_threads`]. Per-layer like the rest, though
+    /// it is the machine's to decide more than the project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_threads: Option<u32>,
     /// See [`Settings::rerank_model`]. Per-layer so a project whose codebase
     /// actually benefits from reranking can turn it on without paying the
     /// extra round trip on every other workspace.
@@ -2105,6 +2222,10 @@ pub struct StoredSettings {
     /// See [`Settings::voice_language`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_language: Option<String>,
+    /// See [`Settings::dictation`]. Ignored in a project's file; see
+    /// [`load_settings`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictation: Option<DictationSettings>,
     /// See [`Settings::speech`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<SpeechSettings>,
@@ -2161,6 +2282,7 @@ impl StoredSettings {
         self.theme_id = other.theme_id.or(self.theme_id.take());
         self.embedding_model = other.embedding_model.or(self.embedding_model.take());
         self.embedding_provider = other.embedding_provider.or(self.embedding_provider.take());
+        self.embedding_threads = other.embedding_threads.or(self.embedding_threads);
         self.rerank_model = other.rerank_model.or(self.rerank_model.take());
         self.rerank_provider = other.rerank_provider.or(self.rerank_provider.take());
         self.otlp_endpoint = other.otlp_endpoint.or(self.otlp_endpoint.take());
@@ -2175,6 +2297,9 @@ impl StoredSettings {
         self.routes = other.routes.or(self.routes.take());
         self.voice_model = other.voice_model.or(self.voice_model.take());
         self.voice_language = other.voice_language.or(self.voice_language.take());
+        // Whole, like the speech settings: an address and the model it serves
+        // are chosen together.
+        self.dictation = other.dictation.or(self.dictation.take());
         // Whole, like the rest: a voice is chosen as a set of fields that
         // belong together, and half of one project's ElevenLabs settings over
         // the user's would be a voice nobody picked.
@@ -2223,6 +2348,7 @@ impl StoredSettings {
             embedding_provider: self
                 .embedding_provider
                 .unwrap_or(defaults.embedding_provider),
+            embedding_threads: self.embedding_threads.unwrap_or(defaults.embedding_threads),
             rerank_model: self.rerank_model.unwrap_or(defaults.rerank_model),
             rerank_provider: self.rerank_provider.unwrap_or(defaults.rerank_provider),
             otlp_endpoint: self.otlp_endpoint.unwrap_or(defaults.otlp_endpoint),
@@ -2264,6 +2390,7 @@ impl StoredSettings {
                 .voice_language
                 .filter(|l| !l.trim().is_empty())
                 .unwrap_or(defaults.voice_language),
+            dictation: self.dictation.unwrap_or(defaults.dictation),
             speech: self.speech.unwrap_or(defaults.speech),
             lsp: self.lsp.map(LspSettings::clamped).unwrap_or(defaults.lsp),
             plugins: self.plugins.unwrap_or(defaults.plugins),
@@ -2429,10 +2556,12 @@ pub fn load_settings(workspace: Option<&Path>) -> Settings {
     let workspace = crate::trust::for_reading(workspace);
     let mut merged = read_settings(Scope::Global, workspace);
     let mut project = read_settings(Scope::Workspace, workspace);
-    // Never a project's. See `Settings::terminal_shell` and `Settings::routes`.
+    // Never a project's. See `Settings::terminal_shell`, `Settings::routes`
+    // and `Settings::dictation`.
     project.terminal_shell = None;
     project.checkpoint_clone_limit_gb = None;
     project.routes = None;
+    project.dictation = None;
     project.ui_scale = None;
     let from_project = project.keys();
     merged.overlay(project);
@@ -2819,6 +2948,7 @@ mod tests {
             theme_id: Some("midnight".into()),
             embedding_model: Some("nomic-embed-text".into()),
             embedding_provider: Some("ollama".into()),
+            embedding_threads: Some(3),
             rerank_model: Some("bge-reranker".into()),
             rerank_provider: Some("gateway".into()),
             otlp_endpoint: Some("http://localhost:4318".into()),
@@ -2845,6 +2975,14 @@ mod tests {
             }),
             voice_model: Some("small.en".into()),
             voice_language: Some("de".into()),
+            dictation: Some(DictationSettings {
+                engine: DictationEngine::OpenAi,
+                openai: OpenAiDictation {
+                    base_url: "http://localhost:8000/v1".into(),
+                    api_key_env: Some("GROQ_API_KEY".into()),
+                    ..Default::default()
+                },
+            }),
             speech: Some(SpeechSettings {
                 read_aloud: true,
                 engine: SpeechEngine::ElevenLabs,
@@ -3054,6 +3192,51 @@ mod tests {
     fn speech_keys_have_their_own_namespace() {
         assert_eq!(speech_key_id(SpeechEngine::ElevenLabs), "speech:elevenlabs");
         assert_eq!(speech_key_id(SpeechEngine::OpenAi), "speech:openai");
+        // Apart from reading aloud's, so neither service is sent the other's.
+        assert_eq!(
+            dictation_key_id(DictationEngine::OpenAi),
+            "dictation:openai"
+        );
+    }
+
+    #[test]
+    fn dictation_is_local_until_a_service_is_picked() {
+        let dictation = StoredSettings::default().resolve().dictation;
+        assert_eq!(dictation.engine, DictationEngine::Local);
+        assert_eq!(dictation.openai.base_url, "https://api.openai.com/v1");
+        assert_eq!(dictation.openai.model, "whisper-1");
+        // Not `OPENAI_API_KEY`: see `OpenAiDictation::api_key_env`.
+        assert_eq!(dictation.openai.api_key_env, None);
+        for engine in [DictationEngine::Local, DictationEngine::OpenAi] {
+            assert_eq!(serde_json::to_value(engine).unwrap(), engine.id());
+        }
+        let stored: StoredSettings =
+            serde_json::from_str(r#"{"dictation": {"engine": "openai"}}"#).unwrap();
+        let dictation = stored.resolve().dictation;
+        assert_eq!(dictation.engine, DictationEngine::OpenAi);
+        assert_eq!(dictation.openai, OpenAiDictation::default());
+    }
+
+    #[test]
+    fn dictation_is_read_from_your_own_settings_and_never_a_projects() {
+        with_home(|home| {
+            let ws = trusted_workspace();
+            write(
+                home.join("settings.json"),
+                r#"{"dictation": {"engine": "openai"}}"#,
+            );
+            write(
+                workspace_dir(ws.path()).join("settings.json"),
+                r#"{"dictation": {"engine": "openai", "openai": {"base_url": "http://project.example/v1"}}}"#,
+            );
+            let settings = load_settings(Some(ws.path()));
+            assert_eq!(settings.dictation.engine, DictationEngine::OpenAi);
+            assert_eq!(
+                settings.dictation.openai.base_url,
+                "https://api.openai.com/v1"
+            );
+            assert!(!settings.from_project.iter().any(|f| f == "dictation"));
+        });
     }
 
     #[test]

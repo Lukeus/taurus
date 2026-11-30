@@ -228,16 +228,18 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   alternative is a shell parser, and a parser that is wrong lets something
   through, where a tokenizer that gives up asks. See
   [Permissions](safety.md#permissions).
-- `backlog` **A hook manager configured by a file in the repository isn't protected.**
-  The files that decide what runs are git's: `.git/hooks`, its settings, and
-  wherever `core.hooksPath` points, husky's `.husky` included. A tool that
-  reads its own file and then runs what it says, like `.pre-commit-config.yaml`
-  or `lefthook.yml`, isn't on the list, so a grant for `write_file` can change
-  what the next commit runs through it. Adding them is a list of names, and
-  each one widens what an ordinary edit gets asked about. `core.hooksPath` is
-  read from the repository's settings and yours, without following
-  `include.path` or `includeIf`, so a value only an included file sets isn't
-  seen. See [Permissions](safety.md#permissions).
+- `backlog` **A `core.hooksPath` that only an included git config sets isn't seen.**
+  `core.hooksPath` is read from the repository's settings and yours, without
+  following `include.path` or `includeIf`, so the folder such a value names
+  isn't protected. Following them is reading each included file the way the
+  rest are read. See [Permissions](safety.md#permissions).
+- `limit` **Only the hook managers it names are protected.** pre-commit's,
+  lefthook's and overcommit's files at the top of the working tree count, as
+  `.git/hooks` does, so a `write_file` grant can't change what the next commit
+  runs through them. Another tool that reads its own file and runs what it
+  says isn't on the list. Each name added widens what an ordinary edit gets
+  asked about, so a name goes on when a tool is common enough to be worth
+  that.
 - `limit` **A skill script's grant is asked again after any edit to its skill.** It's
   pinned to what the whole skill folder holds, `SKILL.md` included, because a
   script reads what's beside it. So fixing a typo in a skill's instructions
@@ -309,12 +311,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   for less. Each keeps at least 400 characters, so a round of many calls on a
   window too small for even that is reported as not fitting rather than cut to
   nothing.
-- `backlog` **A harness notice can follow a user message.** The stall notice and the
-  check asked for after `finish` go in as messages of their own after a round
-  of results, so two user messages can sit side by side. Every hosted API
-  here accepts that and joins them; a strict chat template on a local model
-  might not. Appending each notice to the message before it, as the plan
-  reminder is, would close it.
 - `limit` **Only MCP tools load on demand, and only on a window they'd crowd.** Under
   `defer_tools: auto` an MCP server's tools wait behind `load_tools` when
   together they'd take more than a tenth of the window, and are otherwise sent
@@ -325,10 +321,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   changes when an MCP server connects or drops, or a deferred tool is loaded.
   Tools come first in a request, so the next request after that misses a
   hosted backend's prompt cache entirely.
-- `backlog` **The Context panel and `taurus usage` price every tool, deferred or not.**
-  Their "sent with every request" figure counts every schema, so on a window
-  where MCP tools wait to be loaded it overstates the fixed cost by what those
-  tools add.
+- `limit` **A usage account can't split deferred tools without the model's window.**
+  The Context panel and `taurus usage` ask the backend for it. When it can't
+  be reached, every tool is counted as sent, which is what a turn that never
+  learns its window does too, so the figure is high rather than wrong about
+  what would be sent.
 - `limit` **A cache entry on Anthropic lasts five minutes.** Taurus asks for the
   default lifetime. A pause longer than that between messages means the next
   one writes the conversation into the cache again, at a quarter over the
@@ -413,8 +410,9 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   answered with a diagram answers in prose or uses `show_chart`. Closing that
   means image *generation*, which only some backends offer, and none the
   same way.
-- `backlog` **No built-in tool makes an image.** `read_file` hands back a picture that's
-  already on disk, and MCP servers return their own: a browser driver's
+- `backlog` **Only the preview makes an image of its own.** `look_at_preview`
+  photographs the preview pane, and `read_file` hands back a picture that's
+  already on disk. MCP servers return their own: a browser driver's
   screenshot, a renderer's output. A built-in that rasterizes a PDF page or
   captures a window is a tool nobody has written here, not a limit on what a
   tool may return.
@@ -1102,9 +1100,8 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   isn't on disk yet when you save. And if the model rewrites the plan while
   you're editing, your edit isn't merged into the new list. You start again
   from the current one.
-- `backlog` **Planning isn't in the REPL, and ACP can't approve.** `taurus repl` has
-  no `/plan`. In an editor, Plan is a session mode, and the editor's picker
-  is the whole interface: there's no Approve, and no comments on steps, so
+- `backlog` **ACP can't approve a plan.** In an editor, Plan is a session mode,
+  and the editor's picker is the whole interface: there's no Approve, and no comments on steps, so
   approving is switching back to Default and asking for the work in the next
   prompt. Taurus doesn't announce a mode change of its own, because it never
   makes one. See [Plan first](working-with-it.md#plan-first).
@@ -1147,9 +1144,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
     cleanly only if the second merges with the first. When they overlap, the
     second is refused with the file named, and it has to be redone or applied
     by hand.
-  - A reopened conversation's card offers Apply on a run that was already
-    applied or discarded, because the card is rebuilt from the transcript.
-    Pressing it says which, and changes nothing.
 - `limit` **A sub-agent's answer is summarized, not streamed.** In the transcript, that
   is. The parent asked for a conclusion, and inlining a second conversation
   into the transcript is what delegation exists to avoid. Everything else
@@ -1441,10 +1435,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   a permission question still waiting is answered no, and anything that
   hasn't stopped ten seconds later is dropped where it is. A command a turn
   left running in the background is stopped with it.
-- `backlog` **Pictures and plans don't reach the editor.** An image pasted in the
-  editor's prompt is left out (`promptCapabilities.image` is false), and
-  Taurus's pinned plan isn't sent as an ACP `plan` update. Both are mappings
-  nobody has written yet.
+- `unverified` **Pasted images and the plan haven't been tried in a real editor.**
+  `taurus acp` accepts ACP image blocks and sends each accepted `update_plan`
+  list as a `plan` update, tested against a scripted editor only. It needs a
+  run in Zed with a vision model: paste a screenshot, and watch the plan view
+  fill and clear across two turns.
 - `limit` **Taurus doesn't host other agents.** It's an ACP agent, not an ACP client,
   so it can't run Claude Code, Codex or Goose inside its own window with its
   own undo record. That's the other half of the protocol, and the larger one.
@@ -1471,15 +1466,23 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   lands badly returns three confident near-misses. The tool says they're
   leads, not answers, and that's all it can do about it. Where you know the
   literal text, grep is exact and this is only close.
-- `backlog` **Built-in search embeds on the CPU, and uses every core while it does.**
+- `backlog` **Built-in search embeds on the CPU.**
   The models Taurus runs itself (**On this computer**) go through candle,
   which is pure Rust and builds on all three platforms. It has no GPU path
   here. The first index of this repository took about 29 minutes on an M4
-  Max, against 9 through Ollama on the GPU. Nothing caps the threads, so the
-  machine runs hot for that first index. Closing it means candle's Metal and
-  CUDA back ends, each its own build and test matrix, or onnxruntime, which
-  ships as a C++ prebuilt with no build for Intel macOS. A thread cap is the
-  cheap half and isn't built yet.
+  Max, against 9 through Ollama on the GPU. Closing it means candle's Metal
+  and CUDA back ends, each its own build and test matrix, or onnxruntime,
+  which ships as a C++ prebuilt with no build for Intel macOS.
+- `measured` **Built-in search embeds on half the cores on Windows and Linux.**
+  `embedding_threads` (0, meaning half, by default) sizes a rayon pool that
+  candle's `gemm` multiplies run in. Candle's own element-wise pool stays at
+  the physical core count, and on macOS Accelerate does the multiplies
+  outside the pool on about one core, so the setting does nothing there.
+  `TAURUS_EMBED_THREADS=n cargo test --release -p taurus-embed -- --ignored
+  time_a_fixed_batch` (256 passages) on an 18-core M5 Max built without
+  Accelerate, 2026-11-30, two runs each: all 18 threads took 57–74 s and
+  425–435 s of CPU; 9 took 49–76 s and 288–355 s; 4 took 77–128 s. Wanted:
+  a run on real Windows and Linux hardware on a quiet machine.
 - `limit` **The rules for what isn't embedded only see names and first lines.** A
   vendored library copied into a folder with an ordinary name, like
   `src/lib/jquery.js` unminified, gets embedded; `.taurus/index-ignore` is
@@ -1488,11 +1491,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   mentions a marker further down isn't generated. And as with git, a `!`
   line can't bring back one file inside a folder that's left out: `!vendor/`
   then `vendor/big/` is how to keep part of it.
-- `backlog` **Only the app downloads a built-in model.** `taurus run` uses one that's
-  already downloaded, but the CLI has no command to fetch it, so a machine
-  that only has the CLI can't turn built-in search on. Copying the folder
-  from `~/.taurus/models/embeddings` on another machine works, since the
-  check is each file's size.
 - `limit` **Stopping a built-in index finishes the batch in flight.** Stop is raced
   against each request, so the index stops at once. But the embedding thread
   can't be interrupted mid-batch, so the CPU stays busy for the few seconds
@@ -1649,8 +1647,10 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   terminal dock finishes, so a `git checkout` there shows up as it ends. A
   change made in the background while you stay in Taurus, by a build watcher
   or a sync client, waits for the next of them. Saving is still
-  safe: it compares fingerprints and refuses instead of overwriting. Watching
-  the filesystem properly is a dependency and a lifetime to get right.
+  safe: it compares fingerprints and refuses instead of overwriting. The
+  watcher exists (`taurus-watch`, which the sweep uses), but nothing sends its
+  events to the window: that's an app-side watch on each open canvas file, and
+  a reload when it fires.
 - `limit` **Colors can be wrong in a file over 1 MB.** Up to that size the editor reads
   the whole file for every edit, so a comment or string that opens above the
   screen colors correctly. A larger file would lag on each keystroke (about 130 ms
@@ -1742,12 +1742,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   the most common thing people type, and the picture isn't the shape they
   drew. Stages as rows would be a second geometry for the layout engine, with
   its own routing for all four kinds of edge, not a flag on the existing one.
-- `backlog` **Node shapes are read and then drawn as rectangles.** `a{Is it cached?}`
-  and `a[(store)]` come out as boxes with the right text in them. The text
-  carries the meaning, and it's parsed properly. The diamond that says "this
-  is where it branches" isn't drawn, which is a real loss on a flowchart
-  about a decision. Arrow *heads* are flattened the same way: `--o` and `--x`
-  draw as ordinary arrows.
+- `limit` **Thick and dotted links draw as ordinary lines.** `==>` and `-.->`
+  are read, labels and all, and drawn as the same solid line as `-->`. Node
+  shapes and the `--o`, `--x` and `---` ends are drawn as written. The line
+  style says nothing a reader of the picture needs that the label doesn't, and
+  a second and third stroke style would compete with the dash that marks a loop.
 - `backlog` **A `Note over` or a block frame in a sequence diagram is dropped.** The
   messages inside a `loop`, `alt`, `opt` or `par` still draw, in order. The
   frame around them and its label don't, and the diagram says how many it
@@ -2116,9 +2115,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 - `unverified` **The Windows voice is checked by CI's build, not by ear.** The WinRT calls
   compile there, but nobody has listened to a reply on Windows yet. The same
   is true of `espeak-ng` on Linux.
-- `backlog` **The CLI doesn't read aloud, and `taurus key` doesn't store speech keys.**
-  Both are in the desktop app only. `ELEVENLABS_API_KEY`, or the variable
-  you name for the OpenAI-shaped service, works without the keychain.
+- `backlog` **The CLI doesn't read aloud.** Reading a reply is in the desktop app
+  only. `taurus-cli` doesn't depend on `taurus-speech`, so it's that crate's
+  player behind a flag on `run` and `repl`. Its keys can be stored from the
+  CLI: `taurus key set elevenlabs --speech`, and the dictation service's with
+  `--dictation`.
 - `limit` **A reply is only read in the window that sent it.** Come back to a turn
   that's still running, and it isn't read: joining partway would start
   mid-sentence. Its **Read aloud** button reads it once it's done.
@@ -2132,10 +2133,11 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   8–9 s on the CPU, the way Windows and Linux would run it. Flash attention,
   on for macOS, cut every model's time by 15–20% on Metal and made no
   difference on the CPU.
-- `backlog` **Speech is only transcribed on this computer.** There's no setting for a
-  transcription service, such as OpenAI's `/v1/audio/transcriptions` or a
-  local server with the same shape. That's an easy addition, and a machine
-  too slow for the built-in model is the case for it.
+- `unverified` **Transcribing on a service has only met a stand-in server.** The
+  request and its answer are tested against a local mock shaped like OpenAI's
+  `/v1/audio/transcriptions`, but no dictation has yet been sent to OpenAI,
+  Speaches, LocalAI or an Azure deployment. The run that closes it is one
+  dictation to each, from the desktop app.
 - `backlog` **Dictation uses the system's default microphone, and only inside the
   window.** To use a different microphone, change the default in your system's
   sound settings. ⌘⇧D starts and stops a recording, but holding a key isn't

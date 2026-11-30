@@ -5426,3 +5426,17 @@ async fn starting_to_plan_drops_the_plan_from_before() {
     host.set_planning("s1", true).await;
     assert_eq!(host.plan_steps("s1").await.len(), 1);
 }
+
+#[tokio::test]
+async fn a_transcription_service_saves_as_yours() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let (host, _home) = host(&workspace);
+    host.reload_local().await;
+    let mut dictation = host.settings().await.dictation;
+    assert_eq!(dictation.engine, crate::config::DictationEngine::Local);
+    dictation.engine = crate::config::DictationEngine::OpenAi;
+    dictation.openai.base_url = "http://localhost:8000/v1".into();
+    host.set_dictation(dictation.clone()).await.unwrap();
+    assert_eq!(host.settings().await.dictation, dictation);
+}

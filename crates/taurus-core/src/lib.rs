@@ -17,7 +17,9 @@ pub mod telemetry;
 pub mod testing;
 mod trail;
 
-pub use agent::{Agent, AgentConfig, AgentError, TurnOutcome, TurnRecorder, PLANNING_NOTE};
+pub use agent::{
+    working_window, Agent, AgentConfig, AgentError, TurnOutcome, TurnRecorder, PLANNING_NOTE,
+};
 pub use apply::{ApplyDelegate, APPLY_TOOL};
 pub use compare::{CompareDelegates, COMPARE_TOOL};
 pub use deferred::{DeferTools, LOAD_TOOLS};
