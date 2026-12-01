@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DockTabs, JobScreen } from "./JobScreen";
+import { DockTabMenu, DockTabs, JobScreen } from "./JobScreen";
 import type { BackgroundJob } from "../lib/api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -98,6 +98,37 @@ describe("the tab strip", () => {
     const tab = host.querySelectorAll(".dock-tab")[1];
     expect(tab.className).toContain("failed");
     expect(tab.querySelector(".dock-tab-mark")?.textContent).toBe("!");
+  });
+});
+
+describe("the index of every tab", () => {
+  const menu = (count: number, watch = vi.fn()) =>
+    into(
+      <DockTabMenu
+        jobs={Array.from({ length: count }, (_, i) =>
+          job({ id: i + 1, command: `cargo test --workspace --all-features -p crate-${i + 1}` }),
+        )}
+        watching={null}
+        onWatch={watch}
+      />,
+    );
+
+  it("is not offered while the strip can say it all", () => {
+    expect(menu(2).querySelector('[aria-haspopup="menu"]')).toBeNull();
+  });
+
+  it("lists every command whole, and switches to the one chosen", () => {
+    // A strip squeezed to fit shows a number and a few letters of each; this
+    // is where the names are still readable all at once.
+    const watch = vi.fn();
+    const host = menu(4, watch);
+    act(() => (host.querySelector('[aria-haspopup="menu"]') as HTMLButtonElement).click());
+    const rows = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    expect(rows).toHaveLength(5);
+    expect(rows[0].textContent).toContain("Terminal");
+    expect(rows[3].textContent).toContain("cargo test --workspace --all-features -p crate-3");
+    act(() => rows[3].click());
+    expect(watch).toHaveBeenCalledWith(3);
   });
 });
 

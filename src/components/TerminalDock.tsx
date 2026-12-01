@@ -23,7 +23,7 @@ import {
   duration,
   fade,
 } from "../lib/terminal";
-import { DockTabs, JobScreen, panelId, tabId } from "./JobScreen";
+import { DockTabMenu, DockTabs, JobScreen, panelId, tabId } from "./JobScreen";
 
 /**
  * The terminal dock: a real shell, in the window the agent works in.
@@ -518,7 +518,10 @@ export function TerminalDock({
     >
       <header className="dock-bar">
         {jobs.length > 0 ? (
-          <DockTabs jobs={jobs} watching={shown?.id ?? null} onWatch={onWatch} />
+          <>
+            <DockTabs jobs={jobs} watching={shown?.id ?? null} onWatch={onWatch} />
+            <DockTabMenu jobs={jobs} watching={shown?.id ?? null} onWatch={onWatch} />
+          </>
         ) : (
           <span className="dock-title">Terminal</span>
         )}
@@ -560,7 +563,14 @@ export function TerminalDock({
           onClick={onClose}
           data-tip={`Hide the terminal (${TERMINAL_SHORTCUT})`}
         >
-          ✕
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
+            <path
+              d="M2.5 2.5l7 7M9.5 2.5l-7 7"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
         </button>
       </header>
       {/* Its own strip, not a slot in the bar. It sat between the tabs and
