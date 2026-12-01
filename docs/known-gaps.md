@@ -228,11 +228,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   alternative is a shell parser, and a parser that is wrong lets something
   through, where a tokenizer that gives up asks. See
   [Permissions](safety.md#permissions).
-- `backlog` **A `core.hooksPath` that only an included git config sets isn't seen.**
-  `core.hooksPath` is read from the repository's settings and yours, without
-  following `include.path` or `includeIf`, so the folder such a value names
-  isn't protected. Following them is reading each included file the way the
-  rest are read. See [Permissions](safety.md#permissions).
 - `limit` **Only the hook managers it names are protected.** pre-commit's,
   lefthook's and overcommit's files at the top of the working tree count, as
   `.git/hooks` does, so a `write_file` grant can't change what the next commit

@@ -165,7 +165,8 @@ nobody can list every variable some program runs something from. The list is in
   folder named `_`, which is husky's, the folder above it counts too, because
   husky's scripts there run the ones a project writes in `.husky`. Every value
   in the repository's settings and in yours counts, not only the one git would
-  settle on. `include.path` isn't followed.
+  settle on, and so does one in a file those include through `include.path` or
+  `includeIf`, whatever its condition says.
 - a hook manager's file at the top of the working tree, which it reads and then
   runs on the next commit: pre-commit's `.pre-commit-config.yaml`, lefthook's
   `lefthook.yml` (and `.lefthook.yml`, `.config/lefthook.yml`, its other
@@ -176,7 +177,8 @@ that names the file it writes is held to this, `run_recipe`'s output included.
 The path is checked after it's resolved and without regard to case, so a symlink
 to `.git/hooks` and `.GIT/Hooks` both count. `~/.gitconfig` is on the list too,
 and so is `~/.config/git/config` (or `$XDG_CONFIG_HOME/git/config`), which git
-reads beside it.
+reads beside it, and any file one of git's settings files includes, there yet
+or not.
 
 A command line naming one of those files is asked about as well, unless the
 program only reads. `cp x .git/hooks/y`, `tee .taurus/hooks.json`, and
