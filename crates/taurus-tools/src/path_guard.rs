@@ -236,6 +236,15 @@ pub fn decides_what_runs(root: &Path, path: &Path) -> bool {
         return true;
     }
 
+    // A file a git setting includes: `include.path` or `includeIf`. What it
+    // says, git reads as if `.git/config` or `~/.gitconfig` said it.
+    if included_git_configs(root)
+        .iter()
+        .any(|file| folded(file) == whole)
+    {
+        return true;
+    }
+
     // Where `core.hooksPath` sends git instead of `.git/hooks`: husky's
     // `.husky`, a team's `githooks`. Written there, a file runs on the next
     // commit as surely as one in `.git/hooks` does.
@@ -317,39 +326,27 @@ fn user_home() -> Option<PathBuf> {
 
 /// Every folder a `core.hooksPath` names for the repository `root` is in.
 ///
-/// Every value found, in the repository's `config` and `config.worktree` and in
-/// the person's own git settings, not only the one git would settle on: a
-/// value that loses today wins once a file above it drops its own, and a file
-/// that decides what runs is worth asking about either way. A relative value is
-/// taken from the top of the working tree, which is where git runs hooks from.
+/// Every value found, in the repository's `config` and `config.worktree`, in
+/// the person's own git settings, and in any file those include, not only the
+/// one git would settle on: a value that loses today wins once a file above it
+/// drops its own, and a file that decides what runs is worth asking about
+/// either way. A relative value is taken from the top of the working tree,
+/// which is where git runs hooks from.
 ///
 /// husky sets `core.hooksPath` to `.husky/_`, whose scripts run the ones a
 /// project writes in `.husky` itself, so a folder named `_` brings its parent.
 ///
-/// Best effort, like the rest of this: `include.path` and `includeIf` aren't
-/// followed, and a value is read the way a person writes it, not with every
-/// escape git allows. Each folder comes back as written and with its symlinks
-/// followed, so either spelling of a path under it matches.
+/// Best effort, like the rest of this: a value is read the way a person writes
+/// it, not with every escape git allows. Each folder comes back as written and
+/// with its symlinks followed, so either spelling of a path under it matches.
 pub(crate) fn configured_hook_dirs(root: &Path) -> Vec<PathBuf> {
     let home = user_home();
     let dot_git = crate::protected::dot_git(root);
     let top = dot_git.as_deref().and_then(Path::parent);
-    let mut files: Vec<PathBuf> = Vec::new();
-    for dir in crate::protected::git_dirs(root) {
-        files.push(dir.join("config"));
-        files.push(dir.join("config.worktree"));
-    }
-    if let Some(home) = &home {
-        files.push(home.join(".gitconfig"));
-        files.push(home.join(".config").join("git").join("config"));
-    }
-    files.extend(xdg_git_config());
 
     let mut dirs = Vec::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
+    for (_, text) in git_config_texts(root) {
+        let Some(text) = text else { continue };
         for value in hooks_path_values(&text) {
             let named = if let Some(rest) = value.strip_prefix("~/").or(value.strip_prefix("~\\")) {
                 match &home {
@@ -393,6 +390,129 @@ pub(crate) fn configured_hook_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// How deep includes are followed, the limit git itself sets.
+const MAX_INCLUDE_DEPTH: usize = 10;
+
+/// The git settings files that count for `root`, each with its text when it
+/// can be read: the repository's `config` and `config.worktree`, the person's
+/// own, and every file one of those includes, transitively. A file named and
+/// not there yet is listed too, since writing it is what would make it count.
+///
+/// `include.path` and every `includeIf.<condition>.path` are followed, whatever
+/// the condition says: a condition that's false today (`gitdir:`, `onbranch:`)
+/// is true after a `cd` or a checkout, and the file it names is as much a
+/// settings file as the one naming it. A relative path is taken from the folder
+/// of the file that names it, and `~/` from the home, as git does.
+fn git_config_texts(root: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let home = user_home();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for dir in crate::protected::git_dirs(root) {
+        files.push(dir.join("config"));
+        files.push(dir.join("config.worktree"));
+    }
+    if let Some(home) = &home {
+        files.push(home.join(".gitconfig"));
+        files.push(home.join(".config").join("git").join("config"));
+    }
+    files.extend(xdg_git_config());
+
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut read = Vec::new();
+    let mut queue: Vec<(PathBuf, usize)> = files.into_iter().map(|file| (file, 0)).collect();
+    // Front to back, so a file comes before what it includes.
+    queue.reverse();
+    while let Some((file, depth)) = queue.pop() {
+        let key = file
+            .canonicalize()
+            .unwrap_or_else(|_| lexically_normalize(&file));
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            read.push((file, None));
+            continue;
+        };
+        if depth < MAX_INCLUDE_DEPTH {
+            let base = file.parent().unwrap_or(Path::new(""));
+            let mut included: Vec<(PathBuf, usize)> = include_paths(&text)
+                .into_iter()
+                .filter_map(|value| {
+                    let named = if let Some(rest) =
+                        value.strip_prefix("~/").or(value.strip_prefix("~\\"))
+                    {
+                        home.as_ref()?.join(rest)
+                    } else {
+                        base.join(&value)
+                    };
+                    Some((lexically_normalize(&named), depth + 1))
+                })
+                .collect();
+            included.reverse();
+            queue.extend(included);
+        }
+        read.push((file, Some(text)));
+    }
+    read
+}
+
+/// The files a git setting includes for `root`, as they'd be named: the ones
+/// `include.path` and `includeIf.*.path` lead to, not the files that name them.
+///
+/// Each decides what runs the way `.git/config` does, wherever it is.
+pub(crate) fn included_git_configs(root: &Path) -> Vec<PathBuf> {
+    let mut direct: Vec<PathBuf> = crate::protected::git_dirs(root)
+        .into_iter()
+        .flat_map(|dir| [dir.join("config"), dir.join("config.worktree")])
+        .collect();
+    if let Some(home) = user_home() {
+        direct.push(home.join(".gitconfig"));
+        direct.push(home.join(".config").join("git").join("config"));
+    }
+    direct.extend(xdg_git_config());
+    let mut files = Vec::new();
+    for (file, _) in git_config_texts(root) {
+        if direct.contains(&file) {
+            continue;
+        }
+        if let Some(real) = canonical_where_it_can(&file) {
+            if !files.contains(&real) {
+                files.push(real);
+            }
+        }
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// The `path` values in a git settings file's `[include]` and
+/// `[includeIf "..."]` sections.
+fn include_paths(text: &str) -> Vec<String> {
+    let mut in_include = false;
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            let name = header.split(']').next().unwrap_or_default().trim();
+            let section = name.split([' ', '\t', '"']).next().unwrap_or_default();
+            // `[include]` with no subsection, or `[includeIf "<condition>"]`.
+            in_include = (section.eq_ignore_ascii_case("include") && !name.contains('"'))
+                || (section.eq_ignore_ascii_case("includeif") && name.contains('"'));
+            let rest = header.split_once(']').map_or("", |(_, rest)| rest.trim());
+            if in_include && !rest.is_empty() {
+                values.extend(setting_value(rest, "path"));
+            }
+            continue;
+        }
+        if in_include {
+            values.extend(setting_value(line, "path"));
+        }
+    }
+    values
+}
+
 /// The `hooksPath` values in a git settings file's `[core]` sections.
 fn hooks_path_values(text: &str) -> Vec<String> {
     let mut in_core = false;
@@ -406,21 +526,22 @@ fn hooks_path_values(text: &str) -> Vec<String> {
             // `[core] hooksPath = x`, on the header's own line.
             let rest = header.split_once(']').map_or("", |(_, rest)| rest.trim());
             if in_core && !rest.is_empty() {
-                values.extend(hooks_path_value(rest));
+                values.extend(setting_value(rest, "hookspath"));
             }
             continue;
         }
         if in_core {
-            values.extend(hooks_path_value(line));
+            values.extend(setting_value(line, "hookspath"));
         }
     }
     values
 }
 
-/// The value of one `hooksPath = x` line, unquoted and without a comment.
-fn hooks_path_value(line: &str) -> Option<String> {
-    let (key, value) = line.split_once('=')?;
-    if !key.trim().eq_ignore_ascii_case("hookspath") {
+/// The value of one `key = x` line, unquoted and without a comment, when its
+/// key is `key` (lowercase) in any case.
+fn setting_value(line: &str, key: &str) -> Option<String> {
+    let (name, value) = line.split_once('=')?;
+    if !name.trim().eq_ignore_ascii_case(key) {
         return None;
     }
     let value = value.trim();
@@ -1017,6 +1138,68 @@ mod tests {
             &root.join(".husky"),
             "pre-commit"
         ));
+    }
+
+    #[test]
+    fn includes_are_read_the_way_people_write_them() {
+        let text = "[include]\n\tpath = shared.gitconfig\n\
+                    [includeIf \"gitdir:~/work/\"]\n\tpath = ~/.gitconfig-work ; work\n\
+                    [include \"x\"]\n\tpath = not/this\n\
+                    [includeif] path = nor/this\n\
+                    [core]\n\tpath = nor/this\n\
+                    [Include] Path = \"with space\"\n";
+        assert_eq!(
+            include_paths(text),
+            ["shared.gitconfig", "~/.gitconfig-work", "with space"]
+        );
+    }
+
+    #[test]
+    fn a_hooks_path_an_included_file_sets_decides_what_runs() {
+        let ws = workspace();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("tools/githooks")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        // Relative to the including file, which is `.git/config`.
+        std::fs::write(
+            root.join(".git/config"),
+            "[include]\n\tpath = ../shared/one.gitconfig\n\
+             [includeIf \"onbranch:release\"]\n\tpath = ../shared/release.gitconfig\n",
+        )
+        .unwrap();
+        // And on from there: relative to `shared/`, and around a loop.
+        std::fs::write(
+            root.join("shared/one.gitconfig"),
+            "[include]\n\tpath = two.gitconfig\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("shared/two.gitconfig"),
+            "[core]\n\thooksPath = tools/githooks\n\
+             [include]\n\tpath = one.gitconfig\n\tpath = missing-yet.gitconfig\n",
+        )
+        .unwrap();
+        // A condition that's false today still counts.
+        std::fs::write(
+            root.join("shared/release.gitconfig"),
+            "[core]\n\thooksPath = .husky/_\n",
+        )
+        .unwrap();
+        for candidate in [
+            "tools/githooks/pre-push",
+            ".husky/pre-commit",
+            // The included files themselves are settings git reads.
+            "shared/one.gitconfig",
+            "shared/two.gitconfig",
+            "shared/release.gitconfig",
+            "shared/missing-yet.gitconfig",
+        ] {
+            let path = lexically_normalize(&root.join(candidate));
+            assert!(decides_what_runs(&root, &path), "{candidate}");
+        }
+        assert!(!decides_what_runs(&root, &root.join("shared/other.txt")));
+        assert!(word_names_what_runs(&root, &root, "shared/two.gitconfig"));
     }
 
     #[test]

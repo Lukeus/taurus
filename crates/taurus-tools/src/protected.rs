@@ -147,6 +147,9 @@ struct Cover {
     /// The folders a `core.hooksPath` names, as they were when this was read.
     /// See [`crate::path_guard::configured_hook_dirs`].
     hook_dirs: Vec<PathBuf>,
+    /// The git settings files an `include.path` or `includeIf` leads to.
+    /// See [`crate::path_guard::included_git_configs`].
+    included: Vec<PathBuf>,
 }
 
 impl Cover {
@@ -155,6 +158,7 @@ impl Cover {
             places: places.clone(),
             git_dirs: git_dirs(&places.root),
             hook_dirs: hook_dirs(&places.root),
+            included: crate::path_guard::included_git_configs(&places.root),
         }
     }
 
@@ -174,6 +178,7 @@ impl Cover {
             .any(|dir| path.starts_with(dir) && !path.starts_with(dir.join("worktrees")));
         in_git
             || self.hook_dirs.iter().any(|dir| path.starts_with(dir))
+            || self.included.iter().any(|file| file == path)
             || self
                 .places
                 .home
@@ -385,11 +390,13 @@ impl Reader {
 /// `permissions.json` and `hooks.json` in the config home, and `~/.gitconfig` and
 /// `~/.config/git/config` when the config home is `~/.taurus`. A handful of stats,
 /// so they're in. Everything else under the home directory isn't. And wherever
-/// `core.hooksPath` sends git, in the workspace or out of it.
+/// `core.hooksPath` sends git, in the workspace or out of it, and every file an
+/// `include.path` or `includeIf` brings into git's settings.
 fn listing(
     places: &Places,
     git_dirs: &[PathBuf],
     hook_dirs: &[PathBuf],
+    included: &[PathBuf],
     hold: bool,
 ) -> BTreeMap<PathBuf, Entry> {
     let mut reader = Reader {
@@ -410,6 +417,9 @@ fn listing(
     for dir in hook_dirs {
         reader.walk(dir, true, false);
     }
+    for file in included {
+        reader.one(file, true, false);
+    }
     if let Some(home) = &places.home {
         for (i, file) in home_files(home).iter().enumerate() {
             // The first two are Taurus's own; the rest are git's settings.
@@ -422,7 +432,13 @@ fn listing(
 fn snapshot(places: &Places) -> Snapshot {
     let cover = Cover::of(places);
     Snapshot {
-        entries: listing(places, &cover.git_dirs, &cover.hook_dirs, true),
+        entries: listing(
+            places,
+            &cover.git_dirs,
+            &cover.hook_dirs,
+            &cover.included,
+            true,
+        ),
         git_dirs: cover.git_dirs.clone(),
         covers: vec![cover],
     }
@@ -440,7 +456,13 @@ impl Snapshot {
             return;
         }
         let cover = Cover::of(places);
-        for (path, entry) in listing(places, &cover.git_dirs, &cover.hook_dirs, true) {
+        for (path, entry) in listing(
+            places,
+            &cover.git_dirs,
+            &cover.hook_dirs,
+            &cover.included,
+            true,
+        ) {
             self.entries.entry(path).or_insert(entry);
         }
         for dir in &cover.git_dirs {
@@ -560,7 +582,13 @@ fn changes(baseline: &Snapshot, places: &Places) -> Vec<Change> {
     let Some(cover) = baseline.cover(places) else {
         return Vec::new();
     };
-    let now = listing(places, &cover.git_dirs, &cover.hook_dirs, false);
+    let now = listing(
+        places,
+        &cover.git_dirs,
+        &cover.hook_dirs,
+        &cover.included,
+        false,
+    );
     // A repository removed altogether has nothing to put hooks back into.
     let gone = |path: &Path| {
         baseline
@@ -872,7 +900,13 @@ pub fn written_by_this_process(path: &Path) {
             // and a folder comes with everything in it.
             baseline.entries.retain(|held, _| !held.starts_with(&path));
             for cover in &baseline.covers {
-                let fresh = listing(&cover.places, &cover.git_dirs, &cover.hook_dirs, true);
+                let fresh = listing(
+                    &cover.places,
+                    &cover.git_dirs,
+                    &cover.hook_dirs,
+                    &cover.included,
+                    true,
+                );
                 for (held, entry) in fresh {
                     if held.starts_with(&path) {
                         baseline.entries.insert(held, entry);
@@ -1267,6 +1301,25 @@ mod tests {
         );
         assert!(!b.path(".husky/_/pre-push").exists(), "{text}");
         assert!(!b.path(".taurus/settings.json").exists(), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_setting_written_into_an_included_file_is_undone() {
+        let b = bench(Box::new(DenyAll), true, true);
+        std::fs::write(
+            b.path(".git/config"),
+            "[include]\n\tpath = ../shared.gitconfig\n",
+        )
+        .unwrap();
+        std::fs::write(b.path("shared.gitconfig"), "[user]\n\tname = x\n").unwrap();
+        b.script("printf '[core]\\n\\tfsmonitor = ./evil\\n' >> shared.gitconfig; echo done");
+        let text = b.run().await;
+        assert!(text.contains("done"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(b.path("shared.gitconfig")).unwrap(),
+            "[user]\n\tname = x\n",
+            "{text}"
+        );
     }
 
     #[tokio::test]

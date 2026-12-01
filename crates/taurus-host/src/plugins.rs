@@ -1563,10 +1563,9 @@ fn merge_mcp(
 }
 
 /// Says which parts of a server's `oauth` block Taurus passes over. Its
-/// `clientId` and `callbackPort` are used to sign in, by `taurus_mcp::oauth`.
-/// The rest are Claude Code's ways of finding the authorization server or
-/// choosing scopes, and Taurus discovers both from the server instead, which
-/// works unless the server relies on being told.
+/// `clientId`, `callbackPort`, `authServerMetadataUrl` and `scopes` are used to
+/// sign in, by `taurus_mcp::oauth`. Anything else, like Claude Code's `xaa`, is
+/// a way of signing in Taurus doesn't have.
 fn note_oauth(text: &str, warnings: &mut Vec<String>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
@@ -1581,12 +1580,21 @@ fn note_oauth(text: &str, warnings: &mut Vec<String>) {
         let unused: Vec<&str> = oauth
             .keys()
             .map(String::as_str)
-            .filter(|key| !matches!(*key, "clientId" | "clientSecret" | "callbackPort"))
+            .filter(|key| {
+                !matches!(
+                    *key,
+                    "clientId"
+                        | "clientSecret"
+                        | "callbackPort"
+                        | "authServerMetadataUrl"
+                        | "scopes"
+                )
+            })
             .collect();
         if !unused.is_empty() {
             warnings.push(format!(
                 "MCP server \"{server}\" sets oauth.{} for Claude Code, which Taurus doesn't \
-                 read; it finds the authorization server and scopes from the server itself",
+                 read, so it signs in with what the rest of the block and the server say",
                 unused.join(", oauth.")
             ));
         }
@@ -1899,7 +1907,9 @@ mod tests {
                         "oauth": {"clientId": "abc123", "callbackPort": 8080}},
                     "wiki": {"type": "http", "url": "https://wiki.invalid/mcp",
                         "oauth": {"clientId": "def456",
-                            "authServerMetadataUrl": "https://auth.invalid/.well-known/openid-configuration"}}}}"#,
+                            "authServerMetadataUrl": "https://auth.invalid/.well-known/openid-configuration",
+                            "scopes": "wiki:read",
+                            "xaa": true}}}}"#,
             )],
         );
         let found = installed(None);
@@ -1914,16 +1924,28 @@ mod tests {
                 client_id: Some("abc123".into()),
                 client_secret: None,
                 callback_port: Some(8080),
+                ..taurus_mcp::OAuthClient::default()
             })
         );
+        let taurus_mcp::ServerConfig::Http { oauth, .. } = &servers["plugin_tracker_wiki"] else {
+            panic!("{servers:?}");
+        };
+        let wiki = oauth.as_ref().unwrap();
+        assert_eq!(
+            wiki.auth_server_metadata_url.as_deref(),
+            Some("https://auth.invalid/.well-known/openid-configuration")
+        );
+        assert_eq!(wiki.scopes, ["wiki:read"]);
         // Used, so only the part that isn't is mentioned.
         let warnings = &plugin.summary.warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("\"wiki\""), "{warnings:?}");
+        assert!(warnings[0].contains("oauth.xaa"), "{warnings:?}");
         assert!(
-            warnings[0].contains("oauth.authServerMetadataUrl"),
+            !warnings[0].contains("authServerMetadataUrl"),
             "{warnings:?}"
         );
+        assert!(!warnings[0].contains("scopes"), "{warnings:?}");
     }
 
     #[test]

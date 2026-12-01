@@ -299,6 +299,13 @@ fn resolve(name: &str, server: &ServerConfig, fill: Fill<'_>) -> Result<Resolved
                         .transpose()
                         .map_err(|e| format!("oauth.clientSecret: {e}"))?,
                     callback_port: client.callback_port,
+                    auth_server_metadata_url: client
+                        .auth_server_metadata_url
+                        .as_deref()
+                        .map(|url| expand(url, &NOT_HERE))
+                        .transpose()
+                        .map_err(|e| format!("oauth.authServerMetadataUrl: {e}"))?,
+                    scopes: client.scopes.clone(),
                 }),
                 None => None,
             };
@@ -2210,6 +2217,8 @@ mod tests {
                 client_id: Some("abc123".into()),
                 client_secret: Some("${secret:tracker}".into()),
                 callback_port: Some(8080),
+                scopes: vec!["read".into()],
+                ..OAuthClient::default()
             }),
             disabled: false,
         };
@@ -2223,6 +2232,8 @@ mod tests {
                 client_id: Some("abc123".into()),
                 client_secret: Some("tracker-value".into()),
                 callback_port: Some(8080),
+                scopes: vec!["read".into()],
+                ..OAuthClient::default()
             })
         );
         assert_eq!(
