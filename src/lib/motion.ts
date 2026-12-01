@@ -93,3 +93,37 @@ export function useGlide(
     return () => watch.disconnect();
   }, [row, layout, selector]);
 }
+
+/**
+ * Says which edges of a sideways-scrolling row have more past them.
+ *
+ * A strip with its scrollbar hidden — which every tab strip here is, because a
+ * bar thirty pixels tall has no row to give one — otherwise ends in a tab cut
+ * off mid-name, and nothing says whether that is the last tab or the fourth of
+ * nine. This writes `data-overflow` to the row: `start`, `end` or `both`, and
+ * nothing at all while everything fits. The stylesheet fades those edges.
+ *
+ * `layout` is the same key `useGlide` takes: anything that changes what is in
+ * the row without resizing the row itself.
+ */
+export function useOverflowEdges(row: RefObject<HTMLElement | null>, layout: string): void {
+  useLayoutEffect(() => {
+    const el = row.current;
+    if (!el) return;
+    const measure = () => {
+      const start = el.scrollLeft > 1;
+      const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      const edges = start && end ? "both" : start ? "start" : end ? "end" : null;
+      if (edges) el.setAttribute("data-overflow", edges);
+      else el.removeAttribute("data-overflow");
+    };
+    measure();
+    el.addEventListener("scroll", measure, { passive: true });
+    const watch = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    watch?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", measure);
+      watch?.disconnect();
+    };
+  }, [row, layout]);
+}

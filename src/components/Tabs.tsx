@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 
-import { useGlide } from "../lib/motion";
+import { useGlide, useOverflowEdges } from "../lib/motion";
 import { onTabKeys } from "../lib/tabs";
 
 /*
@@ -59,6 +59,9 @@ export function TabList({
 }) {
   const row = useRef<HTMLDivElement>(null);
   useGlide(row, layout, ".tab.on");
+  // Which edges of a scrolled strip have tabs past them, so the strip can
+  // fade there instead of cutting a name off as though it ended.
+  useOverflowEdges(row, layout);
   useLayoutEffect(() => {
     // A tab selected off the end of a strip that scrolls — a file opened from
     // the transcript when six are already open — has to come into view.
@@ -76,6 +79,17 @@ export function TabList({
       aria-label={label}
       aria-orientation={variant === "nav" ? "vertical" : undefined}
       onKeyDown={onTabKeys}
+      // A mouse wheel only turns one way, and a strip only scrolls the other.
+      // A trackpad already sends sideways deltas and is left to it.
+      onWheel={
+        variant === "strip"
+          ? (e) => {
+              const el = e.currentTarget;
+              if (el.scrollWidth <= el.clientWidth) return;
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) el.scrollLeft += e.deltaY;
+            }
+          : undefined
+      }
     >
       {children}
       {variant === "strip" && <span className="glide" aria-hidden="true" />}
