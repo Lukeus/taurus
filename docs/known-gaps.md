@@ -1780,14 +1780,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 - `limit` **A note links only within its own notebook.** A project note can't link to
   a global one, or the other way round: the link is a path to a file beside
   the note, and the two notebooks are different folders.
-- `backlog` **A note's text isn't in the code index.** A project note is a
-  Markdown file in `.taurus/notes/`, and the index skips all of `.taurus`
-  so a transcript can't answer a search over the project. So the model's
-  code search doesn't find a design note next to the code it explains,
-  though `read_note` reads one by name and the Notes pane's search box
-  finds it by name, text or diagram. Covering it is an exception for
-  `.taurus/notes/*.md` in the index's walk, leaving sketches and the rest
-  of `.taurus` out.
 - `limit` **Chinese, Japanese and Korean text in a sketch isn't handwritten.**
   Excalidraw draws those scripts in Xiaolai, a 12 MB face. That's more than
   every other font, script and stylesheet in the app put together. It's left

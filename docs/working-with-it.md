@@ -914,6 +914,12 @@ everything, which is how you'd find a symbol in a vendored library anyway.
 An index built before these rules drops what they leave out the first time it
 refreshes, without re-embedding anything else.
 
+**Project notes are in it, and nothing else in `.taurus` is.** A note in
+`.taurus/notes/` is somebody's prose about the code beside it, so a search
+for the code finds the design note that explains it. Sketches, transcripts,
+skills and the rest of `.taurus` stay out, so a search over the project
+doesn't answer with the conversation about it.
+
 **The first pass starts with the message, not with the search.** Nearly two
 minutes is a long time to sit in a tool call, and that's where it would go if
 the model reached for `search_code` on an unindexed workspace.
