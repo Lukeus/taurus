@@ -9266,6 +9266,78 @@ button.link:where(:not(.excalidraw *)):hover {
   object-fit: contain;
 }
 
+/* -------------------------------------------------------------- opening */
+
+/*
+ * The mark, drawn once as the window opens — see `Splash`.
+ *
+ * Three beats inside a second. The tile settles into place; the horns are
+ * drawn from the left tip to the right; the stem drops from the bar. Then the
+ * layer fades to the app mounted under it. Opacity, a transform and a dash
+ * offset: nothing here lays anything out.
+ *
+ * Each stroke is drawn by `pathLength={1}` and a dash as long as the path, so
+ * the offset runs 1 to 0 whatever the path measures. The strokes are also
+ * hidden until their turn, because a round cap on a zero-length dash is a dot.
+ *
+ * No pointer events: the app under it is live from its first frame, and a
+ * click during the last of the fade lands where it was aimed.
+ */
+.splash {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  pointer-events: none;
+  animation: splash-out 260ms var(--ease) 760ms both;
+}
+.splash .logo-tile {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: splash-tile 420ms var(--ease) both;
+}
+.splash .logo-horns,
+.splash .logo-stem {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  opacity: 0;
+  animation: splash-draw 340ms var(--ease) 180ms forwards;
+}
+.splash .logo-stem {
+  animation-duration: 220ms;
+  animation-delay: 420ms;
+}
+@keyframes splash-tile {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+}
+@keyframes splash-draw {
+  from {
+    opacity: 1;
+    stroke-dashoffset: 1;
+  }
+  to {
+    opacity: 1;
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes splash-out {
+  to {
+    opacity: 0;
+  }
+}
+/* `Splash` does not mount under this preference; this is for the one that
+   changes mid-launch. */
+@media (prefers-reduced-motion: reduce) {
+  .splash {
+    display: none;
+  }
+}
+
 /* ------------------------------------------------------- forced colours */
 
 /* Windows High Contrast replaces every colour with the system's few, so a

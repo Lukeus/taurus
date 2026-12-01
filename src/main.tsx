@@ -16,6 +16,7 @@ import "@fontsource/source-code-pro/500.css";
 
 import App from "./App";
 import { Boundary } from "./components/Boundary";
+import { Splash } from "./components/Splash";
 import { applyCachedTheme } from "./lib/theme";
 import { applyChrome } from "./lib/chrome";
 import "./styles.css";
@@ -61,5 +62,6 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <Boundary label="The window" whole>
       <App />
     </Boundary>
+    <Splash />
   </React.StrictMode>,
 );

@@ -1,20 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 32 32">
   <title>Taurus</title>
   <desc>
-    The app mark, and the source every generated icon comes from: the T on its
-    rounded square. Not a second drawing of it — this is the Logo in
+    The app mark, and the source every generated icon comes from: the horned T
+    on its tile. Not a second drawing of it — this is the Logo in
     src/components/icons.tsx on the same 32-unit grid, with the same radius,
-    stroke weight and round caps. Only the colours differ, because they are
-    resolved rather than named: Finder and Explorer do not know what
-    var(--accent) means, so the dark theme's cyan and ink are written out.
+    paths (MARK_HORNS and MARK_STEM there), stroke weight and round caps. Only
+    the colours differ, because they are resolved rather than named: Finder and
+    Explorer do not know what var(--accent) means, so the dark theme's cyan and
+    ink are written out, and the tile's gradient runs between the two values
+    the Logo mixes at run time.
     Regenerate the set with `pnpm tauri icon app-icon.svg`.
   </desc>
-  <rect width="32" height="32" rx="8" fill="#7cd2ff"/>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a4e0ff"/>
+      <stop offset="1" stop-color="#6cb7df"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="9" fill="url(#tile)"/>
   <path
-    d="M8 11h16M16 11v11"
+    d="M6.5 8.8c1.2 2.8 3 4.3 5.9 4.3h7.2c2.9 0 4.7-1.5 5.9-4.3M16 13.1v10.2"
     stroke="#0b0f14"
     stroke-width="2.6"
     stroke-linecap="round"
+    stroke-linejoin="round"
     fill="none"
   />
 </svg>
