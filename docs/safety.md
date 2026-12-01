@@ -643,6 +643,13 @@ arrived: the compiler's warnings, the `failures:` block with its panics, the
 counts at the end, the ignored tests. On this project's own
 `cargo test -p taurus-tools --lib`, 30,784 bytes become 312.
 
+`go test -v` gets the same treatment. Every line it prints belongs to a test:
+`=== RUN`, what the test logged, and `--- PASS` or `--- FAIL`. The lines
+belonging to a test that passed are replaced by
+`[… 40 passing tests not shown (120 lines) …]`. A failure, a skip, a panic and
+each package's `ok`, `FAIL` and `?` lines stay. Without `-v`, `go test` prints
+only failures and one line per package, so there's nothing to collapse.
+
 **A warning already shown in full is not shown again.** A Rust diagnostic is a
 headline, a location, the source it's about, and a suggestion. That's eight
 lines for one warning, and a rename that touches two hundred call sites prints
@@ -664,7 +671,8 @@ Taurus picks the filter by reading the output, not by parsing the command line.
 `cargo test` behind a pipeline, a binary in `target/debug/deps` run directly,
 and a log being `cat`ed all produce the same output, and none of them says
 "cargo test" anywhere worth matching. libtest announces itself with
-`running 404 tests`, and nothing outside that announcement is touched.
+`running 404 tests`, and Go with `=== RUN   TestName`, and nothing outside
+those announcements is touched.
 
 **Repetition is collapsed before any of that happens**, so usually the cut
 never has to. This applies to a stream large enough to be worth the pass: 16 KB

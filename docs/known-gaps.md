@@ -526,13 +526,14 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   its output, and it fails differently: the command that ran wouldn't be the
   command you approved. See
   [Output too big to hand over](safety.md#output-too-big-to-hand-over).
-- `backlog` **The test filter knows libtest and nothing else.** It recognizes the
-  format `cargo test` prints, which covers a Rust workspace and a test binary
-  run directly. `cargo nextest`, `jest`, `pytest` and `go test` all announce
+- `backlog` **The test filter knows libtest and `go test -v`, and nothing else.**
+  It recognizes the format `cargo test` prints, which covers a Rust workspace
+  and a test binary run directly, and Go's verbose one, checked against real
+  output from go 1.27. `cargo nextest`, `jest` and `pytest` all announce
   themselves differently. Their output is collapsed only where it repeats
   itself, which for a passing suite is never. Each would be a small filter
-  beside the existing one. They aren't written because none of them can be
-  checked against real output from this machine, and a pattern nobody has run
+  beside the existing ones. They aren't written because none of them is
+  installed on the machine these were written on, and a pattern nobody has run
   against what it matches is a guess. See
   [Output too big to hand over](safety.md#output-too-big-to-hand-over).
 - `limit` **Only repetition that is literally consecutive is collapsed.** The pass

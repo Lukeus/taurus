@@ -12,8 +12,9 @@
 //! exactly what stood there. A model reading the result can tell the two apart,
 //! which is the difference between a shorter stream and a less trustworthy one.
 //!
-//! Three filters, run in order, each over what the last one left. A `cargo
-//! test` run that compiles with warnings wants all three.
+//! Four filters, run in order, each over what the last one left. A `cargo
+//! test` run that compiles with warnings wants three of them; the fourth is
+//! `go test -v`'s passes.
 //!
 //! Which filter applies is decided by reading the output, not by parsing the
 //! command line. The command line is what a proxy outside the harness would
@@ -22,6 +23,7 @@
 //! `cat`ed are all the same output and none of them says "cargo test" in a
 //! place worth matching. libtest announces itself — `running 404 tests` — and
 //! that announcement is both easier to recognize and harder to be wrong about.
+//! `go test -v` does the same with `=== RUN   TestName` before each test.
 
 use crate::budget::OutputBudget;
 
@@ -62,7 +64,12 @@ pub(super) fn condense(text: &str, budget: OutputBudget) -> Option<String> {
     // none of them can do another's work, and a `cargo test` run that compiles
     // with warnings wants all three.
     let mut shortened: Option<String> = None;
-    for filter in [passing_tests, repeated_diagnostics, dedupe] {
+    for filter in [
+        passing_tests,
+        passing_go_tests,
+        repeated_diagnostics,
+        dedupe,
+    ] {
         if let Some(next) = filter(shortened.as_deref().unwrap_or(text)) {
             shortened = Some(next);
         }
@@ -252,6 +259,143 @@ fn flush_passing(out: &mut String, passing: &mut Vec<&str>) -> bool {
     collapsed
 }
 
+/// Collapses what `go test -v` prints about the tests that passed.
+///
+/// A verbose Go run brackets every test: `=== RUN   TestX` when it starts,
+/// whatever it logs, indented, and `--- PASS: TestX (0.00s)` when it ends, with
+/// a subtest's result indented under its parent's. `=== PAUSE`, `=== CONT` and
+/// `=== NAME` say whose output follows when parallel tests interleave. So every
+/// line can be put to a test, and the ones put to a test that passed go: its
+/// headers, its result, and what it logged, which is what libtest's capture
+/// would have hidden too. A failure, a skip, a panic, and the package's own
+/// `FAIL`, `ok` and `?` lines stay as they arrived.
+///
+/// Test names are unique within a package and not across them, so each
+/// package's block, which ends at its `ok`, `FAIL` or `?` line, is judged on
+/// its own. Nothing happens to a block without a `=== RUN   ` line in it.
+///
+/// Checked against output from go 1.27's own `go test -v`, kept in
+/// `condense_fixtures/go-test-v.txt`.
+fn passing_go_tests(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut collapsed = false;
+    let mut block: Vec<&str> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        block.push(line);
+        if ends_go_package(line.trim_end()) {
+            collapsed |= flush_go_package(&mut out, &block);
+            block.clear();
+        }
+    }
+    collapsed |= flush_go_package(&mut out, &block);
+    collapsed.then_some(out)
+}
+
+/// `ok  \tpkg\t0.1s`, `FAIL\tpkg\t0.1s` or `?   \tpkg\t[no test files]`: the
+/// line a package's results end with.
+fn ends_go_package(line: &str) -> bool {
+    ["ok  \t", "FAIL\t", "?   \t"]
+        .iter()
+        .any(|start| line.starts_with(start))
+}
+
+/// The test a `=== RUN   name` (or `PAUSE`, `CONT`, `NAME`) line is about.
+fn go_header(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("=== ")?;
+    let (verb, name) = rest.split_once(' ')?;
+    matches!(verb, "RUN" | "PAUSE" | "CONT" | "NAME")
+        .then(|| name.trim())
+        .filter(|name| !name.is_empty())
+}
+
+/// The test a `--- PASS: name (0.00s)` line, at any indent, says passed.
+fn go_passed(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("--- PASS: ")?;
+    let (name, _) = rest.rsplit_once(" (")?;
+    Some(name)
+}
+
+/// Writes one package's lines, without what belongs to a test that passed.
+fn flush_go_package(out: &mut String, block: &[&str]) -> bool {
+    let trimmed = |line: &&str| line.trim_end().to_string();
+    if !block.iter().any(|line| line.starts_with("=== RUN   ")) {
+        for line in block {
+            out.push_str(line);
+        }
+        return false;
+    }
+    let passed: std::collections::HashSet<String> = block
+        .iter()
+        .map(trimmed)
+        .filter_map(|line| go_passed(&line).map(String::from))
+        .collect();
+
+    let mut collapsed = false;
+    let mut dropped: Vec<&str> = Vec::new();
+    // Whose output an indented line is: the test the last header named.
+    let mut owner: Option<String> = None;
+    for line in block {
+        let bare = line.trim_end();
+        let drop = if let Some(name) = go_header(bare) {
+            owner = Some(name.to_string());
+            passed.contains(name)
+        } else if go_passed(bare).is_some() {
+            true
+        } else if bare.trim_start().starts_with("--- ") {
+            // A failure or a skip: kept, and what follows is nobody's output.
+            owner = None;
+            false
+        } else if line.starts_with("    ") || line.starts_with('\t') {
+            owner.as_ref().is_some_and(|name| passed.contains(name))
+        } else {
+            // `FAIL`, `PASS`, a panic, anything the test binary printed
+            // unindented: not a test's own log line.
+            owner = None;
+            false
+        };
+        if drop {
+            dropped.push(line);
+        } else {
+            collapsed |= flush_go_passing(out, &mut dropped);
+            out.push_str(line);
+        }
+    }
+    collapsed |= flush_go_passing(out, &mut dropped);
+    collapsed
+}
+
+/// Writes the lines held so far, as a count if there are enough to be worth
+/// one.
+fn flush_go_passing(out: &mut String, dropped: &mut Vec<&str>) -> bool {
+    let collapsed = dropped.len() >= RUN_THRESHOLD;
+    if collapsed {
+        let tests = dropped
+            .iter()
+            .filter(|line| go_passed(line.trim_end()).is_some())
+            .count();
+        // Counted by result line, which a run can hold fewer of than tests it
+        // speaks for: a parallel test's `=== RUN` and its `--- PASS` can be
+        // far apart, with a failure between.
+        out.push_str(&match tests {
+            0 => format!(
+                "[… {} lines from passing tests not shown …]\n",
+                dropped.len()
+            ),
+            1 => format!("[… 1 passing test not shown ({} lines) …]\n", dropped.len()),
+            n => format!(
+                "[… {n} passing tests not shown ({} lines) …]\n",
+                dropped.len()
+            ),
+        });
+    } else {
+        for line in dropped.iter() {
+            out.push_str(line);
+        }
+    }
+    dropped.clear();
+    collapsed
+}
+
 /// Collapses runs of identical lines into one and a count.
 fn dedupe(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
@@ -421,6 +565,123 @@ mod tests {
             condense(&text, OutputBudget::unknown()).is_none(),
             "nothing announced a test run"
         );
+    }
+
+    /// Real `go test -v` output, from go 1.27, over a package with subtests,
+    /// a test that logs and passes, parallel tests, a skip, and two failures.
+    const GO_TEST_V: &str = include_str!("condense_fixtures/go-test-v.txt");
+
+    #[test]
+    fn a_go_run_keeps_its_failures_skips_and_package_lines() {
+        let out = passing_go_tests(GO_TEST_V).expect("passes to collapse");
+        let expected = "\
+[… 7 passing tests not shown (19 lines) …]
+=== RUN   TestSkipped
+    calc_test.go:25: not on this machine
+--- SKIP: TestSkipped (0.00s)
+=== RUN   TestBroken
+    calc_test.go:28: about to compare
+    calc_test.go:30: Add(1, 1) = 2, want 3
+--- FAIL: TestBroken (0.00s)
+=== RUN   TestSubFails
+=== RUN   TestSubFails/fine
+=== RUN   TestSubFails/not_fine
+    calc_test.go:36: nope
+--- FAIL: TestSubFails (0.00s)
+    --- PASS: TestSubFails/fine (0.00s)
+    --- FAIL: TestSubFails/not_fine (0.00s)
+[… 2 passing tests not shown (4 lines) …]
+FAIL
+FAIL\texample.com/gomod/calc\t0.144s
+?   \texample.com/gomod/empty\t[no test files]
+FAIL
+";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn a_long_go_run_is_condensed_and_a_passing_tests_log_goes_with_it() {
+        let mut text = String::new();
+        for i in 0..2_000 {
+            text.push_str(&format!(
+                "=== RUN   TestCase{i}\n    case_test.go:9: checking {i}\n--- PASS: TestCase{i} (0.00s)\n"
+            ));
+        }
+        text.push_str(GO_TEST_V);
+        let out = condense(&text, OutputBudget::unknown()).expect("worth collapsing");
+        assert!(
+            out.starts_with("[… 2007 passing tests not shown (6019 lines) …]\n"),
+            "{out}"
+        );
+        assert!(!out.contains("checking 1500"), "{out}");
+        assert!(out.contains("Add(1, 1) = 2, want 3"), "{out}");
+    }
+
+    /// Package by package, because a name is only unique inside one: a test
+    /// that passed in one package says nothing of its namesake in another.
+    #[test]
+    fn a_go_test_that_passed_in_another_package_still_shows_its_failure() {
+        let text = "\
+=== RUN   TestSame
+=== RUN   TestOther
+=== RUN   TestThird
+--- PASS: TestSame (0.00s)
+--- PASS: TestOther (0.00s)
+--- PASS: TestThird (0.00s)
+PASS
+ok  \texample.com/a\t0.1s
+=== RUN   TestSame
+    same_test.go:4: broke here
+--- FAIL: TestSame (0.00s)
+FAIL
+FAIL\texample.com/b\t0.1s
+";
+        let out = passing_go_tests(text).unwrap();
+        assert!(
+            out.starts_with("[… 3 passing tests not shown (6 lines) …]\nPASS\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("=== RUN   TestSame\n    same_test.go:4: broke here\n--- FAIL: TestSame"),
+            "{out}"
+        );
+    }
+
+    /// `go test` without `-v` prints no `=== RUN`, and a log that happens to
+    /// hold `--- PASS:` lines isn't a run either.
+    #[test]
+    fn go_shaped_lines_without_a_run_header_are_left_alone() {
+        let text = "--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\n--- PASS: TestC (0.00s)\n\
+                    ok  \texample.com/a\t0.1s\n";
+        assert!(passing_go_tests(text).is_none());
+    }
+
+    /// A panic is printed unindented, after the `=== RUN` of the test that
+    /// panicked, and nothing about it passed.
+    #[test]
+    fn a_go_panic_is_kept_whole() {
+        let text = "\
+=== RUN   TestA
+--- PASS: TestA (0.00s)
+=== RUN   TestB
+--- PASS: TestB (0.00s)
+=== RUN   TestPanics
+panic: runtime error: index out of range [3] with length 0 [recovered]
+\tpanic: runtime error: index out of range [3] with length 0
+
+goroutine 7 [running]:
+testing.tRunner.func1.2({0x1, 0x2})
+FAIL\texample.com/a\t0.1s
+";
+        let out = passing_go_tests(text).unwrap();
+        assert!(
+            out.starts_with(
+                "[… 2 passing tests not shown (4 lines) …]\n=== RUN   TestPanics\npanic:"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("\tpanic: runtime error"), "{out}");
+        assert!(out.contains("goroutine 7 [running]:"), "{out}");
     }
 
     /// Two passes are not worth a sentence saying there were two passes.
