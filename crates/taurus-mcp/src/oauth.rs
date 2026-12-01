@@ -39,8 +39,8 @@ use std::time::Duration;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
-    AuthError, AuthorizationCallback, AuthorizationManager, CredentialStore, OAuthClientConfig,
-    StoredCredentials,
+    AuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata, CredentialStore,
+    OAuthClientConfig, StoredCredentials,
 };
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::streamable_http_client::{
@@ -440,7 +440,9 @@ impl SignIn {
     ///
     /// `client` is the entry's `oauth` block, with its variables filled in.
     /// When it names a client id, that client signs in and nothing is
-    /// registered.
+    /// registered. When it names an authorization server's metadata, that's
+    /// used instead of what discovery finds, and when it names scopes, those
+    /// are the ones asked for.
     pub async fn begin(
         url: &str,
         server: &str,
@@ -468,26 +470,44 @@ impl SignIn {
         // that is reachable but has not been asked for anything yet.
         // `None` falls through to discovery from the base URL, which covers a
         // server reachable but not yet asked for anything.
-        let resolution = manager
-            .resolve_metadata_from_challenge(challenge)
-            .await
-            .map_err(|e| describe(e, url))?;
-        // Refused where the metadata was synthesized rather than published.
-        // `rmcp` keeps a legacy fallback that guesses endpoints from the base
-        // URL, and guessing where to send somebody's credentials is not a thing
-        // to do quietly.
-        if !resolution.source.is_discovered() {
-            return Err(format!(
-                "{url} does not advertise an authorization server, so there is \
-                 nothing to sign in to. If it takes a token instead, add it as a header."
-            ));
-        }
+        let named = client.and_then(|c| c.auth_server_metadata_url.as_deref());
+        let metadata = if let Some(named) = named {
+            // Told rather than discovered. Discovery still runs, for the
+            // resource it names, which the authorization request carries; a
+            // server that relies on being told may answer it with nothing, and
+            // that's not a reason to stop.
+            if let Err(e) = manager.resolve_metadata_from_challenge(challenge).await {
+                tracing::debug!(%url, "discovery alongside a named authorization server: {e}");
+            }
+            metadata_from(named).await?
+        } else {
+            let resolution = manager
+                .resolve_metadata_from_challenge(challenge)
+                .await
+                .map_err(|e| describe(e, url))?;
+            // Refused where the metadata was synthesized rather than published.
+            // `rmcp` keeps a legacy fallback that guesses endpoints from the base
+            // URL, and guessing where to send somebody's credentials is not a thing
+            // to do quietly.
+            if !resolution.source.is_discovered() {
+                return Err(format!(
+                    "{url} does not advertise an authorization server, so there is \
+                     nothing to sign in to. If it takes a token instead, add it as a header, \
+                     and if its authorization server is published elsewhere, name it as \
+                     `oauth.authServerMetadataUrl`."
+                ));
+            }
+            resolution.metadata
+        };
         // Resolving only reports what it found. Registering or configuring a
         // client reads the endpoints from the manager, and without this finds
         // none and says the server doesn't support authorization.
-        manager.set_metadata(resolution.metadata);
+        manager.set_metadata(metadata);
 
-        let scopes = manager.get_current_scopes().await;
+        let scopes = match client.map(|c| c.scopes.clone()).filter(|s| !s.is_empty()) {
+            Some(named) => named,
+            None => manager.get_current_scopes().await,
+        };
         let borrowed: Vec<&str> = scopes.iter().map(String::as_str).collect();
 
         if let Some(id) = configured {
@@ -739,6 +759,15 @@ pub async fn manager_for(
         format!("the stored sign-in for '{server}' couldn't be prepared: {e}. If this keeps happening, press Sign out, then Sign in again.")
     };
     let mut manager = AuthorizationManager::new(url).await.map_err(unusable)?;
+    // Before the store is read, which otherwise discovers the authorization
+    // server to check the tokens against, and finds nothing for a server that
+    // has to be told.
+    if let Some(named) = client.and_then(|c| c.auth_server_metadata_url.as_deref()) {
+        let metadata = metadata_from(named)
+            .await
+            .map_err(|e| format!("the stored sign-in for '{server}' couldn't be prepared: {e}"))?;
+        manager.set_metadata(metadata);
+    }
     manager.set_credential_store(VaultStore {
         vault,
         key: vault_key(server),
@@ -761,6 +790,74 @@ pub async fn manager_for(
         manager.configure_client(config).map_err(unusable)?;
     }
     Ok(Some(manager))
+}
+
+/// How long fetching a named metadata document may take.
+const METADATA_WITHIN: Duration = Duration::from_secs(30);
+
+/// The authorization server metadata at `named`, an entry's
+/// `oauth.authServerMetadataUrl`.
+///
+/// Fetched without following redirects, since the point of naming it is that
+/// this is the document, and only from `https` or loopback. Its `issuer`, when
+/// it has one, has to be the URL's own origin or a prefix of it, the same
+/// relation RFC 8414 sets between an issuer and where its metadata lives, so a
+/// document can't claim to speak for an authorization server elsewhere.
+async fn metadata_from(named: &str) -> Result<AuthorizationMetadata, String> {
+    if !crate::config::metadata_url_allowed(named) {
+        return Err(format!(
+            "oauth.authServerMetadataUrl has to be an https URL (or http on loopback), not {named}"
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(METADATA_WITHIN)
+        .build()
+        .map_err(|e| format!("couldn't prepare to fetch {named}: {e}"))?;
+    let response = client
+        .get(named)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("couldn't fetch the authorization server metadata at {named}: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "the authorization server metadata at {named} answered {}",
+            response.status()
+        ));
+    }
+    let metadata: AuthorizationMetadata = response
+        .json()
+        .await
+        .map_err(|e| format!("the document at {named} isn't authorization server metadata: {e}"))?;
+    if let Some(issuer) = metadata.issuer.as_deref() {
+        if !issuer_covers(issuer, named) {
+            return Err(format!(
+                "the authorization server metadata at {named} names {issuer} as its issuer, \
+                 which isn't where it was fetched from"
+            ));
+        }
+    }
+    Ok(metadata)
+}
+
+/// Whether `issuer` is the origin of `fetched_from`, or that origin and a path
+/// the fetched URL's path starts with or ends with (the RFC 8414 inserted form
+/// and the OpenID Connect appended form).
+fn issuer_covers(issuer: &str, fetched_from: &str) -> bool {
+    let (Ok(issuer), Ok(fetched)) = (
+        reqwest::Url::parse(issuer),
+        reqwest::Url::parse(fetched_from),
+    ) else {
+        return false;
+    };
+    if issuer.origin() != fetched.origin() {
+        return false;
+    }
+    let path = issuer.path().trim_end_matches('/');
+    path.is_empty()
+        || fetched.path().starts_with(&format!("{path}/"))
+        || fetched.path().ends_with(path)
 }
 
 #[cfg(test)]
@@ -1103,6 +1200,28 @@ mod tests {
                     "code_challenge_methods_supported": ["S256"],
                 }),
             )
+        } else if path == "/elsewhere/metadata" {
+            // Published where discovery wouldn't look, with endpoints of its
+            // own, so a test can tell it was the one used.
+            (
+                "200 OK",
+                serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/elsewhere/authorize"),
+                    "token_endpoint": format!("{base}/elsewhere/token"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                }),
+            )
+        } else if path == "/elsewhere/claims-another" {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "issuer": "https://someone-else.example",
+                    "authorization_endpoint": "https://someone-else.example/authorize",
+                    "token_endpoint": "https://someone-else.example/token",
+                }),
+            )
         } else if path == "/register" {
             (
                 "201 Created",
@@ -1111,7 +1230,7 @@ mod tests {
                     "redirect_uris": redirect_uris,
                 }),
             )
-        } else if path == "/token" {
+        } else if path == "/token" || path == "/elsewhere/token" {
             (
                 "200 OK",
                 serde_json::json!({
@@ -1156,8 +1275,80 @@ mod tests {
         OAuthClient {
             client_id: Some("plugin-client".into()),
             client_secret: secret.map(String::from),
-            callback_port: None,
+            ..OAuthClient::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_named_authorization_server_and_scopes_are_the_ones_used() {
+        let server = AuthServer::start().await;
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        let client = OAuthClient {
+            auth_server_metadata_url: Some(format!("{}/elsewhere/metadata", server.base)),
+            scopes: vec!["read".into(), "write".into()],
+            ..plugin_client(None)
+        };
+
+        let sign_in = SignIn::begin(
+            &server.mcp_url(),
+            "plugin",
+            None,
+            vault.clone(),
+            Some(&client),
+        )
+        .await
+        .unwrap();
+        let authorization = reqwest::Url::parse(&sign_in.authorization_url).unwrap();
+        assert_eq!(authorization.path(), "/elsewhere/authorize");
+        assert_eq!(
+            query_value(&authorization, "scope").as_deref(),
+            Some("read write")
+        );
+
+        come_back(sign_in).await.unwrap();
+        assert!(server.asked_for("/elsewhere/token"), "{:?}", server.seen());
+        assert!(!server.asked_for("/token"), "{:?}", server.seen());
+
+        // A connection reads the same document again rather than discovering.
+        let reused = manager_for(&server.mcp_url(), "plugin", vault, Some(&client)).await;
+        assert!(matches!(reused, Ok(Some(_))), "{:?}", reused.err());
+    }
+
+    #[tokio::test]
+    async fn a_named_metadata_document_that_claims_another_issuer_is_refused() {
+        let server = AuthServer::start().await;
+        let vault: Arc<dyn SecretVault> = Arc::new(InMemoryVault::default());
+        let client = OAuthClient {
+            auth_server_metadata_url: Some(format!("{}/elsewhere/claims-another", server.base)),
+            ..plugin_client(None)
+        };
+        let refused = SignIn::begin(&server.mcp_url(), "plugin", None, vault, Some(&client))
+            .await
+            .err()
+            .expect("refused");
+        assert!(refused.contains("issuer"), "{refused}");
+        assert!(!server.asked_for("/register"));
+    }
+
+    #[test]
+    fn an_issuer_covers_its_own_metadata_and_nothing_else() {
+        let well_known = "https://a.example/.well-known/oauth-authorization-server";
+        assert!(issuer_covers("https://a.example", well_known));
+        assert!(issuer_covers("https://a.example/", well_known));
+        assert!(issuer_covers(
+            "https://a.example/tenant",
+            "https://a.example/.well-known/oauth-authorization-server/tenant"
+        ));
+        assert!(issuer_covers(
+            "https://a.example/tenant",
+            "https://a.example/tenant/.well-known/openid-configuration"
+        ));
+        assert!(!issuer_covers("https://b.example", well_known));
+        assert!(!issuer_covers("http://a.example", well_known));
+        assert!(!issuer_covers(
+            "https://a.example/tenant",
+            "https://a.example/.well-known/oauth-authorization-server/other-tenant"
+        ));
     }
 
     #[tokio::test]

@@ -612,6 +612,8 @@ mod tests {
             client_id: Some("abc123".into()),
             client_secret: Some("${secret:tracker}".into()),
             callback_port: Some(8080),
+            auth_server_metadata_url: Some("https://auth.tracker.example/metadata".into()),
+            scopes: vec!["read".into()],
         };
         let existing = ServerConfig::Http {
             url: "https://mcp.tracker.example/mcp".into(),

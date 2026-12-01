@@ -97,9 +97,10 @@ fn is_false(value: &bool) -> bool {
 ///
 /// Claude Code's spelling, because that's what a plugin's `.mcp.json` carries.
 /// Some servers only accept a client registered with them ahead of time, and
-/// refuse the one Taurus would register on the spot. Claude Code's
-/// `authServerMetadataUrl`, `scopes` and `xaa` aren't read, and the plugin
-/// loader says so; serde passes over them here, as it does any key it doesn't
+/// refuse the one Taurus would register on the spot, and some can't be
+/// discovered from and have to be told where their authorization server is and
+/// which scopes to ask for. Claude Code's `xaa` isn't read, and the plugin
+/// loader says so; serde passes over it here, as it does any key it doesn't
 /// know.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +118,58 @@ pub struct OAuthClient {
     /// registration names one port, since a fixed port can already be taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_port: Option<u16>,
+    /// The authorization server's metadata document (RFC 8414 or OpenID
+    /// Connect), for a server whose authorization server can't be discovered
+    /// from it. Read in place of discovery, and `https` unless it's on
+    /// loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_server_metadata_url: Option<String>,
+    /// The scopes to ask for, in place of what the server's challenge or
+    /// metadata says. Space-separated, as OAuth writes them, or a list.
+    #[serde(
+        default,
+        deserialize_with = "scope_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub scopes: Vec<String>,
+}
+
+/// `"read write"` or `["read", "write"]`, as either spelling reaches here.
+fn scope_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scopes {
+        Spaced(String),
+        Listed(Vec<String>),
+    }
+    let listed = match Option::<Scopes>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(Scopes::Spaced(text)) => text.split_whitespace().map(String::from).collect(),
+        Some(Scopes::Listed(list)) => list
+            .iter()
+            .flat_map(|scope| scope.split_whitespace())
+            .map(String::from)
+            .collect(),
+    };
+    Ok(listed)
+}
+
+/// Whether `url` is one a metadata document may be fetched from: `https`, or
+/// plain `http` on loopback, where nothing between can change what comes back.
+pub fn metadata_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// The payload of [`ServerConfig::Toggle`].
@@ -201,6 +254,17 @@ impl ServerConfig {
             } if oauth.client_id.is_none() && oauth.client_secret.is_some() => {
                 Err("`oauth.clientSecret` needs the `clientId` it belongs to".into())
             }
+            Self::Http {
+                oauth:
+                    Some(OAuthClient {
+                        auth_server_metadata_url: Some(url),
+                        ..
+                    }),
+                ..
+            } if !url.contains("${") && !metadata_url_allowed(url) => Err(format!(
+                "`oauth.authServerMetadataUrl` must be an https URL (or http on loopback), \
+                 not '{url}'"
+            )),
             _ => Ok(()),
         }
     }
@@ -348,6 +412,26 @@ fn diagnose(value: &serde_json::Value) -> String {
         for key in ["clientId", "clientSecret"] {
             if let Some(bad) = oauth.get(key).filter(|v| !v.is_null() && !v.is_string()) {
                 return format!("`oauth.{key}` must be a string, not {}", type_name(bad));
+            }
+        }
+        if let Some(url) = oauth.get("authServerMetadataUrl").filter(|v| !v.is_null()) {
+            if !url.is_string() {
+                return format!(
+                    "`oauth.authServerMetadataUrl` must be a string, not {}",
+                    type_name(url)
+                );
+            }
+        }
+        if let Some(scopes) = oauth.get("scopes").filter(|v| !v.is_null()) {
+            let listed = scopes
+                .as_array()
+                .is_some_and(|list| list.iter().all(serde_json::Value::is_string));
+            if !scopes.is_string() && !listed {
+                return format!(
+                    "`oauth.scopes` must be a string like \"read write\" or a list of strings, \
+                     not {}",
+                    type_name(scopes)
+                );
             }
         }
         if let Some(port) = oauth.get("callbackPort").filter(|v| !v.is_null()) {
@@ -915,7 +999,8 @@ mod tests {
                 "oauth": {
                     "clientId": "abc123",
                     "callbackPort": 8080,
-                    "authServerMetadataUrl": "https://auth.tracker.example/.well-known/openid-configuration"
+                    "authServerMetadataUrl": "https://auth.tracker.example/.well-known/openid-configuration",
+                    "scopes": "issues:read issues:write"
                 }
             }}}"#,
         )
@@ -930,6 +1015,10 @@ mod tests {
                 client_id: Some("abc123".into()),
                 client_secret: None,
                 callback_port: Some(8080),
+                auth_server_metadata_url: Some(
+                    "https://auth.tracker.example/.well-known/openid-configuration".into()
+                ),
+                scopes: vec!["issues:read".into(), "issues:write".into()],
             })
         );
     }
@@ -962,6 +1051,60 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_metadata_url_or_scope_list_says_what_is_wrong_with_it() {
+        let config = parse(
+            r#"{"mcpServers": {
+                "number": {"url": "https://b.example/mcp",
+                    "oauth": {"authServerMetadataUrl": 7}},
+                "scopes": {"url": "https://c.example/mcp", "oauth": {"scopes": ["read", 2]}},
+                "listed": {"url": "https://d.example/mcp",
+                    "oauth": {"scopes": ["read", "write admin"],
+                        "authServerMetadataUrl": "http://127.0.0.1:9000/metadata"}}
+            }}"#,
+        )
+        .unwrap();
+        assert!(config.invalid["number"].contains("must be a string"));
+        assert!(config.invalid["scopes"].contains("oauth.scopes"));
+        assert!(
+            !config.invalid.contains_key("listed"),
+            "{:?}",
+            config.invalid
+        );
+        let ServerConfig::Http { oauth, .. } = &config.servers["listed"] else {
+            panic!("an HTTP server");
+        };
+        assert_eq!(oauth.as_ref().unwrap().scopes, ["read", "write", "admin"]);
+        assert!(config.servers["listed"].validate().is_ok());
+    }
+
+    #[test]
+    fn a_metadata_url_has_to_be_https_or_loopback() {
+        let with = |url: &str| ServerConfig::Http {
+            url: "https://a.example/mcp".into(),
+            headers: BTreeMap::new(),
+            oauth: Some(OAuthClient {
+                auth_server_metadata_url: Some(url.into()),
+                ..OAuthClient::default()
+            }),
+            disabled: false,
+        };
+        assert!(with("http://auth.example/metadata")
+            .validate()
+            .unwrap_err()
+            .contains("https"));
+        assert!(with("file:///etc/metadata").validate().is_err());
+        for fine in [
+            "https://auth.example/.well-known/openid-configuration",
+            "http://localhost:9000/metadata",
+            "http://127.0.0.1:9000/metadata",
+            "http://[::1]:9000/metadata",
+            "${AUTH_METADATA}",
+        ] {
+            assert!(with(fine).validate().is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
     fn a_client_secret_counts_as_using_the_credential_it_names() {
         // So changing the credential restarts the server that signs in with it.
         let server = ServerConfig::Http {
@@ -970,7 +1113,7 @@ mod tests {
             oauth: Some(OAuthClient {
                 client_id: Some("abc123".into()),
                 client_secret: Some("${secret:tracker-oauth}".into()),
-                callback_port: None,
+                ..OAuthClient::default()
             }),
             disabled: false,
         };

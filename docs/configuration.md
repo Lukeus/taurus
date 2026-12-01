@@ -443,6 +443,26 @@ client registered for Claude Code works here too. Leave it out and the OS picks
 a port. The panel's form has no fields for `oauth`, so add it in the file. A
 save from the panel keeps it.
 
+**A server that has to be told.** Taurus finds a server's authorization server
+from the server itself, and asks for the scopes its challenge or metadata names.
+A server that publishes neither, or whose authorization server lives somewhere
+discovery doesn't look, can be told both in the same block:
+
+```json
+"oauth": {
+  "clientId": "abc123",
+  "authServerMetadataUrl": "https://auth.tracker.example/.well-known/openid-configuration",
+  "scopes": "issues:read issues:write"
+}
+```
+
+`authServerMetadataUrl` is the authorization server's metadata document, and
+it's read in place of discovery, at sign-in and on each connection after. It
+has to be `https` (or `http` on `localhost`), redirects aren't followed, and a
+document whose `issuer` isn't where it was fetched from is refused. `scopes`
+is space-separated, as OAuth writes it, or a list, and is asked for in place of
+anything the server says.
+
 A sign-in also belongs to the client it was made with, because a refresh token
 only works for the client it was issued to. If you add, change or remove the
 `clientId` after signing in, Taurus asks you to sign out and in again.
@@ -985,10 +1005,9 @@ Two things the real plugins Claude Code ships turned up:
   `callbackPort` are what **Sign in** uses (see
   [Signing in](#signing-in)). Claude Code keeps a client's secret in its own
   keychain, not in the plugin, so a server whose client needs one has to be
-  added to your own `mcp.json` with `clientSecret`. Claude Code's
-  `authServerMetadataUrl` and `scopes` aren't read, because Taurus discovers
-  the authorization server and scopes from the server itself. The plugin names
-  any server that sets them.
+  added to your own `mcp.json` with `clientSecret`. Its
+  `authServerMetadataUrl` and `scopes` are read too. Claude Code's `xaa` isn't,
+  and the plugin names any server that sets it.
 
 **A project's plugins are project config.** They wait for the workspace to be
 trusted, like everything else in `.taurus/`, and the trust prompt names them.

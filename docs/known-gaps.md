@@ -1291,12 +1291,13 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   in the plugin, so there's nothing in the plugin for Taurus to read. A server
   whose client needs a secret is added to your own `mcp.json` with
   `oauth.clientSecret`. See [Signing in](configuration.md#signing-in).
-- `backlog` **Claude Code's `authServerMetadataUrl` and `scopes` aren't read.**
-  Taurus finds the authorization server and scopes from the server itself. A
-  server that relies on being told either won't sign in. The plugin names any
-  server that sets them. Reading them means passing the metadata URL to
-  `AuthorizationManager::set_metadata` and the scopes to `begin`, in
-  `taurus_mcp::oauth`.
+- `unverified` **A named authorization server has run only against a mock server.**
+  `oauth.authServerMetadataUrl` and `oauth.scopes` are read, and the tests
+  sign in through a loopback stand-in that publishes its metadata somewhere
+  discovery wouldn't look. The run it needs: a real server that can't be
+  discovered from, signed in once and then reconnected after its token
+  expires, so the refresh goes through the named document too. See
+  [Signing in](configuration.md#signing-in).
 - `unverified` **The fixed `localhost` callback has run only against a mock server.**
   A client the entry names is sent back to `http://localhost:<port>/callback`,
   which is what Claude Code registers, while Taurus listens on 127.0.0.1
