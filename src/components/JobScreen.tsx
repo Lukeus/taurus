@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef } from "react";
 import type { BackgroundJob } from "../lib/api";
 import { mark, title, tone } from "../lib/jobs";
 import { hostOf } from "../lib/preview";
+import { Menu } from "./Menu";
 import { Tab, TabList } from "./Tabs";
 
 /**
@@ -63,11 +64,59 @@ export function DockTabs({
         >
           <span className="dock-tab-num">#{job.id}</span>
           {mark(job) && <span className="dock-tab-mark">{mark(job)}</span>}
-          {title(job.command)}
+          {/* Its own box, so it is the name that gives way when the strip is
+              squeezed and the number — what tells two builds apart — stays. */}
+          <span className="dock-tab-name">{title(job.command)}</span>
         </Tab>
       ))}
     </TabList>
   );
+}
+
+/**
+ * Every tab, by its whole name.
+ *
+ * A strip squeezed to fit nine commands shows a number and three letters of
+ * each, and one that still does not fit scrolls. Either way the full command
+ * lines are somewhere a pointer has to hover to read, one tab at a time. This
+ * is the same list, unclipped and all at once.
+ *
+ * Only offered from `CROWDED` commands up: under that the strip says it all.
+ */
+export function DockTabMenu({
+  jobs,
+  watching,
+  onWatch,
+}: {
+  jobs: BackgroundJob[];
+  watching: number | null;
+  onWatch: (id: number | null) => void;
+}) {
+  if (jobs.length < CROWDED) return null;
+  const here = (on: boolean) => (on ? "● " : "");
+  return (
+    <Menu
+      label="All terminal tabs"
+      tip="All tabs"
+      items={[
+        { label: `${here(watching === null)}Terminal`, onSelect: () => onWatch(null) },
+        ...jobs.map((job) => ({
+          label: `${here(watching === job.id)}#${job.id} ${mark(job)} ${flat(job.command)}`
+            .replace(/\s+/g, " "),
+          onSelect: () => onWatch(job.id),
+        })),
+      ]}
+    />
+  );
+}
+
+/** How many background commands it takes before the strip needs an index. */
+const CROWDED = 3;
+
+/** A command line on one line, long enough to tell apart and no longer. */
+function flat(command: string): string {
+  const line = command.trim().replace(/\s+/g, " ");
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line;
 }
 
 /**

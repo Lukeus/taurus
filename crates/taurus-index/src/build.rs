@@ -501,9 +501,13 @@ pub fn walk(workspace: &Path) -> Walk {
     // The same rules the search tools walk under, plus `.taurus` — a session
     // transcript in the index would let a search over the project answer with
     // the conversation about the project — plus the index's own (`skip`).
+    // The one way into `.taurus` is a project note, `.taurus/notes/*.md`:
+    // somebody wrote it about the code on purpose, and it's committed beside
+    // it, so a search for the code should find the note that explains it.
     let walker = {
         let rules = Arc::clone(&rules);
         let left_out = Arc::clone(&left_out);
+        let top = workspace.to_path_buf();
         ignore::WalkBuilder::new(workspace)
             .hidden(false)
             // The same setting the search tools use. Without it, ignore rules
@@ -513,7 +517,13 @@ pub fn walk(workspace: &Path) -> Walk {
             .require_git(false)
             .filter_entry(move |entry| {
                 let name = entry.file_name().to_string_lossy();
-                if name == ".git" || name == ".taurus" {
+                if name == ".git" {
+                    return false;
+                }
+                if let Some(kept) = project_note_path(entry.path(), entry.depth(), &top) {
+                    return kept;
+                }
+                if name == ".taurus" {
                     return false;
                 }
                 // Folders are pruned here, so nothing under `vendor/` is
@@ -554,6 +564,29 @@ pub fn walk(workspace: &Path) -> Walk {
         caveat: (!caveats.is_empty()).then(|| caveats.join(" ")),
         left_out: left_out.load(Ordering::Relaxed),
     }
+}
+
+/// Whether `path`, `depth` levels under the workspace `top`, is on the way to
+/// a project note: `Some(true)` for `.taurus`, `.taurus/notes` and a `.md` file
+/// directly in it, `Some(false)` for anything else under `.taurus`, and `None`
+/// for a path this has no opinion on. Only the workspace's own `.taurus`; one
+/// deeper down belongs to wherever the app was once run from.
+fn project_note_path(path: &Path, depth: usize, top: &Path) -> Option<bool> {
+    let relative = path.strip_prefix(top).ok()?;
+    let mut names = relative.components().map(|c| c.as_os_str());
+    if depth == 0 || names.next()? != ".taurus" {
+        return None;
+    }
+    Some(match depth {
+        1 => true,
+        2 => names.next().is_some_and(|name| name == "notes") && path.is_dir(),
+        3 => {
+            names.next().is_some_and(|name| name == "notes")
+                && path.extension().is_some_and(|ext| ext == "md")
+                && path.is_file()
+        }
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -956,7 +989,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn taurus_own_directory_is_never_indexed() {
+    async fn the_rest_of_taurus_own_directory_is_never_indexed() {
         // A transcript in the index would let a search over the project answer
         // with the conversation about the project.
         let f = fixture();
@@ -974,6 +1007,27 @@ mod tests {
         .await
         .unwrap();
         assert!(!entries.iter().any(|e| e.path.contains(".taurus")));
+    }
+
+    #[tokio::test]
+    async fn a_project_note_is_indexed_and_nothing_else_in_taurus() {
+        let f = fixture();
+        write(&f.root, "src/a.rs", 50);
+        write(&f.root, ".taurus/notes/auth-design.md", 50);
+        write(&f.root, ".taurus/notes/auth-design.excalidraw", 50);
+        write(&f.root, ".taurus/notes/deeper/x.md", 50);
+        write(&f.root, ".taurus/sessions/s.md", 50);
+        write(&f.root, ".taurus/skills/x/SKILL.md", 50);
+        // Another `.taurus` down the tree is where the app was run from once.
+        write(&f.root, "packages/app/.taurus/notes/n.md", 50);
+
+        let mut files: Vec<String> = walk(&f.root)
+            .files
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
+        files.sort();
+        assert_eq!(files, [".taurus/notes/auth-design.md", "src/a.rs"]);
     }
 
     #[tokio::test]

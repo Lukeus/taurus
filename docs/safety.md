@@ -165,7 +165,8 @@ nobody can list every variable some program runs something from. The list is in
   folder named `_`, which is husky's, the folder above it counts too, because
   husky's scripts there run the ones a project writes in `.husky`. Every value
   in the repository's settings and in yours counts, not only the one git would
-  settle on. `include.path` isn't followed.
+  settle on, and so does one in a file those include through `include.path` or
+  `includeIf`, whatever its condition says.
 - a hook manager's file at the top of the working tree, which it reads and then
   runs on the next commit: pre-commit's `.pre-commit-config.yaml`, lefthook's
   `lefthook.yml` (and `.lefthook.yml`, `.config/lefthook.yml`, its other
@@ -176,7 +177,8 @@ that names the file it writes is held to this, `run_recipe`'s output included.
 The path is checked after it's resolved and without regard to case, so a symlink
 to `.git/hooks` and `.GIT/Hooks` both count. `~/.gitconfig` is on the list too,
 and so is `~/.config/git/config` (or `$XDG_CONFIG_HOME/git/config`), which git
-reads beside it.
+reads beside it, and any file one of git's settings files includes, there yet
+or not.
 
 A command line naming one of those files is asked about as well, unless the
 program only reads. `cp x .git/hooks/y`, `tee .taurus/hooks.json`, and
@@ -641,6 +643,13 @@ arrived: the compiler's warnings, the `failures:` block with its panics, the
 counts at the end, the ignored tests. On this project's own
 `cargo test -p taurus-tools --lib`, 30,784 bytes become 312.
 
+`go test -v` gets the same treatment. Every line it prints belongs to a test:
+`=== RUN`, what the test logged, and `--- PASS` or `--- FAIL`. The lines
+belonging to a test that passed are replaced by
+`[… 40 passing tests not shown (120 lines) …]`. A failure, a skip, a panic and
+each package's `ok`, `FAIL` and `?` lines stay. Without `-v`, `go test` prints
+only failures and one line per package, so there's nothing to collapse.
+
 **A warning already shown in full is not shown again.** A Rust diagnostic is a
 headline, a location, the source it's about, and a suggestion. That's eight
 lines for one warning, and a rename that touches two hundred call sites prints
@@ -662,7 +671,8 @@ Taurus picks the filter by reading the output, not by parsing the command line.
 `cargo test` behind a pipeline, a binary in `target/debug/deps` run directly,
 and a log being `cat`ed all produce the same output, and none of them says
 "cargo test" anywhere worth matching. libtest announces itself with
-`running 404 tests`, and nothing outside that announcement is touched.
+`running 404 tests`, and Go with `=== RUN   TestName`, and nothing outside
+those announcements is touched.
 
 **Repetition is collapsed before any of that happens**, so usually the cut
 never has to. This applies to a stream large enough to be worth the pass: 16 KB

@@ -34,11 +34,14 @@ export type MenuItem = {
 export function Menu({
   items,
   label,
+  tip = "More",
   disabled,
 }: {
   items: readonly (MenuItem | false | null | undefined)[];
   /** Names the ⋯ for a screen reader: "Actions for github". */
   label: string;
+  /** What the ⋯ says under a pointer, where "More" would undersell it. */
+  tip?: string;
   disabled?: boolean;
 }) {
   const shown = items.filter((i): i is MenuItem => !!i);
@@ -121,7 +124,7 @@ export function Menu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={label}
-        data-tip="More"
+        data-tip={tip}
         data-open={open ? "" : undefined}
         disabled={disabled}
         onClick={() => {

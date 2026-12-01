@@ -12,6 +12,7 @@
  * is what lets a single definition be a faint rail glyph in one place and the
  * accent-coloured one in another without a second copy.
  */
+import { useId } from "react";
 
 /** Shared frame. `size` is both dimensions; the grid is always 16. */
 function Icon({
@@ -39,22 +40,56 @@ function Icon({
 }
 
 /**
- * The app mark: the T on its rounded square.
+ * The mark's one stroke: a T whose bar sweeps up into horns.
+ *
+ * Exported because it is drawn in three places that must not drift — here,
+ * `app-icon.svg` (which cannot import it, and says so), and the opening
+ * animation, which needs the bar and the stem as separate paths to draw them
+ * one after the other.
+ */
+export const MARK_HORNS = "M6.5 8.8c1.2 2.8 3 4.3 5.9 4.3h7.2c2.9 0 4.7-1.5 5.9-4.3";
+export const MARK_STEM = "M16 13.1v10.2";
+
+/**
+ * The app mark: the horned T on its tile.
  *
  * The one icon that is filled rather than drawn, and the one that names its own
  * colours — it is a logo, not a glyph, and a rail that tinted it to match the
  * label beside it would be showing a different logo.
+ *
+ * The tile is the accent lit from its top-left corner: `--accent-hover` falling
+ * to the accent mixed a step toward the ink that is drawn on it. Both ends are
+ * derived from the theme's tokens, so a violet brand gets a violet tile without
+ * knowing this gradient exists. The gradient's id is per instance because two
+ * marks in one document would otherwise share the first one's — and lose it
+ * when that one unmounts.
  */
-export function Logo({ size = 16 }: { size?: number }) {
+export function Logo({ size = 16, className }: { size?: number; className?: string }) {
+  const tile = useId();
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <rect width="32" height="32" rx="8" fill="var(--accent)" />
-      <path
-        d="M8 11h16M16 11v11"
-        stroke="var(--on-accent)"
-        strokeWidth="2.6"
-        strokeLinecap="round"
-      />
+    <svg
+      className={className}
+      width={size}
+      height={size}
+      viewBox="0 0 32 32"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <defs>
+        <linearGradient id={tile} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" style={{ stopColor: "var(--accent-hover)" }} />
+          <stop
+            offset="1"
+            style={{ stopColor: "color-mix(in srgb, var(--accent) 86%, var(--on-accent))" }}
+          />
+        </linearGradient>
+      </defs>
+      <rect className="logo-tile" width="32" height="32" rx="9" fill={`url(#${tile})`} />
+      <g stroke="var(--on-accent)" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+        <path className="logo-horns" d={MARK_HORNS} pathLength={1} />
+        <path className="logo-stem" d={MARK_STEM} pathLength={1} />
+      </g>
     </svg>
   );
 }

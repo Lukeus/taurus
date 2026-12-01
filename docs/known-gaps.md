@@ -228,11 +228,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   alternative is a shell parser, and a parser that is wrong lets something
   through, where a tokenizer that gives up asks. See
   [Permissions](safety.md#permissions).
-- `backlog` **A `core.hooksPath` that only an included git config sets isn't seen.**
-  `core.hooksPath` is read from the repository's settings and yours, without
-  following `include.path` or `includeIf`, so the folder such a value names
-  isn't protected. Following them is reading each included file the way the
-  rest are read. See [Permissions](safety.md#permissions).
 - `limit` **Only the hook managers it names are protected.** pre-commit's,
   lefthook's and overcommit's files at the top of the working tree count, as
   `.git/hooks` does, so a `write_file` grant can't change what the next commit
@@ -531,13 +526,14 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   its output, and it fails differently: the command that ran wouldn't be the
   command you approved. See
   [Output too big to hand over](safety.md#output-too-big-to-hand-over).
-- `backlog` **The test filter knows libtest and nothing else.** It recognizes the
-  format `cargo test` prints, which covers a Rust workspace and a test binary
-  run directly. `cargo nextest`, `jest`, `pytest` and `go test` all announce
+- `backlog` **The test filter knows libtest and `go test -v`, and nothing else.**
+  It recognizes the format `cargo test` prints, which covers a Rust workspace
+  and a test binary run directly, and Go's verbose one, checked against real
+  output from go 1.27. `cargo nextest`, `jest` and `pytest` all announce
   themselves differently. Their output is collapsed only where it repeats
   itself, which for a passing suite is never. Each would be a small filter
-  beside the existing one. They aren't written because none of them can be
-  checked against real output from this machine, and a pattern nobody has run
+  beside the existing ones. They aren't written because none of them is
+  installed on the machine these were written on, and a pattern nobody has run
   against what it matches is a guess. See
   [Output too big to hand over](safety.md#output-too-big-to-hand-over).
 - `limit` **Only repetition that is literally consecutive is collapsed.** The pass
@@ -1296,12 +1292,13 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   in the plugin, so there's nothing in the plugin for Taurus to read. A server
   whose client needs a secret is added to your own `mcp.json` with
   `oauth.clientSecret`. See [Signing in](configuration.md#signing-in).
-- `backlog` **Claude Code's `authServerMetadataUrl` and `scopes` aren't read.**
-  Taurus finds the authorization server and scopes from the server itself. A
-  server that relies on being told either won't sign in. The plugin names any
-  server that sets them. Reading them means passing the metadata URL to
-  `AuthorizationManager::set_metadata` and the scopes to `begin`, in
-  `taurus_mcp::oauth`.
+- `unverified` **A named authorization server has run only against a mock server.**
+  `oauth.authServerMetadataUrl` and `oauth.scopes` are read, and the tests
+  sign in through a loopback stand-in that publishes its metadata somewhere
+  discovery wouldn't look. The run it needs: a real server that can't be
+  discovered from, signed in once and then reconnected after its token
+  expires, so the refresh goes through the named document too. See
+  [Signing in](configuration.md#signing-in).
 - `unverified` **The fixed `localhost` callback has run only against a mock server.**
   A client the entry names is sent back to `http://localhost:<port>/callback`,
   which is what Claude Code registers, while Taurus listens on 127.0.0.1
@@ -1784,14 +1781,6 @@ accept a pull request for, and the `limit`s to decisions somebody made.
 - `limit` **A note links only within its own notebook.** A project note can't link to
   a global one, or the other way round: the link is a path to a file beside
   the note, and the two notebooks are different folders.
-- `backlog` **A note's text isn't in the code index.** A project note is a
-  Markdown file in `.taurus/notes/`, and the index skips all of `.taurus`
-  so a transcript can't answer a search over the project. So the model's
-  code search doesn't find a design note next to the code it explains,
-  though `read_note` reads one by name and the Notes pane's search box
-  finds it by name, text or diagram. Covering it is an exception for
-  `.taurus/notes/*.md` in the index's walk, leaving sketches and the rest
-  of `.taurus` out.
 - `limit` **Chinese, Japanese and Korean text in a sketch isn't handwritten.**
   Excalidraw draws those scripts in Xiaolai, a 12 MB face. That's more than
   every other font, script and stylesheet in the app put together. It's left
