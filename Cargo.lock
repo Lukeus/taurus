@@ -7543,6 +7543,7 @@ dependencies = [
  "taurus-telemetry",
  "taurus-tools",
  "taurus-voice",
+ "taurus-watch",
  "taurus-webshot",
  "tempfile",
  "tokio",

@@ -7,6 +7,11 @@
 //! overhead; with a watcher it shrinks to statting the handful of paths that
 //! actually moved.
 //!
+//! The second is the canvas, which needs a different thing: a few named files,
+//! and a call when one changes rather than an answer when asked. That is
+//! [`Files`], which shares nothing below but `notify`, and none of the
+//! contract that follows. See [`files`].
+//!
 //! # The contract
 //!
 //! [`Watch::changes`] answers with every path touched since a [`Mark`], or with
@@ -58,6 +63,7 @@
 //!   without reporting it, and only its 9.0 release candidates fix that.
 //! - **Network and FUSE mounts** are refused on every platform. See [`mounts`].
 
+mod files;
 mod journal;
 mod mounts;
 
@@ -68,6 +74,7 @@ use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+pub use files::Files;
 use journal::Journal;
 pub use journal::{Mark, Since};
 

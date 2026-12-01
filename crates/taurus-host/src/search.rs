@@ -209,7 +209,7 @@ fn search_one(meta: SessionMeta, path: &Path, needle: &str, raw_ok: bool) -> Opt
 /// Walked per character, which agrees with the whole-string lowercasing in
 /// length: the one contextual rule, Greek final sigma, picks between two letters
 /// of the same size.
-fn in_original(text: &str, from: usize, to: usize) -> (usize, usize) {
+pub(crate) fn in_original(text: &str, from: usize, to: usize) -> (usize, usize) {
     let mut lowered = 0;
     let mut start = None;
     for (at, c) in text.char_indices() {
@@ -225,11 +225,26 @@ fn in_original(text: &str, from: usize, to: usize) -> (usize, usize) {
     (start.unwrap_or(text.len()), text.len())
 }
 
-/// The text around a hit, cut to something readable.
+/// A hit in a transcript, as a [`Match`] with the text around it.
+fn excerpt(text: &str, at: usize, len: usize, message: u32, role: &str) -> Match {
+    let (excerpt, from, to) = around(text, at, len);
+    Match {
+        message,
+        role: role.to_string(),
+        excerpt,
+        from,
+        to,
+    }
+}
+
+/// The text around a hit, cut to something readable, with where the hit sits
+/// in it in UTF-16 code units.
 ///
 /// Cut on character boundaries and marked with ellipses, because a snippet
 /// that begins mid-word without saying so reads as a typo in the transcript.
-fn excerpt(text: &str, at: usize, len: usize, message: u32, role: &str) -> Match {
+/// The notebook's search cuts its excerpts with this too, so a hit in a note
+/// reads the way a hit in a conversation does.
+pub(crate) fn around(text: &str, at: usize, len: usize) -> (String, u32, u32) {
     // The line the hit is on, first: a message is often a paragraph, and the
     // sentence around the hit is more use than the same number of characters
     // taken blindly across a line break.
@@ -257,13 +272,11 @@ fn excerpt(text: &str, at: usize, len: usize, message: u32, role: &str) -> Match
     let tail = if end < line_end { "…" } else { "" };
 
     let before = utf16_len(&text[trimmed_start..at]) + utf16_len(head);
-    Match {
-        message,
-        role: role.to_string(),
-        excerpt: format!("{head}{body}{tail}"),
-        from: before,
-        to: before + utf16_len(&text[at..at + len]),
-    }
+    (
+        format!("{head}{body}{tail}"),
+        before,
+        before + utf16_len(&text[at..at + len]),
+    )
 }
 
 fn utf16_len(text: &str) -> u32 {

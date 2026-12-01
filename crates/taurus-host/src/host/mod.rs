@@ -322,7 +322,7 @@ pub struct Host {
     ///
     /// Held here rather than in the session log because a plan is working state,
     /// not a record: a reopened conversation rebuilds it from the transcript's
-    /// `update_plan` calls and the person's edits (see [`Host::restore_plan`]),
+    /// `update_plan` calls and the person's edits (see [`Host::reopen`]),
     /// and a second copy on disk could disagree with the calls that made it.
     plans: RwLock<std::collections::HashMap<String, PlanBoard>>,
     /// The conversations that are planning: reading and writing a plan, with
@@ -331,8 +331,9 @@ pub struct Host {
     ///
     /// Held here and not on the plan board because it is about what the next
     /// turn may do, which is the host's to decide, and the board is about what
-    /// the model wrote. Kept in memory only for now: a conversation reopened
-    /// after a restart is back to doing, as it would be after approving.
+    /// the model wrote. Each change is also written into the conversation's
+    /// transcript, so one reopened after a restart is still planning; see
+    /// [`Host::set_planning`] and [`Host::reopen`].
     planning: RwLock<HashSet<String>>,
     /// The language servers for this workspace, and what they were built
     /// from. See [`Host::refresh_lsp`].
@@ -419,6 +420,7 @@ impl Host {
                 }
             });
         }
+        let registry = Arc::new(RwLock::new(ToolRegistry::with_builtins()));
         Self {
             worktrees,
             providers: RwLock::new(providers),
@@ -446,15 +448,18 @@ impl Host {
             hooks_seen: RwLock::new(Freshness::default()),
             providers_seen: RwLock::new(Freshness::default()),
             theme_seen: RwLock::new(None),
-            registry: Arc::new(RwLock::new(ToolRegistry::with_builtins())),
+            registry: registry.clone(),
             terminal: std::sync::RwLock::new(None),
             preview: std::sync::RwLock::new(None),
             hooks: RwLock::new(Arc::new(taurus_hooks::HookRunner::default())),
             permissions: RwLock::new(permissions),
             // Handed the keychain, so a server that wants OAuth can be signed
             // in to. See `secrets::Keychain`.
+            // And the live registry, so a tool that finds its server dead can
+            // take that server's tools out of it. See `taurus_mcp::McpManager`.
             mcp: McpManager::with_vault(Arc::new(crate::secrets::Keychain))
-                .with_credentials(Arc::new(crate::credentials::ProfileCredentials)),
+                .with_credentials(Arc::new(crate::credentials::ProfileCredentials))
+                .with_registry(registry),
             mcp_reload: tokio::sync::Mutex::new(()),
             problems: RwLock::new(Vec::new()),
             prompts,

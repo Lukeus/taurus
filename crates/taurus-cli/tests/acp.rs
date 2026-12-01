@@ -54,6 +54,24 @@ impl Editor {
             json!({"verify_changes": false}).to_string(),
         )
         .unwrap();
+        Self::spawn(home, workspace)
+    }
+
+    /// The editor closed and opened again: a new `taurus acp` on the same
+    /// config and the same folder, with nothing carried over in memory.
+    async fn restart(self) -> Self {
+        let Editor {
+            mut _child,
+            stdin,
+            _dirs: (home, workspace),
+            ..
+        } = self;
+        drop(stdin);
+        let _ = tokio::time::timeout(Duration::from_secs(15), _child.wait()).await;
+        Self::spawn(home, workspace)
+    }
+
+    fn spawn(home: tempfile::TempDir, workspace: tempfile::TempDir) -> Self {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_taurus"))
             .arg("acp")
             // Somewhere that isn't the workspace, as an editor's is: a path
@@ -129,14 +147,7 @@ impl Editor {
     }
 
     async fn open(&mut self) -> String {
-        let init = self
-            .call(
-                0,
-                "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {}}),
-            )
-            .await;
-        assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+        self.initialize().await;
         let cwd = self.workspace.display().to_string();
         let created = self
             .call(1, "session/new", json!({"cwd": cwd, "mcpServers": []}))
@@ -145,6 +156,18 @@ impl Editor {
             .as_str()
             .unwrap_or_else(|| panic!("{created}"))
             .to_string()
+    }
+
+    async fn initialize(&mut self) -> Value {
+        let init = self
+            .call(
+                0,
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            )
+            .await;
+        assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+        init
     }
 
     fn said(&self) -> String {
@@ -561,4 +584,150 @@ async fn the_plan_reaches_the_editor_and_a_finished_one_is_cleared_next_turn() {
         .find(|u| u["sessionUpdate"] == "plan")
         .expect("the finished plan is cleared");
     assert_eq!(first_plan["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn a_conversation_reopened_in_a_new_process_replays_and_goes_on() {
+    let server = MockServer::start().await;
+    let plan = json!({"steps": [
+        {"text": "Read the note", "state": "done"},
+        {"text": "Answer it", "state": "todo"},
+    ]})
+    .to_string();
+    let calls = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": 0, "id": "call_1", "type": "function",
+         "function": {"name": "read_file", "arguments": "{\"path\":\"note.txt\"}"}},
+        {"index": 1, "id": "call_2", "type": "function",
+         "function": {"name": "update_plan", "arguments": plan}},
+    ]}}]});
+    let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(&[calls, stop]))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(says("It says hello."))
+        .mount(&server)
+        .await;
+    let mut editor = Editor::start(&server).await;
+    std::fs::write(editor.workspace.join("note.txt"), "hello from the note").unwrap();
+    let session = editor.open().await;
+    let done = editor
+        .call(
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "read the note"}]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+
+    // The editor closes and opens again, and asks for the conversation back.
+    let mut editor = editor.restart().await;
+    let init = editor.initialize().await;
+    assert_eq!(
+        init["result"]["agentCapabilities"]["loadSession"], true,
+        "{init}"
+    );
+    let cwd = editor.workspace.display().to_string();
+    let loaded = editor
+        .call(
+            1,
+            "session/load",
+            json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(
+        loaded["result"]["modes"]["currentModeId"], "default",
+        "{loaded}"
+    );
+
+    // Every update arrived before the answer, in the order it happened.
+    let kinds: Vec<&str> = editor
+        .updates
+        .iter()
+        .map(|u| u["sessionUpdate"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message_chunk",
+            "tool_call",
+            "tool_call",
+            "tool_call_update",
+            "tool_call_update",
+            "agent_message_chunk",
+            // The harness asking about the unfinished plan, and the answer.
+            // It's in the conversation as a user message, so it's replayed as
+            // one, as the app draws it.
+            "user_message_chunk",
+            "agent_message_chunk",
+            "plan",
+        ],
+        "{:?}",
+        editor.updates
+    );
+    assert_eq!(editor.updates[0]["content"]["text"], "read the note");
+    assert_eq!(editor.updates[1]["toolCallId"], "call_1");
+    assert_eq!(editor.updates[1]["kind"], "read");
+    let read = &editor.updates[3];
+    assert_eq!(read["toolCallId"], "call_1");
+    assert_eq!(read["status"], "completed");
+    assert!(
+        read["content"][0]["content"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("hello from the note")),
+        "{read}"
+    );
+    assert!(
+        editor.said().starts_with("It says hello."),
+        "{}",
+        editor.said()
+    );
+    // The unfinished plan comes back as the host restored it.
+    assert_eq!(
+        editor.updates[8]["entries"],
+        json!([
+            {"content": "Read the note", "priority": "medium", "status": "completed"},
+            {"content": "Answer it", "priority": "medium", "status": "pending"},
+        ])
+    );
+
+    // And it goes on: the next turn is sent with what came before.
+    editor.updates.clear();
+    let done = editor
+        .call(
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "thanks"}]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let requests = server.received_requests().await.unwrap();
+    let last: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    assert_eq!(last["model"], "scripted");
+    let sent = last["messages"].to_string();
+    assert!(sent.contains("read the note"), "{sent}");
+    assert!(sent.contains("hello from the note"), "{sent}");
+    assert!(sent.contains("thanks"), "{sent}");
+}
+
+#[tokio::test]
+async fn loading_a_conversation_that_was_never_saved_is_an_error() {
+    let server = MockServer::start().await;
+    let mut editor = Editor::start(&server).await;
+    editor.initialize().await;
+    let cwd = editor.workspace.display().to_string();
+    let missing = editor
+        .call(
+            1,
+            "session/load",
+            json!({"sessionId": "nope", "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    assert!(editor.updates.is_empty());
 }

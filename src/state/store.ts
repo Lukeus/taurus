@@ -373,7 +373,8 @@ interface Store {
    *
    * A copy of what the backend holds, set only once the backend has taken it,
    * so the composer never says a conversation is planning when its next turn
-   * would be handed every tool. Neither side saves it.
+   * would be handed every tool. The backend writes it into the transcript,
+   * and `resume` reads it back from there.
    */
   planning: Record<string, boolean>;
   /**
@@ -1218,6 +1219,7 @@ export const useStore = create<Store>((set, get) => ({
         delegates = [],
         away,
         forked_from: _forkedFrom,
+        planning = false,
         ...session
       } = await api.resumeSession(sessionId);
       // A later click has overtaken this one. What it opened is closed unless
@@ -1263,6 +1265,9 @@ export const useStore = create<Store>((set, get) => ({
         agents: NO_AGENTS,
         delegates,
         error: null,
+        // The backend's word on it, which outlives the window: a conversation
+        // left waiting on a plan's approval reopens still waiting.
+        planning: { ...get().planning, [session.id]: planning },
       });
       // Its changed files, and not the list it was opened from.
       void get().refreshChanged();

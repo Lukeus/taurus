@@ -203,6 +203,17 @@ It's the same agent as the app and the CLI, on the same host:
 - **Every conversation is a Taurus conversation.** It has a transcript and an
   undo record, so `taurus sessions` lists it, `taurus rewind` undoes it, and
   the app can open it.
+- **The editor can reopen a conversation.** Taurus offers ACP's
+  `session/load`, so an editor that keeps a history of its agent threads can
+  bring one back after a restart. It's opened as `taurus repl --resume` opens
+  it: on the model it was on, with an unfinished plan picked up where it was,
+  and appended to its own transcript. Everything said and done in it is sent
+  to the editor first, your messages, the answers, the reasoning and each tool
+  call with its result, then the plan. A message Taurus itself added to the
+  conversation, such as asking the model about an unfinished plan, comes back
+  as one of yours, as it does in the app. The conversation then runs in the
+  folder the editor opened it in, even if it began somewhere else, which is
+  what ACP asks for and what `--resume` does from another folder.
 - **Slash commands work.** `/best-of`, a skill or an agent typed in the
   editor's box runs as it would anywhere else.
 - **Plan mode is the editor's mode picker.** Each session offers two modes,
@@ -498,6 +509,15 @@ asks the same question. Whatever the answer, the conversation goes back to
 doing afterwards, so your next message isn't planned too. A plan you stop, or
 one interrupted with Ctrl-C, is dropped rather than left for the model to
 pick up as unfinished work.
+
+**Planning is saved with the conversation.** Each switch goes into its
+transcript, so a conversation you leave, or one that's interrupted, while it
+waits for a plan's approval reopens still planning, in the app and with
+`taurus repl --resume` or `taurus run --resume`. From a terminal, the resumed conversation goes through
+the same question as `--plan`: your next message is planned, and you're
+asked before anything changes. The `--resume` line printed after a plan with
+nobody to ask is meant to carry the plan out, so printing it ends planning
+first. A conversation saved by an earlier version reopens doing.
 
 **While planning, nothing that changes anything is offered.** The tools that
 write, run commands, or apply a delegate's work aren't refused, they're absent
@@ -2224,6 +2244,20 @@ These **aren't** Memory in the rail. Memories are written by the model,
 capped, and read into the next conversation's prompt before you say anything.
 Notes are written by you, any length, and reach the model only when you ask
 about one.
+
+### Finding a note
+
+The box at the top of the list narrows both notebooks as you type. A name
+that has your words in it stays from the first key. After a pause, the files
+are read too, and a note whose text has them joins the list with the line
+they were found on under its name. The text includes its diagrams: what's
+written in a `mermaid` block, and the words on a sketch the note embeds. A
+sketch is found by the words written on it. The list keeps its order, newest
+first, and Esc empties the box.
+
+The files are read from disk each time, so a note you're typing in is found
+by what it said when it last saved. The code index and transcript search
+don't look in notes.
 
 ### Writing
 

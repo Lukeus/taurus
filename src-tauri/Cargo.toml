@@ -42,6 +42,8 @@ taurus-tools.workspace = true
 taurus-voice.workspace = true
 taurus-speech.workspace = true
 taurus-webshot.workspace = true
+# The files open in the canvas. See `canvas_watch`.
+taurus-watch.workspace = true
 
 async-trait.workspace = true
 base64.workspace = true

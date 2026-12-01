@@ -77,6 +77,9 @@ pub enum ServerConfig {
         url: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
+        /// The OAuth client to sign in with, when the entry names one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<OAuthClient>,
         #[serde(default, skip_serializing_if = "is_false")]
         disabled: bool,
     },
@@ -88,6 +91,32 @@ pub enum ServerConfig {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// An entry's `oauth` block: the client a server wants signed in with.
+///
+/// Claude Code's spelling, because that's what a plugin's `.mcp.json` carries.
+/// Some servers only accept a client registered with them ahead of time, and
+/// refuse the one Taurus would register on the spot. Claude Code's
+/// `authServerMetadataUrl`, `scopes` and `xaa` aren't read, and the plugin
+/// loader says so; serde passes over them here, as it does any key it doesn't
+/// know.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthClient {
+    /// The client id the authorization server issued. With none, Taurus
+    /// registers its own, on `callbackPort` if one is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// The client's secret, for a confidential client. Claude Code keeps this
+    /// in its keychain rather than in the file, so a plugin never has one. In
+    /// `mcp.json` it takes `${VAR}` or `${secret:NAME}`, as a header does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// The loopback port the browser comes back to. Only for a client whose
+    /// registration names one port, since a fixed port can already be taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
 }
 
 /// The payload of [`ServerConfig::Toggle`].
@@ -117,17 +146,19 @@ impl ServerConfig {
         }
     }
 
-    /// Whether this entry uses the saved credential `name`, in its env or
-    /// headers, which are the only places one can go.
+    /// Whether this entry uses the saved credential `name`, in its env, its
+    /// headers or its OAuth client secret, which are the only places one can
+    /// go.
     pub fn uses_secret(&self, name: &str) -> bool {
-        let values = match self {
-            Self::Stdio { env, .. } => env.values(),
-            Self::Http { headers, .. } => headers.values(),
-            Self::Toggle(_) => return false,
-        };
-        values
-            .into_iter()
-            .any(|value| taurus_tools::env::references_secret(value, name))
+        let uses = |value: &String| taurus_tools::env::references_secret(value, name);
+        match self {
+            Self::Stdio { env, .. } => env.values().any(uses),
+            Self::Http { headers, oauth, .. } => {
+                let secret = oauth.as_ref().and_then(|o| o.client_secret.as_ref());
+                headers.values().chain(secret).any(uses)
+            }
+            Self::Toggle(_) => false,
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -164,6 +195,11 @@ impl ServerConfig {
             }
             Self::Toggle(_) => {
                 Err("this entry only sets `disabled`; it needs a `command` or a `url`".into())
+            }
+            Self::Http {
+                oauth: Some(oauth), ..
+            } if oauth.client_id.is_none() && oauth.client_secret.is_some() => {
+                Err("`oauth.clientSecret` needs the `clientId` it belongs to".into())
             }
             _ => Ok(()),
         }
@@ -240,6 +276,7 @@ const KNOWN_KEYS: &[&str] = &[
     "disabled",
     "type",
     "transport",
+    "oauth",
 ];
 
 /// Why one entry did not parse, in terms of the entry rather than of serde.
@@ -298,6 +335,27 @@ fn diagnose(value: &serde_json::Value) -> String {
             };
             if let Some((name, bad)) = map.iter().find(|(_, v)| !v.is_string()) {
                 return format!("`{key}.{name}` must be a string, not {}", type_name(bad));
+            }
+        }
+    }
+    if let Some(oauth) = has("oauth") {
+        let Some(oauth) = oauth.as_object() else {
+            return format!(
+                "`oauth` must be an object like {{\"clientId\": \"…\"}}, not {}",
+                type_name(oauth)
+            );
+        };
+        for key in ["clientId", "clientSecret"] {
+            if let Some(bad) = oauth.get(key).filter(|v| !v.is_null() && !v.is_string()) {
+                return format!("`oauth.{key}` must be a string, not {}", type_name(bad));
+            }
+        }
+        if let Some(port) = oauth.get("callbackPort").filter(|v| !v.is_null()) {
+            if port
+                .as_u64()
+                .is_none_or(|p| p == 0 || p > u64::from(u16::MAX))
+            {
+                return "`oauth.callbackPort` must be a port number, from 1 to 65535".into();
             }
         }
     }
@@ -737,6 +795,7 @@ mod tests {
             &ServerConfig::Http {
                 url: "https://example.com/mcp".into(),
                 headers: BTreeMap::new(),
+                oauth: None,
                 disabled: false,
             },
         )
@@ -825,6 +884,7 @@ mod tests {
         assert!(ServerConfig::Http {
             url: "example.com/mcp".into(),
             headers: BTreeMap::new(),
+            oauth: None,
             disabled: false,
         }
         .validate()
@@ -837,9 +897,98 @@ mod tests {
         assert!(ServerConfig::Http {
             url: "${EXAMPLE_MCP_URL}".into(),
             headers: BTreeMap::new(),
+            oauth: None,
             disabled: false,
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn a_plugins_oauth_block_is_read_in_claude_codes_spelling() {
+        // As a Claude Code plugin's `.mcp.json` writes it, keys Taurus doesn't
+        // read and all.
+        let config = parse(
+            r#"{"mcpServers": {"tracker": {
+                "type": "http",
+                "url": "https://mcp.tracker.example/mcp",
+                "oauth": {
+                    "clientId": "abc123",
+                    "callbackPort": 8080,
+                    "authServerMetadataUrl": "https://auth.tracker.example/.well-known/openid-configuration"
+                }
+            }}}"#,
+        )
+        .unwrap();
+        assert!(config.invalid.is_empty(), "{:?}", config.invalid);
+        let ServerConfig::Http { oauth, .. } = &config.servers["tracker"] else {
+            panic!("an HTTP server");
+        };
+        assert_eq!(
+            oauth.as_ref(),
+            Some(&OAuthClient {
+                client_id: Some("abc123".into()),
+                client_secret: None,
+                callback_port: Some(8080),
+            })
+        );
+    }
+
+    #[test]
+    fn an_entry_without_oauth_is_written_back_without_it() {
+        let server = ServerConfig::Http {
+            url: "https://example.com/mcp".into(),
+            headers: BTreeMap::new(),
+            oauth: None,
+            disabled: false,
+        };
+        let written = serde_json::to_value(&server).unwrap();
+        assert!(written.get("oauth").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_bad_oauth_block_says_what_is_wrong_with_it() {
+        let config = parse(
+            r#"{"mcpServers": {
+                "port": {"url": "https://a.example/mcp", "oauth": {"callbackPort": "8080"}},
+                "id": {"url": "https://b.example/mcp", "oauth": {"clientId": 7}},
+                "shape": {"url": "https://c.example/mcp", "oauth": "abc123"}
+            }}"#,
+        )
+        .unwrap();
+        assert!(config.invalid["port"].contains("callbackPort"));
+        assert!(config.invalid["id"].contains("oauth.clientId"));
+        assert!(config.invalid["shape"].contains("`oauth` must be an object"));
+    }
+
+    #[test]
+    fn a_client_secret_counts_as_using_the_credential_it_names() {
+        // So changing the credential restarts the server that signs in with it.
+        let server = ServerConfig::Http {
+            url: "https://example.com/mcp".into(),
+            headers: BTreeMap::new(),
+            oauth: Some(OAuthClient {
+                client_id: Some("abc123".into()),
+                client_secret: Some("${secret:tracker-oauth}".into()),
+                callback_port: None,
+            }),
+            disabled: false,
+        };
+        assert!(server.uses_secret("tracker-oauth"));
+        assert!(!server.uses_secret("other"));
+    }
+
+    #[test]
+    fn a_secret_without_its_client_id_is_refused() {
+        let server = ServerConfig::Http {
+            url: "https://example.com/mcp".into(),
+            headers: BTreeMap::new(),
+            oauth: Some(OAuthClient {
+                client_secret: Some("hunter2".into()),
+                ..OAuthClient::default()
+            }),
+            disabled: false,
+        };
+        assert!(server.validate().unwrap_err().contains("clientId"));
     }
 }

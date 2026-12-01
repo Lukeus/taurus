@@ -285,6 +285,133 @@ describe("the notes list", () => {
   });
 });
 
+describe("searching the notes", () => {
+  /*
+   * What `search_pages` would find in these files: the name, the prose, and a
+   * diagram, which is a mermaid block in "Login flow" and the words on the
+   * sketch "Boxes". Answered by looking, rather than canned per query, so the
+   * box can be typed into letter by letter the way somebody would.
+   */
+  const files: { name: string; kind: "note" | "sketch"; prose?: string; diagram?: string }[] = [
+    { name: "Auth redesign", kind: "note", prose: "Move the token store first." },
+    { name: "Login flow", kind: "note", prose: "Steps below.", diagram: "A[Password reset] --> B" },
+    { name: "Boxes", kind: "sketch", diagram: "Gateway" },
+    { name: "Groceries", kind: "note", prose: "Eggs and bread." },
+  ];
+  const search = ({ query }: { query: string }) =>
+    files.flatMap((f) => {
+      const hit = (found_in: "name" | "text" | "diagram", said: string) => {
+        const at = said.toLowerCase().indexOf(query);
+        if (at < 0) return [];
+        const excerpt = found_in === "name" ? "" : said;
+        const [from, to] = found_in === "name" ? [0, 0] : [at, at + query.length];
+        return [{ scope: "workspace", kind: f.kind, name: f.name, found_in, excerpt, from, to }];
+      };
+      const named = hit("name", f.name);
+      if (named.length) return named;
+      const prose = f.prose ? hit("text", f.prose) : [];
+      if (prose.length) return prose;
+      return f.diagram ? hit("diagram", f.diagram) : [];
+    });
+
+  const searchable = async () => {
+    vi.useFakeTimers();
+    answering({
+      list_pages: () => files.map((f) => ref(f.name, "workspace", f.kind)),
+      search_pages: search as never,
+    });
+    const mounted = await mount();
+    const box = mounted.host.querySelector<HTMLInputElement>(".notes-search")!;
+    const listed = () =>
+      [...mounted.host.querySelectorAll(".notes-group")[0].querySelectorAll(".notes-row b")].map(
+        (b) => b.textContent,
+      );
+    /** Types, and waits out the pause before the files are read. */
+    const enter = async (value: string) => {
+      await mounted.type(box, value);
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+      });
+    };
+    return { ...mounted, box, listed, enter };
+  };
+
+  it("narrows the list by name as soon as a key is pressed", async () => {
+    const { type, box, listed, host } = await searchable();
+    await type(box, "a");
+
+    // Before the files are read: names alone.
+    expect(listed()).toEqual(["Auth redesign"]);
+    expect(host.querySelector(".notes-row mark")?.textContent).toBe("A");
+    expect(invoke).not.toHaveBeenCalledWith("search_pages", expect.anything());
+  });
+
+  it("finds a note by what its prose says, and shows the line", async () => {
+    const { enter, listed, host } = await searchable();
+    await enter("token store");
+
+    expect(invoke).toHaveBeenCalledWith("search_pages", { query: "token store" });
+    expect(listed()).toEqual(["Auth redesign"]);
+    const line = host.querySelector(".notes-hit");
+    expect(line?.textContent).toBe("Move the token store first.");
+    expect(line?.querySelector("mark")?.textContent).toBe("token store");
+  });
+
+  it("finds a note by the text in its diagram, and a sketch by the words on it", async () => {
+    const { enter, listed, host } = await searchable();
+    await enter("password");
+    expect(listed()).toEqual(["Login flow"]);
+    expect(host.querySelector(".notes-hit")?.textContent).toBe(
+      "in a diagram · A[Password reset] --> B",
+    );
+
+    await enter("gateway");
+    expect(listed()).toEqual(["Boxes"]);
+    expect(host.querySelector(".notes-hit")?.textContent).toBe("on the sketch · Gateway");
+  });
+
+  it("says when nothing matches, and Escape brings the whole list back", async () => {
+    const { enter, press, box, listed, host } = await searchable();
+    await enter("zebra");
+
+    expect(listed()).toEqual([]);
+    expect(host.querySelector(".notes-group")?.textContent).toContain(
+      "Nothing here mentions “zebra”",
+    );
+
+    await press(box, "Escape");
+    expect(box.value).toBe("");
+    expect(listed()).toEqual(["Auth redesign", "Login flow", "Boxes", "Groceries"]);
+    expect(host.querySelector(".notes-hit")).toBeNull();
+  });
+
+  it("doesn't say nothing matches while the files are still being read", async () => {
+    const { type, box, host } = await searchable();
+    await type(box, "token");
+
+    // No name has it, but the prose might.
+    expect(host.textContent).not.toContain("Nothing here mentions");
+  });
+
+  it("keeps an earlier answer only for the rows whose line still matches", async () => {
+    const { enter, type, box, listed } = await searchable();
+    await enter("re");
+    expect(listed()).toEqual(["Auth redesign", "Login flow", "Groceries"]);
+
+    // Typed further before the next answer: "Login flow" was found on
+    // "Password reset", which still holds; "Groceries" on "bread", which doesn't.
+    await type(box, "res");
+    expect(listed()).toEqual(["Login flow"]);
+  });
+
+  it("isn't offered before there is anything to search", async () => {
+    answering({ list_pages: () => [] });
+    const { host } = await mount();
+
+    expect(host.querySelector(".notes-search")).toBeNull();
+  });
+});
+
 describe("a note that is open", () => {
   const openOne = async (text: string, scope: "workspace" | "global" = "workspace") => {
     answering({

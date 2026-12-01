@@ -4113,6 +4113,7 @@ mod tests {
                 &taurus_mcp::ServerConfig::Http {
                     url: "https://example.com/mcp".into(),
                     headers: BTreeMap::new(),
+                    oauth: None,
                     disabled: false,
                 },
             )
