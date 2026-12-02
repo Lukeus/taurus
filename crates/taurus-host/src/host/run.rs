@@ -60,6 +60,13 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    /// What a person types to continue an interrupted turn, in a frontend
+    /// with no button for it.
+    ///
+    /// Checked before skills and sub-agents, so one named `continue` can't be
+    /// reached by typing its name.
+    pub const CONTINUE: &'static str = "/continue";
+
     /// A plain message, with nothing attached.
     pub fn message(
         provider_id: impl Into<String>,
@@ -75,6 +82,24 @@ impl TurnRequest {
             continuing: false,
             approve_plan: false,
             unattended: None,
+        }
+    }
+
+    /// A line typed at a prompt: [`Self::CONTINUE`] continues the
+    /// conversation's interrupted turn, and anything else is a message.
+    ///
+    /// For a frontend whose only input is text. One with a button for
+    /// continuing builds [`Self::continuing`] instead.
+    pub fn typed(
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        line: impl Into<String>,
+    ) -> Self {
+        let line = line.into();
+        if line.trim() == Self::CONTINUE {
+            Self::continuing(provider_id, model, line)
+        } else {
+            Self::message(provider_id, model, line)
         }
     }
 

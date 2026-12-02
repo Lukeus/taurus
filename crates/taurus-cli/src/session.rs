@@ -224,7 +224,7 @@ fn interrupted_notice(interrupted: &taurus_core::Interrupted) -> String {
 }
 
 /// Continues an interrupted turn instead of sending a message.
-const CONTINUE_COMMAND: &str = "/continue";
+const CONTINUE_COMMAND: &str = TurnRequest::CONTINUE;
 
 /// Runs one task and exits.
 #[allow(clippy::too_many_arguments)]
@@ -668,11 +668,7 @@ async fn turn(
 
     // `task` stays what names the turn, being what was actually asked, even
     // when it is `/continue` or a `/command` the host expands.
-    let request = if task.trim() == CONTINUE_COMMAND {
-        TurnRequest::continuing(provider_id, model, task)
-    } else {
-        TurnRequest::message(provider_id, model, task)
-    };
+    let request = TurnRequest::typed(provider_id, model, task);
 
     let (tx, mut rx) = mpsc::channel::<UiEvent>(256);
     let mut renderer = Renderer::new(format, quiet, verbose);
