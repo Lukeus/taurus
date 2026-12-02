@@ -2263,7 +2263,7 @@ impl TurnRecorder for SharedLog {
 
 /// Keeps a conversation's delegates, under the conversation that spawned them.
 ///
-/// Built per turn by [`crate::Host::build_agent`], so the CLI and the desktop
+/// Built per turn by `Host::build_agent`, so the CLI and the desktop
 /// app cannot disagree about whether delegation is recorded — the same reason
 /// the rest of a turn's wiring is built there.
 ///

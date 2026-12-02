@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "Frontend-agnostic assembly of the Taurus harness: config, prompts, and the tool registry"
 
+[features]
+# Lets another crate's tests drive turns against a scripted provider. See
+# `Host::use_provider`. Never on in a build anybody runs.
+testing = []
+
 [dependencies]
 # A pasted server URL cut down to the host a saved credential is for.
 url = "2"

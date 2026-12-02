@@ -88,7 +88,7 @@ pub const ROSTER_BUDGET_CHARS: usize = 2_400;
 /// conversation, which a delegate does not have.
 ///
 /// Named as a set because `disabled_tools` has to know about them twice over —
-/// once to take one away in [`Host::build_agent`], and once so
+/// once to take one away in `Host::build_agent`, and once so
 /// [`Host::reload`], which is looking at a registry that does not contain them,
 /// does not report a working name as a typo.
 pub const PER_TURN_TOOLS: &[&str] = &[
@@ -121,10 +121,9 @@ pub trait PermissionPromptFactory: Send + Sync {
 
 /// Names the turn about to run, so what it changes can be undone.
 ///
-/// Passed to [`Host::build_agent`] rather than read out of the session inside
-/// it, because the desktop app builds its agent before it takes the session
-/// lock. Both frontends hold these two strings at that point either way.
-pub struct TurnRef<'a> {
+/// Passed to `Host::build_agent` by [`Host::run_turn`], which holds these
+/// as the turn starts.
+pub(crate) struct TurnRef<'a> {
     pub session_id: &'a str,
     /// What the user asked for. Labels the checkpoint in a listing.
     pub prompt: &'a str,
@@ -961,7 +960,7 @@ impl Host {
     ///
     /// Called from the two places a turn begins — [`Self::expand_command`],
     /// which resolves a leading `/name` before anything else happens, and
-    /// [`Self::build_agent`], which assembles everything else. Both, because a
+    /// `Self::build_agent`, which assembles everything else. Both, because a
     /// `/reviewer` typed at an agent written a moment ago is resolved before
     /// the agent is ever built, so refreshing only in the second would leave
     /// the new agent unreachable by the name it was given. Calling it twice
@@ -1560,8 +1559,12 @@ mod settings;
 
 pub use embeddings::BuiltinEmbeddingModel;
 pub use routes::Job as RouteJob;
+pub use run::{PreparedTurn, TurnEnd, TurnRequest};
+mod run;
 mod turn;
 mod workspace;
 
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;

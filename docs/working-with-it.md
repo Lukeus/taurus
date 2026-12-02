@@ -1106,7 +1106,8 @@ message you type picks it up instead. A typed message is a new request, and it
 carries the unknown outcomes with it just as Continue does.
 
 The CLI does the same: resuming an interrupted conversation says so, and
-`/continue` picks it up. A CLI turn is now written down as it runs, round by
+`/continue` picks it up. Typed in an editor over ACP, `/continue` does the
+same there. A CLI turn is now written down as it runs, round by
 round, instead of all at once when it ends.
 
 A turn that ran out of round trips is offered the same way, from the same
@@ -1149,7 +1150,8 @@ an explanation, not a conversation that just stops:
   [Picking up a turn Taurus stopped in](#picking-up-a-turn-taurus-stopped-in),
   so one request runs at most three times the ceiling, a click each time. The
   same strip shows on a conversation reopened later, because the transcript
-  records how the turn ended. In the CLI, `/continue` does the same.
+  records how the turn ended. In the CLI, and in an editor over ACP,
+`/continue` does the same.
 
   This is the *conversation's* limit. A sub-agent has its own, and a delegate
   with thirty rounds spends one of the parent's, not thirty. Each agent's

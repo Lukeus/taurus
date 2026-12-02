@@ -29,6 +29,12 @@ impl Editor {
     /// Started against a model with `overrides` on top of the usual config,
     /// such as one that can't read images.
     async fn start_with(server: &MockServer, overrides: Value) -> Self {
+        Self::start_configured(server, overrides, json!({})).await
+    }
+
+    /// Started with `settings` on top of the usual ones, such as a lower
+    /// ceiling on a turn's rounds.
+    async fn start_configured(server: &MockServer, overrides: Value, settings: Value) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let mut model = json!({ "id": "scripted", "native_tools": true, "context_length": 32000 });
@@ -49,11 +55,11 @@ impl Editor {
         // The once-per-turn "check your work" nudge would ask the scripted
         // model a second time after a write; these tests are about the
         // protocol, not that.
-        std::fs::write(
-            home.path().join("settings.json"),
-            json!({"verify_changes": false}).to_string(),
-        )
-        .unwrap();
+        let mut all = json!({"verify_changes": false});
+        for (key, value) in settings.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        std::fs::write(home.path().join("settings.json"), all.to_string()).unwrap();
         Self::spawn(home, workspace)
     }
 
@@ -428,6 +434,59 @@ async fn the_agent_exits_when_the_editor_goes_even_mid_question() {
 
 /// A PNG as far as anything checks: the signature, then bytes.
 const PNG: &str = "iVBORw0KGgphbmQgdGhlbiBzb21lIHBpeGVscw==";
+
+#[tokio::test]
+async fn a_turn_out_of_rounds_is_picked_up_with_continue() {
+    let server = MockServer::start().await;
+    let call = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+        "index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "read_file", "arguments": "{\"path\":\"notes.txt\"}"}
+    }]}}]});
+    let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse(&[call, stop]))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(says("It says to remember the milk."))
+        .mount(&server)
+        .await;
+    let mut editor =
+        Editor::start_configured(&server, json!({}), json!({"max_iterations": 1})).await;
+    let session = editor.open().await;
+    std::fs::write(editor.workspace.join("notes.txt"), "remember the milk").unwrap();
+
+    let first = editor
+        .call(
+            2,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "read my notes"}]}),
+        )
+        .await;
+    assert_eq!(
+        first["result"]["stopReason"], "max_turn_requests",
+        "{first}"
+    );
+
+    // Typed in the editor's own box, as it is in the CLI.
+    let second = editor
+        .call(
+            3,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "/continue"}]}),
+        )
+        .await;
+    assert_eq!(second["result"]["stopReason"], "end_turn", "{second}");
+    assert!(
+        editor.said().ends_with("It says to remember the milk."),
+        "{}",
+        editor.said()
+    );
+}
 
 #[tokio::test]
 async fn an_image_in_the_prompt_reaches_the_model() {

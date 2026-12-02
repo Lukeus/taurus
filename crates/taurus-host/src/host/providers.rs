@@ -37,6 +37,18 @@ impl Host {
         self.provider(id).await
     }
 
+    /// Puts `provider` under `id`, as though it had been configured and built.
+    ///
+    /// For tests that drive turns through [`Self::run_turn`] against a
+    /// scripted provider, here and in the frontends. Config is settled first:
+    /// a host's first turn reloads the provider list, and that would drop a
+    /// provider put in before it.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn use_provider(&self, id: &str, provider: Arc<dyn Provider>) {
+        self.refresh_for_turn().await;
+        self.built().providers.insert(id.to_string(), provider);
+    }
+
     /// The provider configured under `id`, built the first time it is used
     /// rather than now.
     ///

@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use taurus_core::{AgentError, Session, UiEvent};
 use taurus_host::Attachment;
-use taurus_host::{sessions, Host, PermissionPromptFactory, SessionLog, TurnRef};
+use taurus_host::{Host, PermissionPromptFactory, SessionLog, TurnEnd, TurnRequest};
 use taurus_provider::{ContentBlock, Message, Role, StopReason};
 use taurus_tools::{
     PermissionDecision, PermissionPrompt, PermissionRequest, Step, StepState, TranscriptView,
@@ -595,17 +595,20 @@ fn display_uri(uri: &str) -> String {
 }
 
 /// ACP's stop reason for how a turn ended, or the error to answer with.
-fn stop_reason(
-    outcome: &Result<taurus_core::TurnOutcome, AgentError>,
-) -> Result<&'static str, String> {
-    match outcome {
-        Ok(done) => Ok(match done.stop_reason {
+fn stop_reason(end: &TurnEnd) -> Result<&'static str, String> {
+    match end {
+        TurnEnd::Finished(done) => Ok(match done.stop_reason {
             StopReason::MaxTokens => "max_tokens",
             StopReason::Canceled => "cancelled",
             _ => "end_turn",
         }),
-        Err(AgentError::IterationLimit(_)) => Ok("max_turn_requests"),
-        Err(e) => Err(e.to_string()),
+        TurnEnd::Failed(AgentError::IterationLimit(_)) => Ok("max_turn_requests"),
+        TurnEnd::Failed(e) => Err(e.to_string()),
+        // What's left after `prepare_turn`: a conversation whose files
+        // another branch has. An error, as it was before there was a host
+        // function to say so.
+        TurnEnd::Refused(why) => Err(why.clone()),
+        TurnEnd::Panicked(why) => Err(format!("the turn stopped on an internal error: {why}")),
     }
 }
 
@@ -1023,45 +1026,24 @@ impl Server {
         let host = &self.host;
         host.remember_session(&conversation.provider, &conversation.model)
             .await;
-        host.ensure_on_disk(&session.id).await?;
-        // A `/name` runs that skill or agent, as it does everywhere else.
-        let prompt = match host.expand_command(task).await {
-            Some(Ok(invocation)) => invocation.prompt,
-            Some(Err(e)) => {
+
+        // `/continue` picks up an interrupted turn, as it does in the CLI.
+        let mut request = TurnRequest::typed(&conversation.provider, &conversation.model, task);
+        request.images = images.to_vec();
+        // A `/command` nobody has, or a picture this model can't read, is
+        // said in the conversation, where the person is looking, and the turn
+        // ends there with nothing asked of the model.
+        let prepared = match host.prepare_turn(request).await {
+            Ok(prepared) => prepared,
+            Err(why) => {
                 self.out.update(
                     id,
                     json!({
                         "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": e.to_string() }
+                        "content": { "type": "text", "text": why }
                     }),
                 );
                 return Ok("end_turn");
-            }
-            None => task.to_string(),
-        };
-        let provider = host.provider(&conversation.provider).await?;
-        // Checked against this model before anything starts, as the app
-        // does: a picture the model can't read is a sentence to the person
-        // now, rather than a wire error naming a field a round trip later.
-        let pictures = if images.is_empty() {
-            Vec::new()
-        } else {
-            let capabilities = provider
-                .capabilities(&conversation.model)
-                .await
-                .map_err(|e| e.to_string())?;
-            match taurus_host::attach::to_blocks(images, &capabilities) {
-                Ok(blocks) => blocks,
-                Err(why) => {
-                    self.out.update(
-                        id,
-                        json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": why }
-                        }),
-                    );
-                    return Ok("end_turn");
-                }
             }
         };
         if conversation
@@ -1070,18 +1052,6 @@ impl Server {
         {
             self.out.update(id, plan_update(&[]));
         }
-        let agent = host
-            .build_agent(
-                provider,
-                &conversation.model,
-                cancel,
-                TurnRef {
-                    session_id: &session.id,
-                    prompt: task,
-                    unattended: None,
-                },
-            )
-            .await;
 
         let (tx, mut rx) = mpsc::channel::<UiEvent>(256);
         let out = self.out.clone();
@@ -1100,18 +1070,9 @@ impl Server {
             log,
             SessionLog::disabled(),
         )));
-        let agent = agent.with_recorder(Arc::new(sessions::SharedLog(shared.clone())));
-        // Pictures first, then the words, as the app sends them: a model
-        // answers "what's wrong here?" better having seen the thing.
-        let message = if pictures.is_empty() {
-            Message::user(prompt)
-        } else {
-            let mut content = pictures;
-            content.push(ContentBlock::text(prompt));
-            Message::new(Role::User, content)
-        };
-        let outcome = agent.run_turn(session, message, tx).await;
-        drop(agent);
+        let end = host
+            .run_prepared(prepared, session, shared.clone(), None, cancel, tx)
+            .await;
         if let Ok(Some(plan)) = forwarder.await {
             conversation
                 .finished_plan_shown
@@ -1120,7 +1081,7 @@ impl Server {
         *log = Arc::try_unwrap(shared)
             .map_err(|_| "the transcript was still in use after the turn".to_string())?
             .into_inner();
-        stop_reason(&outcome)
+        stop_reason(&end)
     }
 }
 
@@ -1409,7 +1370,7 @@ mod tests {
     #[test]
     fn how_a_turn_ended_is_an_acp_stop_reason() {
         let done = |stop_reason| {
-            Ok(taurus_core::TurnOutcome {
+            TurnEnd::Finished(taurus_core::TurnOutcome {
                 stop_reason,
                 usage: Default::default(),
                 iterations: 1,
@@ -1419,8 +1380,12 @@ mod tests {
         assert_eq!(stop_reason(&done(StopReason::Canceled)), Ok("cancelled"));
         assert_eq!(stop_reason(&done(StopReason::MaxTokens)), Ok("max_tokens"));
         assert_eq!(
-            stop_reason(&Err(AgentError::IterationLimit(25))),
+            stop_reason(&TurnEnd::Failed(AgentError::IterationLimit(25))),
             Ok("max_turn_requests")
+        );
+        assert_eq!(
+            stop_reason(&TurnEnd::Panicked("boom".into())),
+            Err("the turn stopped on an internal error: boom".into())
         );
     }
 }
