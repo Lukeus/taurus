@@ -48,7 +48,7 @@ pub use document::{Document, Saved, WorkspaceFiles};
 pub use fork::{Comparison, Forked, Side, Switched};
 pub use git::{Commit, Repo, RepoStatus};
 pub use host::{
-    BuiltinEmbeddingModel, Host, PermissionPromptFactory, PreparedTurn, RouteJob, TurnEnd, TurnRef,
+    BuiltinEmbeddingModel, Host, PermissionPromptFactory, PreparedTurn, RouteJob, TurnEnd,
     TurnRequest, MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS_LIMIT,
 };
 pub use instructions::{Instructions, InstructionsOrigin, InstructionsSource, InstructionsTier};

@@ -377,7 +377,7 @@ pub async fn review(
 /// Runs a prepared review, and returns what it found.
 ///
 /// `provider` and `model` are the caller's, matching
-/// [`crate::Host::build_agent`]: the host does not decide what a session is on,
+/// `Host::build_agent`: the host does not decide what a session is on,
 /// and a review that quietly ran somewhere else would be a bill nobody
 /// authorised.
 #[allow(clippy::too_many_arguments)]

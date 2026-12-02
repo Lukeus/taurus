@@ -19,7 +19,11 @@ impl Host {
     /// turn's checkpoint come together, so the CLI and the desktop app cannot
     /// disagree about how an agent is configured — or about whether a turn is
     /// rewindable.
-    pub async fn build_agent(
+    ///
+    /// Private to this crate: a frontend runs a turn with [`Self::run_turn`],
+    /// which calls this. Before that existed, each frontend drove the turn
+    /// around this call itself, and the copies drifted.
+    pub(crate) async fn build_agent(
         &self,
         provider: Arc<dyn Provider>,
         model: &str,
@@ -416,7 +420,7 @@ impl Host {
 
     /// Reads one turn back to an agent that did not write it.
     ///
-    /// Assembled here for the reason [`Self::build_agent`] is: this is the
+    /// Assembled here for the reason `Self::build_agent` is: this is the
     /// second place a provider, a registry and a tool context come together,
     /// and the two of them agreeing about what an agent may do is the whole
     /// value of there being one host. What differs is everything a review does

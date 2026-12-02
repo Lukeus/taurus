@@ -54,8 +54,10 @@ pub struct TurnRequest {
     /// conversation planning, rather than handing the next message every tool
     /// with nothing approved.
     pub approve_plan: bool,
-    /// The conversation's "nobody is here" switch, where it has one. See
-    /// [`TurnRef::unattended`].
+    /// The conversation's "nobody is here" switch, where it has one. Held by
+    /// the frontend because it belongs to the conversation, and is often set
+    /// while the turn is already running. `None` for a frontend that answers
+    /// its own prompts.
     pub unattended: Option<Arc<AtomicBool>>,
 }
 
