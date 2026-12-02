@@ -345,3 +345,36 @@ async fn a_panic_inside_the_turn_is_caught() {
     // And nothing inside the turn kept hold of the log.
     assert_eq!(Arc::strong_count(&world.log), 1);
 }
+
+#[tokio::test]
+async fn a_turn_checked_ahead_runs_in_the_conversation_it_was_checked_for() {
+    // The app's order: prepare, take the conversation, check, mark it
+    // running, run.
+    let provider = FakeProvider::new(vec![ScriptedTurn::text("Hello there.")]);
+    let world = World::new(provider).await;
+    let mut session = world.session.clone();
+    let mut turn = world.host.prepare_turn(ask("hi")).await.unwrap();
+    world
+        .host
+        .check_on_disk(&mut turn, &session.id)
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::channel(256);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let end = world
+        .host
+        .run_prepared(
+            turn,
+            &mut session,
+            world.log.clone(),
+            None,
+            CancellationToken::new(),
+            tx,
+        )
+        .await;
+    drain.await.unwrap();
+
+    assert!(matches!(end, TurnEnd::Finished(_)), "{end:?}");
+    assert_eq!(session.messages.len(), 2);
+}

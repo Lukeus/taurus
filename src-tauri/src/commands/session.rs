@@ -532,66 +532,41 @@ pub async fn send_message(
     // running waits for it rather than dropping the entry under it.
     let mut starting =
         Starting::new(state.inner().clone(), session_id.clone(), entry.clone()).await?;
-    let continuing = continue_interrupted.unwrap_or(false);
 
     check_workspace(&entry.workspace, &state.host.workspace().await)?;
 
     // Read once, here, so a turn is sent to the backend this conversation was
     // on when it began even if somebody moves it while the answer streams.
     let provider_id = entry.provider_id.lock().await.clone();
-    let provider = state.host.provider_for_turn(&provider_id).await?;
-
-    // `/name args` becomes the skill's procedure — or the instruction to
-    // delegate to that sub-agent — before the model sees it. The user's own
-    // line stays what the transcript shows and what names the turn: an
-    // expansion is how the request is carried out, not what was asked.
-    let expanded = if continuing {
-        None
-    } else {
-        state.host.expand_command(&text).await
-    };
-    let prompt = match expanded {
-        Some(Ok(invocation)) => {
-            info!(
-                session = %session_id,
-                command = %invocation.name,
-                kind = ?invocation.kind,
-                "ran a command",
-            );
-            invocation.prompt
-        }
-        // Returned rather than sent. A mistyped command is a message to the
-        // user, and passing it to the model would answer a question about a
-        // skill instead of running one.
-        Some(Err(e)) => return Err(e.to_string()),
-        None => text.clone(),
-    };
-    // After the command expansion rather than before it: a `/skill` invocation
-    // is still being sent from a pane, and the procedure it expands to wants
-    // the same subject the user had on screen.
-    let prompt = taurus_host::onscreen::with_context(&prompt, on_screen.as_ref());
-
-    // Checked before anything is started, and against this model rather than
-    // this provider: on Ollama one model on a server reads images and the next
-    // one does not. Refusing here costs the user a retry with the same text;
-    // letting it through costs a round trip and comes back as a wire error
-    // naming a field in the request body.
-    //
     // Out of the session itself rather than off the entry, which mirrors it:
     // what this message is checked against has to be what it will be sent to.
     // The lock is taken and let go, so a turn already running is waited out
     // here as well as at the queue point below — this one only reads.
     let model = entry.session.lock().await.model.clone();
-    let images = images.unwrap_or_default();
-    let blocks = if images.is_empty() {
-        Vec::new()
-    } else {
-        let capabilities = provider
-            .capabilities(&model)
-            .await
-            .map_err(|e| e.to_string())?;
-        taurus_host::attach::to_blocks(&images, &capabilities)?
-    };
+
+    // Everything that can refuse a message without the conversation: the
+    // provider, a mistyped `/command`, an image this model can't read. Before
+    // the queue point, so a refusal comes back now rather than after the turn
+    // already running. Returned rather than sent: a refusal is a message to
+    // the person, not something the model answers.
+    let mut prepared = state
+        .host
+        .prepare_turn(taurus_host::TurnRequest {
+            provider_id,
+            model,
+            text: text.clone(),
+            images: images.unwrap_or_default(),
+            on_screen,
+            continuing: continue_interrupted.unwrap_or(false),
+            // Approved as the turn is built and not before, inside the host:
+            // a send that never starts a turn leaves the conversation planning.
+            approve_plan: approve_plan.unwrap_or(false),
+            // The conversation's own switch, not a copy of it: turning it on
+            // is something somebody does on their way out, while the turn it
+            // applies to is already running.
+            unattended: Some(entry.unattended.clone()),
+        })
+        .await?;
 
     // The queue point. A message sent while a turn is running waits here for
     // that turn to end, rather than building an agent underneath it — and
@@ -606,7 +581,7 @@ pub async fn send_message(
 
     // Refused before the conversation reads as running: a fork whose files
     // are set aside would have its model reading another branch's.
-    state.host.ensure_on_disk(&session_id).await?;
+    state.host.check_on_disk(&mut prepared, &session_id).await?;
 
     // The turn's stream belongs to the conversation rather than to this call,
     // and this call's channel is its first view — see `crate::live`.
@@ -629,44 +604,16 @@ pub async fn send_message(
     let cancel = CancellationToken::new();
     *entry.cancel.lock().await = cancel.clone();
 
-    if approve_plan.unwrap_or(false) {
-        let mut log = entry.log.lock().await;
-        state
-            .host
-            .set_planning(&session_id, false, Some(&mut *log))
-            .await;
-        info!(session = %session_id, "plan approved");
-    }
-
-    let agent = state
-        .host
-        .build_agent(
-            provider,
-            &model,
-            cancel,
-            TurnRef {
-                session_id: &session_id,
-                prompt: &text,
-                // The conversation's own switch, not a copy of it: turning it
-                // on is something somebody does on their way out, while the
-                // turn it applies to is already running.
-                unattended: Some(entry.unattended.clone()),
-            },
-        )
-        .await
-        // Persistence moves into the loop, which records once per tool round
-        // trip and once when the turn ends however it ends. Two things follow.
-        // The question reaches disk before the model is asked it, so a turn
-        // killed half way leaves what was asked rather than nothing. And the
-        // conversation becomes listable while it is being answered — with its
-        // title — where before it appeared in the rail only once the turn was
-        // over, which for a long turn is minutes of the app disagreeing with
-        // itself about which conversations exist.
-        .with_recorder(Arc::new(crate::bridge::UiSessionLog::new(
-            state.app.clone(),
-            entry.log.clone(),
-            session_id.clone(),
-        )));
+    // The loop records once per tool round trip and once when the turn ends
+    // however it ends, through this recorder, which also tells the window.
+    // The question reaches disk before the model is asked it, so a turn killed
+    // half way leaves what was asked rather than nothing. And the conversation
+    // becomes listable while it is being answered, with its title.
+    let recorder = Arc::new(crate::bridge::UiSessionLog::new(
+        state.app.clone(),
+        entry.log.clone(),
+        session_id.clone(),
+    ));
 
     // The loop still reports on an `mpsc` and still waits when nobody is
     // draining it, which is the backpressure it has always had. What changed is
@@ -682,46 +629,30 @@ pub async fn send_message(
         }
     });
 
-    // Images first, then the text. A model answers "what is wrong with this?"
-    // better having already seen the thing, and every adapter here preserves
-    // block order.
-    let message = if blocks.is_empty() {
-        Message::user(prompt)
-    } else {
-        let mut content = blocks;
-        content.push(taurus_provider::ContentBlock::text(prompt));
-        Message::new(taurus_provider::Role::User, content)
-    };
-
-    // The transcript is written from inside this call, by the recorder attached
-    // above — once per round and once at the end, whatever the outcome. An
-    // interrupted turn still produced the messages that led there, and they are
-    // already on disk in the order they happened.
-    //
-    // A panic inside the turn is caught here rather than left to end this
-    // call. Uncaught, it skipped everything below: the conversation read as
+    // A panic inside the turn is caught by the host and comes back as an
+    // outcome. Uncaught, it skipped everything below: the conversation read as
     // running for the life of the process, so a workspace switch was refused
     // until restart, and the window's send never answered.
-    let turn = async {
-        if continuing {
-            agent.continue_turn(&mut session, tx).await
-        } else {
-            agent.run_turn(&mut session, message, tx).await
+    let end = state
+        .host
+        .run_prepared(
+            prepared,
+            &mut session,
+            entry.log.clone(),
+            Some(recorder),
+            cancel,
+            tx,
+        )
+        .await;
+    let outcome: Result<taurus_core::TurnOutcome, String> = match end {
+        taurus_host::TurnEnd::Finished(outcome) => Ok(outcome),
+        taurus_host::TurnEnd::Failed(e) => Err(e.to_string()),
+        taurus_host::TurnEnd::Panicked(why) => {
+            Err(format!("The turn stopped on an internal error: {why}"))
         }
+        // Checked above, so nothing should reach here; said if it does.
+        taurus_host::TurnEnd::Refused(why) => Err(why),
     };
-    let outcome: Result<_, String> =
-        match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(turn)).await {
-            Ok(outcome) => outcome.map_err(|e| e.to_string()),
-            Err(panic) => {
-                let why = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "no message".into());
-                error!(session = %session_id, panic = %why, "turn panicked");
-                Err(format!("The turn stopped on an internal error: {why}"))
-            }
-        };
     drop(session);
     // Ends on its own once the loop's sender goes with the turn, so awaiting it
     // is what makes sure the last events reached every view before the

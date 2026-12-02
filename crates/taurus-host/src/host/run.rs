@@ -125,6 +125,9 @@ pub struct PreparedTurn {
     message: Option<Message>,
     approve_plan: bool,
     unattended: Option<Arc<AtomicBool>>,
+    /// The conversation [`Host::check_on_disk`] already checked, so the run
+    /// doesn't read its checkpoint log a second time.
+    on_disk: Option<String>,
 }
 
 impl PreparedTurn {
@@ -227,7 +230,25 @@ impl Host {
             message,
             approve_plan,
             unattended,
+            on_disk: None,
         })
+    }
+
+    /// Refuses a turn in a conversation whose files another branch has, ahead
+    /// of [`Self::run_prepared`], which then doesn't check again.
+    ///
+    /// For a frontend that has something to do between taking the
+    /// conversation and starting the turn. The app marks the conversation
+    /// running there, and a refusal after that would show a turn that never
+    /// started, then notify that it had ended.
+    pub async fn check_on_disk(
+        &self,
+        turn: &mut PreparedTurn,
+        session_id: &str,
+    ) -> Result<(), String> {
+        self.ensure_on_disk(session_id).await?;
+        turn.on_disk = Some(session_id.to_string());
+        Ok(())
     }
 
     /// Runs a prepared turn in `session`.
@@ -256,13 +277,17 @@ impl Host {
             message,
             approve_plan,
             unattended,
+            on_disk,
         } = turn;
         let session_id = session.id.clone();
 
         // A fork whose files are set aside would have its model reading
-        // another branch's.
-        if let Err(why) = self.ensure_on_disk(&session_id).await {
-            return TurnEnd::Refused(why);
+        // another branch's. Checked here unless it was for this conversation
+        // already, by `check_on_disk`.
+        if on_disk.as_deref() != Some(session_id.as_str()) {
+            if let Err(why) = self.ensure_on_disk(&session_id).await {
+                return TurnEnd::Refused(why);
+            }
         }
 
         if approve_plan {

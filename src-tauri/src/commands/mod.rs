@@ -44,8 +44,7 @@ use taurus_host::{
     sessions, Attachment, BackendKind, Checkpoint, Commit, CustomTheme, Document, Host, KeyStatus,
     McpServerDraft, McpServerRef, McpServerView, ModelRoutes, Note, Page, PageHit, PageKind,
     PageRef, PageSaved, PlanEditMark, Problem, ProviderConfig, Repo, RepoStatus, Rewind, RouteJob,
-    Saved, SessionLog, SessionMeta, Settings, Switch, Theme, ThemeFile, TurnChange, TurnRef,
-    WorkspaceFiles,
+    Saved, SessionLog, SessionMeta, Settings, Switch, Theme, ThemeFile, TurnChange, WorkspaceFiles,
 };
 
 use crate::live::Live;
