@@ -217,7 +217,7 @@ impl Host {
 
     /// What the model is told it can call, as it goes over the wire.
     ///
-    /// The same list [`Host::build_agent`] would hand a turn, minus the spawn
+    /// The same list `Host::build_agent` would hand a turn, minus the spawn
     /// tool that is added per turn. Exposed so the cost of advertising it can be
     /// reported: this is the part of every request that is fixed overhead, paid
     /// again on each iteration whether or not a tool is called.

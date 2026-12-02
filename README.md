@@ -163,9 +163,10 @@ to actually run an agent on. See
 [the context window](docs/working-with-it.md#the-context-window).
 
 **One core, three frontends, one state directory.** The desktop app, the
-`taurus` CLI and `taurus acp` inside your editor are the same agent. `Host::build_agent` is the only place a
-session gets assembled. A frontend holds no agent logic, just the way it asks
-you for permission. That means:
+`taurus` CLI and `taurus acp` inside your editor are the same agent.
+`Host::run_turn` is the only place a turn gets assembled and run. A frontend
+holds no agent logic, just the way it asks you for permission and shows what
+happens. That means:
 
 - A tool you approve in the app is approved for your scripted runs and in
   your editor.
@@ -430,10 +431,13 @@ src/                        React UI
 
 One rule holds the design together: **a frontend contains no agent logic.**
 Everything a session *is* (config files, system prompt, tool registry, skill
-library) lives in `taurus-host`, and `Host::build_agent` is the only place
-they come together. The desktop app and the CLI differ only in how they talk to
-you: how they ask for permission, and where a skill proposal goes. Both of
-those are traits.
+library) lives in `taurus-host`, and so does running a turn: `Host::run_turn`
+expands a `/command`, checks images against the model, approves a plan,
+builds the agent, records the transcript and catches a panic, for every
+frontend. The desktop app, the CLI and the editor integration differ only in
+how they talk to you: how they ask for permission, where a skill proposal
+goes, and what reads a turn's events. The first two are traits; the third is
+the channel `run_turn` is handed.
 
 That's also why the agent loop can be tested against a scripted provider, and
 why the [live checks](docs/development.md#live-checks) run without a GUI.
