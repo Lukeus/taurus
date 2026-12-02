@@ -45,10 +45,7 @@ impl World {
         }
         let (host, home) = host(&workspace);
         host.reload().await;
-        // Settled first, so the turn's own refresh finds nothing changed and
-        // keeps the provider put in below.
-        host.refresh_for_turn().await;
-        host.built().providers.insert("fake".into(), provider);
+        host.use_provider("fake", provider).await;
 
         let mut session = Session::new("fake");
         session.id = SESSION.into();

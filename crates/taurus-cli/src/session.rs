@@ -8,8 +8,7 @@ use taurus_agents::proposal::{
     save as save_agent, validate_proposal as validate_agent, AgentProposal,
 };
 use taurus_core::{Session, UiEvent};
-use taurus_host::{sessions, PermissionPromptFactory, SessionLog, TurnRef};
-use taurus_provider::Message;
+use taurus_host::{sessions, PermissionPromptFactory, SessionLog, TurnEnd, TurnRequest};
 use taurus_skills::proposal::{save, validate_proposal, SkillProposal};
 use taurus_tools::PermissionPrompt;
 use tokio::sync::mpsc;
@@ -240,7 +239,6 @@ pub async fn run_once(
     plan: bool,
 ) -> Result<ExitCode, String> {
     let (mut session, mut log, provider_id, model) = open_session(runtime, resume, args).await?;
-    let provider = runtime.host.provider(&provider_id).await?;
 
     // Asked only with somebody at a terminal to answer; see [`planned`].
     let asking = runtime.interactive && format == Format::Human;
@@ -252,7 +250,6 @@ pub async fn run_once(
         planned(
             runtime,
             &provider_id,
-            provider,
             &model,
             &mut session,
             &mut log,
@@ -269,7 +266,6 @@ pub async fn run_once(
         turn(
             runtime,
             &provider_id,
-            provider,
             &model,
             &mut session,
             &mut log,
@@ -314,7 +310,6 @@ pub async fn run_once(
 async fn planned(
     runtime: &Runtime,
     provider_id: &str,
-    provider: Arc<dyn taurus_provider::Provider>,
     model: &str,
     session: &mut Session,
     log: &mut SessionLog,
@@ -335,7 +330,6 @@ async fn planned(
         turn(
             runtime,
             provider_id,
-            provider.clone(),
             model,
             session,
             log,
@@ -373,7 +367,6 @@ async fn planned(
             ok = turn(
                 runtime,
                 provider_id,
-                provider.clone(),
                 model,
                 session,
                 log,
@@ -432,7 +425,6 @@ async fn planned(
         ok = turn(
             runtime,
             provider_id,
-            provider.clone(),
             model,
             session,
             log,
@@ -513,15 +505,7 @@ pub async fn repl(
     }
     eprintln!("  {PLAN_COMMAND} <request> to plan before doing. Ctrl-D to exit, Ctrl-C to interrupt a turn.\n");
 
-    let ended = converse(
-        runtime,
-        &provider_id,
-        provider,
-        &model,
-        &mut session,
-        &mut log,
-    )
-    .await;
+    let ended = converse(runtime, &provider_id, &model, &mut session, &mut log).await;
 
     // A command started with `background: true` is a child of this process and
     // nothing else. Leaving the shell would otherwise leave a dev server
@@ -535,7 +519,6 @@ pub async fn repl(
 async fn converse(
     runtime: &Runtime,
     provider_id: &str,
-    provider: Arc<dyn taurus_provider::Provider>,
     model: &str,
     session: &mut Session,
     log: &mut SessionLog,
@@ -575,17 +558,7 @@ async fn converse(
                 eprintln!("  {PLAN_COMMAND} needs something to plan: {PLAN_COMMAND} split the parser in two\n");
                 continue;
             }
-            plan_then_do(
-                runtime,
-                provider_id,
-                provider.clone(),
-                model,
-                session,
-                log,
-                request,
-                true,
-            )
-            .await?;
+            plan_then_do(runtime, provider_id, model, session, log, request, true).await?;
             handle_proposals(runtime).await;
             eprintln!();
             continue;
@@ -598,7 +571,6 @@ async fn converse(
         turn(
             runtime,
             provider_id,
-            provider.clone(),
             model,
             session,
             log,
@@ -643,7 +615,6 @@ fn plan_request(task: &str) -> Option<&str> {
 async fn plan_then_do(
     runtime: &Runtime,
     provider_id: &str,
-    provider: Arc<dyn taurus_provider::Provider>,
     model: &str,
     session: &mut Session,
     log: &mut SessionLog,
@@ -653,7 +624,6 @@ async fn plan_then_do(
     let ok = planned(
         runtime,
         provider_id,
-        provider,
         model,
         session,
         log,
@@ -677,11 +647,14 @@ async fn plan_then_do(
 }
 
 /// One turn, streamed to the terminal. Returns whether it completed cleanly.
+///
+/// What a turn does is [`taurus_host::Host::run_turn`]'s. What is left here is
+/// the terminal's part: the renderer reading the events, and what each way a
+/// turn ends looks like on stderr.
 #[allow(clippy::too_many_arguments)]
 async fn turn(
     runtime: &Runtime,
     provider_id: &str,
-    provider: Arc<dyn taurus_provider::Provider>,
     model: &str,
     session: &mut Session,
     log: &mut SessionLog,
@@ -692,43 +665,14 @@ async fn turn(
     cancel: CancellationToken,
 ) -> Result<bool, String> {
     runtime.host.remember_session(provider_id, model).await;
-    // Before anything is spent: a forked conversation whose files are set
-    // aside would have its model reading another branch's.
-    runtime.host.ensure_on_disk(&session.id).await?;
 
-    // A leading `/name` runs that skill, or hands the line to that sub-agent.
-    // Resolved before the turn starts so a mistyped command costs nothing: the
-    // user gets told, and no request is made. `task` stays what names the turn,
-    // being what was actually asked.
-    let continuing = task.trim() == CONTINUE_COMMAND;
-    let prompt = if continuing {
-        String::new()
+    // `task` stays what names the turn, being what was actually asked, even
+    // when it is `/continue` or a `/command` the host expands.
+    let request = if task.trim() == CONTINUE_COMMAND {
+        TurnRequest::continuing(provider_id, model, task)
     } else {
-        match runtime.host.expand_command(task).await {
-            Some(Ok(invocation)) => invocation.prompt,
-            // A failed turn rather than an error, which would end a REPL over
-            // a typo. `run` still exits non-zero.
-            Some(Err(e)) => {
-                eprintln!("taurus: {e}");
-                return Ok(false);
-            }
-            None => task.to_string(),
-        }
+        TurnRequest::message(provider_id, model, task)
     };
-
-    let agent = runtime
-        .host
-        .build_agent(
-            provider,
-            model,
-            cancel,
-            TurnRef {
-                session_id: &session.id,
-                prompt: task,
-                unattended: None,
-            },
-        )
-        .await;
 
     let (tx, mut rx) = mpsc::channel::<UiEvent>(256);
     let mut renderer = Renderer::new(format, quiet, verbose);
@@ -740,37 +684,44 @@ async fn turn(
         renderer
     });
 
-    // Lent to the loop for the turn, which records each round as it happens
-    // rather than all of it at the end: a CLI turn killed half way used to
-    // leave nothing of itself behind.
+    // Lent to the turn, which records each round as it happens rather than
+    // all of it at the end: a CLI turn killed half way used to leave nothing
+    // of itself behind.
     let shared = Arc::new(tokio::sync::Mutex::new(std::mem::replace(
         log,
         SessionLog::disabled(),
     )));
-    let agent = agent.with_recorder(Arc::new(sessions::SharedLog(shared.clone())));
-    let outcome = if continuing {
-        agent.continue_turn(session, tx).await
-    } else {
-        agent.run_turn(session, Message::user(prompt), tx).await
-    };
+    let end = runtime
+        .host
+        .run_turn(request, session, shared.clone(), None, cancel, tx)
+        .await;
     let mut renderer = printer.await.map_err(|e| e.to_string())?;
-    if let Err(e) = &outcome {
-        renderer.failed(&e.to_string());
-    }
-    drop(agent);
     *log = Arc::try_unwrap(shared)
         .map_err(|_| "the transcript was still in use after the turn".to_string())?
         .into_inner();
 
-    match outcome {
-        Ok(_) => Ok(true),
-        Err(e) => {
+    match end {
+        TurnEnd::Finished(_) => Ok(true),
+        // A failed turn rather than an error, which would end a REPL over a
+        // typo. `run` still exits non-zero.
+        TurnEnd::Refused(why) => {
+            eprintln!("taurus: {why}");
+            Ok(false)
+        }
+        TurnEnd::Failed(e) => {
+            renderer.failed(&e.to_string());
             eprintln!("taurus: {e}");
             // Only a turn out of rounds leaves one behind live; a stopped
             // process has nobody left to tell.
             if let Some(interrupted) = &session.interrupted {
                 eprintln!("  {}", interrupted_notice(interrupted));
             }
+            Ok(false)
+        }
+        TurnEnd::Panicked(why) => {
+            let why = format!("the turn stopped on an internal error: {why}");
+            renderer.failed(&why);
+            eprintln!("taurus: {why}");
             Ok(false)
         }
     }
@@ -1001,6 +952,7 @@ impl Drop for Interrupts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taurus_provider::Message;
 
     #[test]
     fn only_yes_carries_out_a_plan() {
@@ -1128,10 +1080,10 @@ mod tests {
 
         // Nobody asked, so the plan is written and goes unapproved, which is
         // the same place a REPL is left in by an answer of no.
+        runtime.host.use_provider("fake", provider).await;
         let ok = plan_then_do(
             &runtime,
             "fake",
-            provider,
             "scripted",
             &mut session,
             &mut log,
@@ -1172,10 +1124,10 @@ mod tests {
         let mut session = Session::new("scripted");
         let mut log = SessionLog::create(&session, workspace.path(), None);
 
+        runtime.host.use_provider("fake", writes_a_plan()).await;
         plan_then_do(
             &runtime,
             "fake",
-            writes_a_plan(),
             "scripted",
             &mut session,
             &mut log,
@@ -1217,10 +1169,10 @@ mod tests {
         let mut session = Session::new("scripted");
         let mut log = SessionLog::create(&session, workspace.path(), None);
 
+        runtime.host.use_provider("fake", writes_a_plan()).await;
         planned(
             &runtime,
             "fake",
-            writes_a_plan(),
             "scripted",
             &mut session,
             &mut log,
@@ -1243,10 +1195,13 @@ mod tests {
         let mut session = Session::new("scripted");
         let mut log = SessionLog::disabled();
 
+        runtime
+            .host
+            .use_provider("fake", FakeProvider::new(vec![]))
+            .await;
         let outcome = turn(
             &runtime,
             "fake",
-            FakeProvider::new(vec![]),
             "scripted",
             &mut session,
             &mut log,
@@ -1263,5 +1218,34 @@ mod tests {
             session.messages.is_empty(),
             "nothing was asked of the model"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_turn_fails_the_turn_and_not_the_repl() {
+        // A provider that isn't configured, like a fork whose files are set
+        // aside, is refused by the host before anything is sent. It used to
+        // come back as an error, which ended a REPL; it's a failed turn now,
+        // the way a mistyped command always was.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let runtime = runtime(workspace.path());
+        let mut session = Session::new("scripted");
+        let mut log = SessionLog::disabled();
+
+        let outcome = turn(
+            &runtime,
+            "missing",
+            "scripted",
+            &mut session,
+            &mut log,
+            "hello",
+            Format::Human,
+            true,
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(outcome, Ok(false));
+        assert!(session.messages.is_empty());
     }
 }
