@@ -48,8 +48,8 @@ pub use document::{Document, Saved, WorkspaceFiles};
 pub use fork::{Comparison, Forked, Side, Switched};
 pub use git::{Commit, Repo, RepoStatus};
 pub use host::{
-    BuiltinEmbeddingModel, Host, PermissionPromptFactory, RouteJob, TurnRef,
-    MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS_LIMIT,
+    BuiltinEmbeddingModel, Host, PermissionPromptFactory, PreparedTurn, RouteJob, TurnEnd, TurnRef,
+    TurnRequest, MAX_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS_LIMIT,
 };
 pub use instructions::{Instructions, InstructionsOrigin, InstructionsSource, InstructionsTier};
 pub use mcp_view::{McpServerDraft, McpServerRef, McpServerView, McpTransport, McpValue};

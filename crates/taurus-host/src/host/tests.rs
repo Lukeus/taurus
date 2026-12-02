@@ -98,7 +98,7 @@ impl AgentProposalSink for NoProposals {
 /// The guard comes back with it and must be held for the whole test:
 /// `set_workspace` and `remember_session` write config as a side effect,
 /// so dropping it early points those writes at the real `~/.taurus`.
-fn host(workspace: &Path) -> (Host, HomeGuard) {
+pub(super) fn host(workspace: &Path) -> (Host, HomeGuard) {
     let home = isolated_home();
     // Trusted here so the tests below are about what they say they are
     // about. Nearly every one of them writes project config and then
@@ -476,7 +476,7 @@ fn write_agent(workspace: &Path, name: &str, frontmatter: &str) {
     .unwrap();
 }
 
-fn write_settings(workspace: &Path, json: &str) {
+pub(super) fn write_settings(workspace: &Path, json: &str) {
     std::fs::create_dir_all(workspace.join(".taurus")).unwrap();
     std::fs::write(workspace.join(".taurus/settings.json"), json).unwrap();
 }

@@ -1560,8 +1560,12 @@ mod settings;
 
 pub use embeddings::BuiltinEmbeddingModel;
 pub use routes::Job as RouteJob;
+pub use run::{PreparedTurn, TurnEnd, TurnRequest};
+mod run;
 mod turn;
 mod workspace;
 
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;
