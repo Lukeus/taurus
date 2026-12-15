@@ -329,6 +329,33 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   one writes the conversation into the cache again, at a quarter over the
   normal input price. An hour-long lifetime costs twice the normal price to
   write, and isn't offered.
+- `limit` **Trimming, compaction or a changed prompt drops earlier Anthropic reasoning.**
+  Anthropic's newer models check each signed thinking block against everything
+  sent before it. Fable 5.2 refuses one whose history changed, and Opus,
+  Sonnet and Haiku 5.5 may. So when Taurus shortens an old tool result, it lets
+  go of the signatures from that message on. It does the same for the kept
+  tail when it summarizes, and for the whole history when the system prompt or
+  the tool set changes. The text stays on screen. The model answers without
+  that reasoning, and the cached prefix is written again from the first
+  dropped block. Server-side context editing would keep the reasoning, and
+  isn't used.
+- `limit` **A resumed Anthropic conversation is refused once.** The transcript holds
+  the whole history as it happened. A conversation that was trimmed, or had a
+  plan, was sent a shorter history than the one that's reopened. On the
+  newer models the first request after reopening is a 400, and Taurus sends
+  it again without the old signatures. That costs one refused request and the
+  earlier reasoning.
+- `backlog` **Loading a tool on demand drops Anthropic reasoning.** A `load_tools`
+  call or an MCP server connecting mid-conversation changes the tool set,
+  which counts as an edit (see "Trimming, compaction or a changed prompt drops
+  earlier Anthropic reasoning"). Sending deferred tools to Anthropic with
+  `defer_loading: true` from the first request would keep the set fixed.
+- `unverified` **Anthropic's history check hasn't run against Taurus.** The handling
+  above is tested against a scripted backend. The missing run is a multi-turn
+  coding session on `claude-fable-5-2` with a plan, a trim and a compaction,
+  sent with the `thinking-binding-controls-2026-08-01` beta and
+  `prefix_mismatch_behavior: "drop_block"`. Every response's
+  `input_transformations` should be empty.
 - `limit` **The Traces panel covers one run of the app, and nothing else.** The spans
   it draws live in a ring in that process. Quitting forgets them. A
   `taurus run` in the terminal is a different process and never shows up in

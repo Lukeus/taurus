@@ -64,6 +64,15 @@ pub struct Session {
     /// from disk has every message, and every id with it.
     #[serde(skip)]
     pub retired_tool_ids: HashSet<String>,
+    /// A fingerprint of the system prompt and the tools the last request was
+    /// sent with. See [`Self::note_prefix`].
+    ///
+    /// Not saved. A conversation opened from disk has its whole history back,
+    /// trimmed results and all, so what it was last sent can't be known; the
+    /// first request after a resume finds out, and the loop's recovery from a
+    /// refused thinking block covers it.
+    #[serde(skip)]
+    pub sent_prefix: Option<u64>,
 }
 
 /// How many turns one request gets, counting the one that was interrupted and
@@ -300,6 +309,7 @@ impl Session {
             owed: Vec::new(),
             interrupted: None,
             retired_tool_ids: HashSet::new(),
+            sent_prefix: None,
         }
     }
 
@@ -324,10 +334,50 @@ impl Session {
         self.messages.clear();
         self.messages.push(summary);
         self.messages.extend(rest);
+        // Every message the tail kept was written after the ones just
+        // replaced, so its reasoning was bound to a history that is gone.
+        self.unbind_reasoning_from(0);
         // `drop` messages left and one arrived that no transcript will hold.
         // A summary of an earlier summary drops that one too; it was never
         // written, so it was never counted.
         self.summarized_away = (self.summarized_away + drop).saturating_sub(1);
+    }
+
+    /// Lets go of the Anthropic signatures on the reasoning in every message
+    /// from `from` on, and answers how many there were.
+    ///
+    /// For after an edit to the history. Anthropic's newer models check each
+    /// signed thinking block against everything sent before it, so an edit at
+    /// `from` invalidates every block after that point, and replaying one is a
+    /// 400 on Fable 5.2 and possibly on Opus, Sonnet and Haiku 5.5. Blocks
+    /// before `from` are still valid, and the API allows the trailing run to
+    /// be left out, so what's dropped is exactly what the edit broke. The
+    /// cost is that reasoning; the text stays for the screen and the
+    /// transcript. See [`Message::unbind_reasoning`].
+    pub fn unbind_reasoning_from(&mut self, from: usize) -> usize {
+        self.messages
+            .iter_mut()
+            .skip(from)
+            .map(Message::unbind_reasoning)
+            .sum()
+    }
+
+    /// Records what the next request opens with, and lets go of every
+    /// signature in the history when it differs from the last one.
+    ///
+    /// `fingerprint` covers the system prompt and the tool set. A change to
+    /// either is a change to what every signed thinking block was written
+    /// after: an instructions file edited between turns, memory saved, a tool
+    /// loaded on demand, an MCP server connecting. Answers how many were let
+    /// go.
+    pub fn note_prefix(&mut self, fingerprint: u64) -> usize {
+        let changed = self.sent_prefix.is_some_and(|before| before != fingerprint);
+        self.sent_prefix = Some(fingerprint);
+        if changed {
+            self.unbind_reasoning_from(0)
+        } else {
+            0
+        }
     }
 
     /// Adds one request's usage, against the model that served it.
@@ -541,6 +591,9 @@ impl Session {
         let written = written_after(&self.messages, rules.writes_to);
 
         let mut trimmed = Trimmed::default();
+        // The earliest message cut, if any: every signed thinking block from
+        // there on was written after the result it now reads differently.
+        let mut first_edit: Option<usize> = None;
         // (rank, message, block, replacement, characters saved)
         let mut candidates: Vec<(u8, usize, usize, String, usize)> = Vec::new();
         for (index, message) in self.messages.iter_mut().enumerate().take(cutoff) {
@@ -579,6 +632,7 @@ impl Session {
                         // the most expensive block in it, not keeping the
                         // picture and shortening the caption.
                         content.replace_with_text(note);
+                        first_edit = Some(first_edit.map_or(index, |at| at.min(index)));
                     }
                     continue;
                 }
@@ -622,10 +676,14 @@ impl Session {
             {
                 content.replace_with_text(replacement);
             }
+            first_edit = Some(first_edit.map_or(index, |at| at.min(index)));
             let tokens = (saved / 4) as u32;
             trimmed.results += 1;
             trimmed.tokens_saved += tokens;
             estimate = estimate.saturating_sub(tokens);
+        }
+        if let Some(from) = first_edit {
+            self.unbind_reasoning_from(from);
         }
         trimmed
     }
@@ -1419,6 +1477,92 @@ mod tests {
         assert!(body_of(&session.messages[1]).contains("called again later"));
         // The answer that is still current survives untouched.
         assert_eq!(body_of(&session.messages[3]), bulky());
+    }
+
+    /// A call that thought first, the way Anthropic's newer models reply.
+    fn signed_call(id: &str, path: &str, signature: &str) -> Message {
+        let mut message = call(id, "read_file", path);
+        message.content.insert(
+            0,
+            ContentBlock::Thinking {
+                text: "weighing it".into(),
+                signature: Some(signature.into()),
+            },
+        );
+        message
+    }
+
+    fn signatures(session: &Session) -> Vec<Option<&str>> {
+        session
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Thinking { signature, .. } => Some(signature.as_deref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_lets_go_of_the_reasoning_written_after_it_and_only_that() {
+        let mut session = Session::new("m");
+        session.messages = vec![
+            signed_call("t1", "a.rs", "sig-before"),
+            result("t1", &bulky()),
+            signed_call("t2", "a.rs", "sig-after"),
+            result("t2", &bulky()),
+            Message::assistant("done"),
+        ];
+        assert!(!session.trim_tool_results(2, &reads).is_empty());
+        // Message 1 was cut. The block before it was written against what is
+        // still there; the one after it, against a result that now reads
+        // differently.
+        assert_eq!(signatures(&session), vec![Some("sig-before"), None]);
+    }
+
+    #[test]
+    fn nothing_cut_is_nothing_let_go() {
+        let mut session = Session::new("m");
+        session.messages = vec![
+            signed_call("t1", "a.rs", "sig-1"),
+            result("t1", "short"),
+            signed_call("t2", "b.rs", "sig-2"),
+            result("t2", "short"),
+            Message::assistant("done"),
+        ];
+        assert!(session.trim_tool_results(2, &reads).is_empty());
+        assert_eq!(signatures(&session), vec![Some("sig-1"), Some("sig-2")]);
+    }
+
+    #[test]
+    fn a_summary_lets_go_of_the_reasoning_in_the_tail_it_keeps() {
+        let mut session = Session::new("m");
+        session.messages = vec![
+            signed_call("t1", "a.rs", "sig-1"),
+            result("t1", "short"),
+            signed_call("t2", "b.rs", "sig-2"),
+            result("t2", "short"),
+        ];
+        session.summarize_front(2, Message::user("what happened so far"));
+        assert_eq!(signatures(&session), vec![None]);
+        // The reasoning itself is still there to read.
+        assert!(matches!(
+            &session.messages[1].content[0],
+            ContentBlock::Thinking { text, .. } if text == "weighing it"
+        ));
+    }
+
+    #[test]
+    fn a_changed_prefix_lets_go_of_every_signature() {
+        let mut session = Session::new("m");
+        session.messages = vec![signed_call("t1", "a.rs", "sig-1"), result("t1", "short")];
+        // The first request sets it; the same one again changes nothing.
+        assert_eq!(session.note_prefix(7), 0);
+        assert_eq!(session.note_prefix(7), 0);
+        assert_eq!(signatures(&session), vec![Some("sig-1")]);
+        assert_eq!(session.note_prefix(8), 1);
+        assert_eq!(signatures(&session), vec![None]);
     }
 
     #[test]

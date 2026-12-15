@@ -5371,3 +5371,215 @@ async fn a_fresh_result_too_big_for_the_window_is_cut_rather_than_sent() {
     assert!(result.contains("line 00000"), "the start is kept: {result}");
     assert_eq!(h.provider.request_count().await, 2);
 }
+
+/// `turn` with reasoning in front of it, signed the way Anthropic signs it.
+fn signed(mut turn: ScriptedTurn, signature: &str) -> ScriptedTurn {
+    let mut events = vec![
+        StreamEvent::ThinkingDelta {
+            text: "weighing it".into(),
+        },
+        StreamEvent::ThinkingSignature {
+            signature: signature.into(),
+        },
+    ];
+    events.append(&mut turn.events);
+    turn.events = events;
+    turn
+}
+
+/// Every thinking block's signature, in order.
+fn signatures(messages: &[Message]) -> Vec<Option<String>> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            ContentBlock::Thinking { signature, .. } => Some(signature.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Anthropic's refusal of a thinking block whose history was edited.
+fn unbound() -> ScriptedTurn {
+    ScriptedTurn {
+        events: Vec::new(),
+        stop: StopReason::EndTurn,
+        failure: Some(ProviderError::Api {
+            provider: "anthropic".into(),
+            status: 400,
+            body: "messages.1.content.0: Invalid `signature` in `thinking` block. The block is \
+                   bound to a different conversation."
+                .into(),
+            retry_after: None,
+        }),
+        stopped: false,
+    }
+}
+
+#[tokio::test]
+async fn a_thinking_block_refused_for_an_edited_history_is_let_go_and_asked_again() {
+    let h = harness(vec![unbound(), ScriptedTurn::text("Carrying on.")]);
+    let mut session = Session::new("fake");
+    session.push(Message::user("earlier"));
+    session.push(Message::new(
+        Role::Assistant,
+        vec![
+            ContentBlock::Thinking {
+                text: "weighing it".into(),
+                signature: Some("sig-1".into()),
+            },
+            ContentBlock::text("Earlier answer."),
+        ],
+    ));
+
+    let (outcome, _) = run(&h, &mut session, "and now?").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+
+    let seen = h.provider.seen.lock().await;
+    assert_eq!(seen.len(), 2, "one refusal, one retry");
+    assert_eq!(signatures(&seen[0].messages), vec![Some("sig-1".into())]);
+    assert_eq!(signatures(&seen[1].messages), vec![None]);
+    // Kept that way, or the next request would carry the refused block again.
+    assert_eq!(signatures(&session.messages), vec![None]);
+    assert!(session.messages[1]
+        .content
+        .contains(&ContentBlock::thinking("weighing it")));
+}
+
+#[tokio::test]
+async fn a_refusal_with_nothing_signed_to_let_go_ends_the_turn() {
+    // The same body would fail the same way, so it isn't sent again.
+    let h = harness(vec![unbound(), ScriptedTurn::text("never asked")]);
+    let mut session = Session::new("fake");
+
+    let (outcome, _) = run(&h, &mut session, "hi").await;
+
+    assert!(
+        matches!(&outcome, Err(AgentError::Provider(e)) if e.is_thinking_unbound()),
+        "{outcome:?}"
+    );
+    assert_eq!(h.provider.seen.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_changed_system_prompt_lets_go_of_the_reasoning_written_under_the_old_one() {
+    let on = |turns, prompt: &str| {
+        harness_with(
+            turns,
+            Box::new(AllowAll),
+            AgentConfig {
+                system_prompt: prompt.into(),
+                ..Default::default()
+            },
+            128_000,
+        )
+    };
+    let mut session = Session::new("fake");
+    let first = on(
+        vec![signed(ScriptedTurn::text("First."), "sig-1")],
+        "You are Taurus.",
+    );
+    run(&first, &mut session, "one").await.0.unwrap();
+    assert_eq!(signatures(&session.messages), vec![Some("sig-1".into())]);
+
+    // A new turn on the same prompt replays it.
+    let same = on(vec![ScriptedTurn::text("Second.")], "You are Taurus.");
+    run(&same, &mut session, "two").await.0.unwrap();
+    assert_eq!(
+        signatures(&same.provider.seen.lock().await[0].messages),
+        vec![Some("sig-1".into())]
+    );
+
+    // One whose prompt changed between turns (memory saved, an instructions
+    // file edited) doesn't: that block was written after the old prompt.
+    let edited = on(
+        vec![ScriptedTurn::text("Third.")],
+        "You are Taurus.\n\nRemember: tabs.",
+    );
+    run(&edited, &mut session, "three").await.0.unwrap();
+    assert_eq!(
+        signatures(&edited.provider.seen.lock().await[0].messages),
+        vec![None]
+    );
+}
+
+#[tokio::test]
+async fn a_plan_a_signed_reply_answered_stays_where_it_was_sent() {
+    let h = plan_harness(vec![
+        set_plan("t1", "Verifying the project setup"),
+        signed(ScriptedTurn::text("Done."), "sig-1"),
+        ScriptedTurn::text("Stopping here."),
+    ]);
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "do the thing").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+
+    let seen = h.provider.seen.lock().await;
+    assert!(seen.len() >= 3, "{}", seen.len());
+    // The request the signed reply answered carried the plan at its tail.
+    assert_eq!(seen[1].volatile_tail, 1);
+    // The one after it starts with exactly what that request sent, the plan
+    // included, which is what lets Anthropic accept the block again.
+    let sent = &seen[1].messages;
+    assert_eq!(&seen[2].messages[..sent.len()], &sent[..]);
+    assert_eq!(signatures(&seen[2].messages), vec![Some("sig-1".into())]);
+    // And doesn't send the same plan a second time.
+    assert_eq!(seen[2].volatile_tail, 0);
+    assert_eq!(
+        seen[2]
+            .messages
+            .iter()
+            .map(|m| m.text().matches("# Your current plan").count())
+            .sum::<usize>(),
+        1
+    );
+}
+
+/// A recorder that keeps what it was handed, the way a transcript does: each
+/// message once, as it stood when it was first recorded.
+#[derive(Default)]
+struct Transcript(tokio::sync::Mutex<Vec<Message>>);
+
+#[async_trait::async_trait]
+impl TurnRecorder for Transcript {
+    async fn record(&self, session: &Session) {
+        let mut written = self.0.lock().await;
+        let from = written.len();
+        written.extend(session.messages.iter().skip(from).cloned());
+    }
+}
+
+#[tokio::test]
+async fn a_plan_written_back_stays_out_of_the_transcript() {
+    // A nudge is the message the plan rides on here, and nothing records a
+    // nudge before it is sent. Written down with the plan on it, a reopened
+    // conversation would show the plan as something the person said.
+    let transcript = Arc::new(Transcript::default());
+    let h = recording(
+        plan_harness(vec![
+            set_plan("t1", "Verifying the project setup"),
+            ScriptedTurn::text("Done."),
+            signed(ScriptedTurn::text("Still done."), "sig-1"),
+            ScriptedTurn::text("Stopping here."),
+        ]),
+        transcript.clone(),
+    );
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "do the thing").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|m| m.text().contains("# Your current plan")),
+        "the plan was written back into the session"
+    );
+    let written = transcript.0.lock().await;
+    assert!(
+        !written
+            .iter()
+            .any(|m| m.text().contains("# Your current plan")),
+        "{written:#?}"
+    );
+}

@@ -734,6 +734,9 @@ pub struct Agent {
     /// What a reply that failed partway had already put on screen, held for
     /// the turn to write down. See [`Agent::keep_cut_off`].
     cut_off: std::sync::Mutex<Option<Message>>,
+    /// The plan as this turn last wrote it into the history, when it had to.
+    /// See [`Agent::keep_sent_plan`].
+    written_plan: std::sync::Mutex<Option<String>>,
     /// What requests that failed part-way had already been billed for. Kept
     /// so the turn can count it: Anthropic reports a request's input when the
     /// stream opens, and a request that dies after that is paid for whether
@@ -787,6 +790,7 @@ impl Agent {
             deferred: std::sync::OnceLock::new(),
             planning: false,
             cut_off: std::sync::Mutex::new(None),
+            written_plan: std::sync::Mutex::new(None),
             lost_usage: std::sync::Mutex::new(TokenUsage::default()),
         }
     }
@@ -1244,6 +1248,7 @@ impl Agent {
                 .await;
             let _ = ui.send(UiEvent::IterationStarted { iteration }).await;
 
+            self.check_prefix(session).await;
             let answered = match self.stream_once(session, &ui).await {
                 Ok(answer) => Ok(answer),
                 // The estimate runs a request behind what the backend counts,
@@ -1276,7 +1281,29 @@ impl Agent {
                             shrink,
                         )
                         .await;
+                    self.check_prefix(session).await;
                     self.stream_once(session, &ui).await
+                }
+                // Something before a signed thinking block changed since the
+                // block was written, and Anthropic won't take it back: on Fable
+                // 5.2 that is every account, on the 5.5 models it may be. The
+                // same body fails on every retry. The history without its
+                // signatures is accepted, so it is sent once more like that,
+                // and the session keeps it that way. Unrecorded, the next
+                // request would carry the refused blocks again. What's lost is
+                // the earlier reasoning, not the turn.
+                Err(AgentError::Provider(error)) if error.is_thinking_unbound() => {
+                    let unbound = session.unbind_reasoning_from(0);
+                    warn!(
+                        %error,
+                        unbound,
+                        "a replayed thinking block was refused; retrying without signatures"
+                    );
+                    if unbound == 0 {
+                        Err(error.into())
+                    } else {
+                        self.stream_once(session, &ui).await
+                    }
                 }
                 Err(error) => Err(error),
             };
@@ -1287,6 +1314,9 @@ impl Agent {
                     return Err(error);
                 }
             };
+            // Before the estimate below, which is then of the plan that was
+            // counted too.
+            self.keep_sent_plan(session, &assistant).await;
             total.add(&usage);
             // Before the answer is pushed: what the provider counted is what
             // was sent, and the estimate it is paired with has to be of the
@@ -2019,20 +2049,116 @@ impl Agent {
     /// marked point would otherwise mark the plan itself, which no later
     /// request carries. So this answers how many blocks it added, for
     /// [`ChatRequest::volatile_tail`].
+    ///
+    /// Except when the history already holds this same plan, written there by
+    /// [`Agent::keep_sent_plan`]: the model has it, and sending it again
+    /// would be a second copy of it for nothing.
     fn append_plan(&self, messages: &mut Vec<Message>) -> usize {
-        let reminder = self.plan.as_ref().and_then(|board| board.reminder());
-        // One block rather than two, so the tail is still one block long.
-        let plan = match (reminder, self.planning) {
-            (None, false) => return 0,
-            (Some(plan), false) => plan,
-            (None, true) => PLANNING_NOTE.to_string(),
-            (Some(plan), true) => format!("{plan}\n\n{PLANNING_NOTE}"),
+        let Some(plan) = self.plan_tail() else {
+            return 0;
         };
+        if self.written_plan_is(&plan) {
+            return 0;
+        }
         // Onto the last message rather than after it. Every request is built
         // with a user message last — the person's turn, a round of tool
         // results, or a nudge — and a second one beside it is a shape some of
         // these APIs reject outright.
         append_to_tail(messages, plan)
+    }
+
+    /// What [`Agent::append_plan`] puts at the end of a request, if anything.
+    fn plan_tail(&self) -> Option<String> {
+        let reminder = self.plan.as_ref().and_then(|board| board.reminder());
+        // One block rather than two, so the tail is still one block long.
+        match (reminder, self.planning) {
+            (None, false) => None,
+            (Some(plan), false) => Some(plan),
+            (None, true) => Some(PLANNING_NOTE.to_string()),
+            (Some(plan), true) => Some(format!("{plan}\n\n{PLANNING_NOTE}")),
+        }
+    }
+
+    fn written_plan_is(&self, plan: &str) -> bool {
+        self.written_plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(plan)
+    }
+
+    /// Writes the plan the last request carried into the history, when the
+    /// reply to it was reasoning Anthropic signed.
+    ///
+    /// The plan rides on a copy of the request and is never in the session,
+    /// so the next request doesn't carry it where this one did. For most
+    /// backends that costs one cached block. For Anthropic's newer models it
+    /// is an edit: a signed thinking block is checked against everything that
+    /// was sent before it, the plan included, and a later request without the
+    /// plan there is a 400 on Fable 5.2, on every round that had a plan. So
+    /// once a reply is bound to it, the plan goes into the session exactly
+    /// where it was sent, and the history then matches what the API saw.
+    ///
+    /// Only then. A small local model never signs anything, and keeps the plan
+    /// at the tail where it reads it best. Called before the reply is pushed,
+    /// while the message the plan was sent on is still the last one.
+    ///
+    /// Kept out of the transcript. That message is written down first, as it
+    /// was before the plan went onto it, because the window shows every text
+    /// block of a reopened user message as something the person said. A
+    /// conversation reopened from disk is refused once for the difference;
+    /// see "A resumed Anthropic conversation is refused once" in
+    /// docs/known-gaps.md.
+    async fn keep_sent_plan(&self, session: &mut Session, reply: &Message) {
+        if !reply.has_bound_reasoning() {
+            return;
+        }
+        let Some(plan) = self.plan_tail() else {
+            return;
+        };
+        if self.written_plan_is(&plan) {
+            return;
+        }
+        self.persist(session).await;
+        append_to_tail(&mut session.messages, plan.clone());
+        *self.written_plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(plan);
+    }
+
+    /// What every request in this conversation opens with, as one number: the
+    /// system prompt and the tools the next request will carry. See
+    /// [`Session::note_prefix`].
+    ///
+    /// The tools as a set, because Anthropic compares them that way and order
+    /// alone changes nothing it checks.
+    async fn prefix_fingerprint(&self, session: &Session) -> u64 {
+        use std::hash::{Hash, Hasher};
+        // As `build_request` decides it, so the tools are the ones it sends.
+        if let Ok(caps) = self.provider.capabilities(&session.model).await {
+            self.settle_deferral(self.working_window(caps.context_length));
+        }
+        let mut tools: Vec<String> = self
+            .request_tools(&session.messages)
+            .iter()
+            .map(|tool| serde_json::to_string(tool).unwrap_or_else(|_| tool.name.clone()))
+            .collect();
+        tools.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.config.system_prompt.hash(&mut hasher);
+        tools.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Lets go of the history's signatures when what the conversation opens
+    /// with has changed since the last request. Before every request.
+    async fn check_prefix(&self, session: &mut Session) {
+        let fingerprint = self.prefix_fingerprint(session).await;
+        let unbound = session.note_prefix(fingerprint);
+        if unbound > 0 {
+            info!(
+                unbound,
+                "the system prompt or tools changed; replaying no earlier signed reasoning"
+            );
+        }
     }
 
     /// Writes down what a failed reply had already shown, marked as cut off.

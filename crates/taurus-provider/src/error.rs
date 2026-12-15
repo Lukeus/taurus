@@ -198,6 +198,27 @@ impl ProviderError {
             .max()
     }
 
+    /// Whether Anthropic refused a replayed thinking block because the history
+    /// before it changed since the block was written.
+    ///
+    /// Anthropic's newer models check each signed thinking block against the
+    /// system prompt, the tools, and every message that came before it. When
+    /// any of those differs from when the block was produced, the request is a
+    /// 400 saying the block "is bound to a different conversation". Fable 5.2
+    /// enforces that for every account, and Opus 5.5, Sonnet 5.5 and Haiku 5.5
+    /// may. The same body fails again on every retry, so the fix is a shorter
+    /// history: the same history without the signed blocks, which the API
+    /// accepts. Read from the words because the API gives it no code of its
+    /// own. A tampered signature reads "Invalid `signature`" with no mention of
+    /// a different conversation, and is not this.
+    pub fn is_thinking_unbound(&self) -> bool {
+        matches!(
+            self,
+            Self::Api { status: 400, body, .. }
+                if body.contains("bound to a different conversation")
+        )
+    }
+
     /// How long the backend asked to be left alone before the next attempt.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -401,6 +422,34 @@ mod tests {
             api(500, "prompt is too long"),
         ] {
             assert!(!error.is_context_overflow(), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_thinking_block_from_an_edited_history_is_told_apart() {
+        let api = |status, body: &str| ProviderError::Api {
+            provider: "anthropic".into(),
+            status,
+            body: body.into(),
+            retry_after: None,
+        };
+        let unbound = api(
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.5.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}}"#,
+        );
+        assert!(unbound.is_thinking_unbound());
+        assert!(!unbound.is_transient());
+        assert!(!unbound.is_context_overflow());
+
+        for error in [
+            // A tampered signature: no retry without the block would be honest.
+            api(
+                400,
+                "messages.5.content.0: Invalid `signature` in `thinking` block",
+            ),
+            api(500, "bound to a different conversation"),
+        ] {
+            assert!(!error.is_thinking_unbound(), "{error}");
         }
     }
 
