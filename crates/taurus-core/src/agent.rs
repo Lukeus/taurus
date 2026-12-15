@@ -571,6 +571,57 @@ fn fits_to_summarize(session: &Session, older: &[Message], room: u32) -> Vec<Mes
 /// What stands in for a picture the current model cannot read.
 const IMAGE_OMITTED: &str = "[an image was attached here; this model cannot read images]";
 
+/// What a model is told when its reply reached the output limit before it
+/// called anything. See the loop in `Agent::run_turn`.
+const CUT_OFF_PROSE: &str = "Your last reply reached its output limit and was cut off before you \
+called a tool, so nothing happened. Don't write plans or file contents out in prose. Make the \
+next tool call now, and change files with edit_file a small piece at a time.";
+
+/// The least of a cut-off reply that is kept, in bytes: enough to show what
+/// it was doing.
+const MIN_CUT_OFF_KEPT: usize = 1_000;
+
+/// Shortens the reply just pushed, if it was prose cut off at the output
+/// limit and is more than the window can hold beside the prompt.
+///
+/// Left whole, it's the next request's problem: on an 8k window a 3,500-token
+/// reply is more than the room compaction has, and the turn ended on that
+/// instead. The start is kept, at most half of `room` like a tool result, and
+/// any reasoning blocks go with the rest: they belong to a reply that did
+/// nothing, and a signed one can't be cut.
+fn shorten_cut_off_reply(session: &mut Session, room: u32) {
+    let Some(last) = session.messages.last_mut() else {
+        return;
+    };
+    if last.role != Role::Assistant {
+        return;
+    }
+    let keep = ((room / 2) as usize * 4).max(MIN_CUT_OFF_KEPT);
+    let text = last.text();
+    let only_text = matches!(last.content.as_slice(), [ContentBlock::Text { .. }]);
+    if only_text && text.len() <= keep {
+        return;
+    }
+    let mut end = keep.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let shortened = if text.trim().is_empty() {
+        // Cut off while reasoning: there's no answer to keep the start of,
+        // and an empty text block is a request some APIs refuse.
+        "[cut off at the output limit while reasoning]".to_string()
+    } else if end < text.len() {
+        format!(
+            "{}\n\n[cut off at the output limit; {} more bytes not kept]",
+            &text[..end],
+            text.len() - end
+        )
+    } else {
+        text
+    };
+    *last = Message::new(Role::Assistant, vec![ContentBlock::text(shortened)]);
+}
+
 /// The answer to a call the reply's output limit cut off. See
 /// [`Agent::execute_one`].
 const CUT_OFF_CALL: &str = "This call was cut off: your reply reached its output limit while you \
@@ -1126,6 +1177,9 @@ impl Agent {
         // Whether a turn that could end through a tool — a delegate's
         // `finish` — has been asked to, having tried to stop in prose.
         let mut report_nudged = false;
+        // Whether a reply that hit its output limit before calling anything
+        // has been told so. See `CUT_OFF_PROSE`.
+        let mut cut_off_nudged = false;
         // Only read under `ContextStrategy::Relay`; see `crate::relay`.
         let mut relay = crate::relay::Relay::new(request);
 
@@ -1237,7 +1291,12 @@ impl Agent {
             // Before the answer is pushed: what the provider counted is what
             // was sent, and the estimate it is paired with has to be of the
             // same messages. See `Session::record_request`.
-            session.record_request(usage.input_tokens, self.request_overhead(&session.messages));
+            let room = self.room_tokens(session).await;
+            session.record_request_within(
+                usage.input_tokens,
+                self.request_overhead(&session.messages),
+                room,
+            );
             session.add_usage(self.provider.id(), &session.model.clone(), usage);
 
             let has_tools = assistant.has_tool_use();
@@ -1314,6 +1373,23 @@ impl Agent {
                     }
                 }
 
+                // Cut off, not finished. A small model that narrates a plan
+                // or writes a file out in prose runs into its output limit
+                // with nothing called, and that used to end the turn on half
+                // a sentence. Measured on a 9B model at 8k: two compat-config
+                // trials in five, each with 3,500 tokens of prose and no edit.
+                // Once per turn it's told, with the prose cut back to what the
+                // window can hold beside the prompt, and the turn goes on.
+                if stop == StopReason::MaxTokens && !cut_off_nudged {
+                    cut_off_nudged = true;
+                    info!("the reply reached its output limit before calling anything");
+                    if let Some(room) = self.room_tokens(session).await {
+                        shorten_cut_off_reply(session, room);
+                    }
+                    session.push(Message::user(CUT_OFF_PROSE));
+                    continue;
+                }
+
                 // The model thinks it is done. If it changed files and never
                 // ran anything afterwards, it has not checked its own work —
                 // and being told to in the system prompt demonstrably does not
@@ -1369,8 +1445,8 @@ impl Agent {
             } = self
                 .run_tool_calls(
                     &assistant,
+                    self.tool_budget(session).await,
                     stop == StopReason::MaxTokens,
-                    &session.model,
                     &ui,
                     pending,
                     spent,
@@ -1996,23 +2072,12 @@ impl Agent {
     async fn run_tool_calls(
         &self,
         assistant: &Message,
+        budget: OutputBudget,
         cut_off: bool,
-        model: &str,
         ui: &mpsc::Sender<UiEvent>,
         background: &Arc<Pending>,
         spent: &Arc<std::sync::Mutex<Spend>>,
     ) -> RoundResults {
-        // Once per round rather than per call, and cached by every adapter, so
-        // after the first turn this is a map lookup. A window that cannot be
-        // had leaves the budget unknown, where every cap is the constant it was
-        // before any of this — a failed lookup must not silently shrink what
-        // tools may answer with.
-        let budget = self
-            .provider
-            .capabilities(model)
-            .await
-            .map(|caps| OutputBudget::for_window(self.working_window(caps.context_length)))
-            .unwrap_or_else(|_| OutputBudget::unknown());
         let calls: Vec<ToolCall> = assistant
             .tool_uses()
             .map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone()))
@@ -2289,6 +2354,41 @@ impl Agent {
             }
         }
         checked
+    }
+
+    /// Tokens the conversation may hold once the reply reserve, the system
+    /// prompt and the tools are paid for: the same `budget - overhead`
+    /// compaction keeps the messages within. `None` when the window can't be
+    /// had.
+    async fn room_tokens(&self, session: &Session) -> Option<u32> {
+        let caps = self.provider.capabilities(&session.model).await.ok()?;
+        let window = self.working_window(caps.context_length);
+        Some(
+            window
+                .saturating_sub(self.reply_reserve(window))
+                .saturating_sub(self.request_overhead(&session.messages)),
+        )
+    }
+
+    /// What each tool answer this round may come to. See [`OutputBudget`].
+    ///
+    /// Bounded by the room left as well as the window: without it a small
+    /// window's read was sized against all of the window, when half of it
+    /// was already spent before the first message.
+    async fn tool_budget(&self, session: &Session) -> OutputBudget {
+        // Once per round rather than per call, and cached by every adapter, so
+        // after the first turn this is a map lookup. A window that cannot be
+        // had leaves the budget unknown, where every cap is the constant it was
+        // before any of this — a failed lookup must not silently shrink what
+        // tools may answer with.
+        let Ok(caps) = self.provider.capabilities(&session.model).await else {
+            return OutputBudget::unknown();
+        };
+        let budget = OutputBudget::for_window(self.working_window(caps.context_length));
+        match self.room_tokens(session).await {
+            Some(room) => budget.with_room(room),
+            None => budget,
+        }
     }
 
     /// This turn's tool context, bound to one call so anything it reports lands
@@ -2571,7 +2671,15 @@ impl Agent {
         // than meant on a code-heavy session, which then failed the tail check
         // as too large on its own, or fit by a sliver and was summarized again
         // every round.
-        let keep_tokens = ((budget / 2) as f32 / session.calibration()) as u32;
+        //
+        // Half of what the messages may hold, not half the budget: the system
+        // prompt and the tools are paid for first. On a large window that's a
+        // rounding error; at 8k they come to about half the budget, and a tail
+        // of half the budget then could not fit beside them however well the
+        // head was summarized — the turn ended saying so. By here `overhead`
+        // is under `budget`, or the check above returned.
+        let keep_tokens =
+            ((budget.saturating_sub(overhead) / 2) as f32 / session.calibration()) as u32;
         let (_, kept) =
             split_for_compaction(&session.messages, self.kept_messages(window), keep_tokens);
         // Down to a low-water mark rather than to the budget: each cut edits

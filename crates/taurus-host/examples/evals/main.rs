@@ -132,6 +132,9 @@ struct Options {
     max_iterations: Option<u32>,
     tasks: Vec<String>,
     out: Option<PathBuf>,
+    /// Print a line for every request: what the harness estimated it at, and
+    /// what the backend counted. See [`Logged`].
+    requests: bool,
 }
 
 #[tokio::main]
@@ -156,6 +159,7 @@ async fn main() -> Result<(), Error> {
         max_iterations: None,
         tasks: Vec::new(),
         out: None,
+        requests: false,
     };
     let mut check = false;
     let mut it = args.into_iter();
@@ -163,6 +167,7 @@ async fn main() -> Result<(), Error> {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--check" => check = true,
+            "--requests" => options.requests = true,
             "--provider" => options.provider = value()?,
             "--model" => options.model = Some(value()?),
             "--base-url" => options.base_url = Some(value()?),
@@ -450,8 +455,13 @@ async fn once(
         .max_iterations
         .or(task.spec.max_iterations)
         .unwrap_or(DEFAULT_MAX_ITERATIONS);
+    let asked: Arc<dyn Provider> = if options.requests {
+        Arc::new(Logged(provider.clone()))
+    } else {
+        provider.clone()
+    };
     let agent = Agent::new(
-        provider.clone(),
+        asked,
         registry,
         ToolContext::new(workspace.clone(), permissions, CancellationToken::new())
             .with_checkpoints(recorder.clone()),
@@ -467,6 +477,7 @@ async fn once(
     .with_plan(plan);
 
     let (tx, mut rx) = mpsc::channel(1024);
+    let show_requests = options.requests;
     let counter = tokio::spawn(async move {
         let mut r = Record::default();
         while let Some(event) = rx.recv().await {
@@ -487,6 +498,9 @@ async fn once(
                     print!("[handed over] ");
                 }
                 UiEvent::Error { message } => print!("\n  [error] {message}\n  "),
+                UiEvent::ContextUsed { used, budget, .. } if show_requests => {
+                    print!("\n    estimate {used} of {budget} budget; ");
+                }
                 _ => {}
             }
             use std::io::Write;
@@ -857,5 +871,69 @@ mod tests {
             assert!(task.dir.join("solution").is_dir(), "{}", task.name);
             assert!(!task.spec.prompt.trim().is_empty(), "{}", task.name);
         }
+    }
+}
+
+/// A provider that says what each request came to, for `--requests`.
+///
+/// The question it answers is whether the harness's estimate of a request
+/// matches what the backend counted. Compaction acts on the estimate, so an
+/// estimate that runs low lets a request through that fills the window, and
+/// the reply is cut off with nothing seeming wrong: no trim, no summary. The
+/// line printed beside it carries the estimate `ContextUsed` reported for the
+/// same request, then this: the request's size in characters over four (the
+/// raw estimate, before calibration), what the backend counted, the output,
+/// how much of it was reasoning, and why it stopped.
+struct Logged(Arc<dyn Provider>);
+
+#[async_trait::async_trait]
+impl Provider for Logged {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    async fn models(&self) -> taurus_provider::Result<Vec<taurus_provider::ModelInfo>> {
+        self.0.models().await
+    }
+
+    async fn capabilities(
+        &self,
+        model: &str,
+    ) -> taurus_provider::Result<taurus_provider::Capabilities> {
+        self.0.capabilities(model).await
+    }
+
+    async fn stream(
+        &self,
+        request: taurus_provider::ChatRequest,
+        tx: mpsc::Sender<taurus_provider::StreamEvent>,
+        cancel: CancellationToken,
+    ) -> taurus_provider::Result<taurus_provider::StopReason> {
+        use taurus_provider::StreamEvent;
+        let raw = serde_json::to_string(&request).map_or(0, |json| json.len() / 4);
+        let (inner_tx, mut inner_rx) = mpsc::channel(256);
+        let forward = tokio::spawn(async move {
+            let (mut text, mut thinking, mut usage) = (0usize, 0usize, None);
+            while let Some(event) = inner_rx.recv().await {
+                match &event {
+                    StreamEvent::TextDelta { text: t } => text += t.len(),
+                    StreamEvent::ThinkingDelta { text: t } => thinking += t.len(),
+                    StreamEvent::Usage { usage: u } => usage = Some(*u),
+                    _ => {}
+                }
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            (text, thinking, usage)
+        });
+        let stopped = self.0.stream(request, inner_tx, cancel).await;
+        let (text, thinking, usage) = forward.await.unwrap_or_default();
+        let (input, output) = usage.map_or((0, 0), |u| (u.input_tokens, u.output_tokens));
+        print!(
+            "request ~{raw} raw, counted {input} in / {output} out ({text} chars of text, \
+             {thinking} of reasoning), {stopped:?}\n    "
+        );
+        stopped
     }
 }

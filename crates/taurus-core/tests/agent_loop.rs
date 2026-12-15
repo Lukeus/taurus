@@ -1311,6 +1311,45 @@ async fn history_is_compacted_when_it_outgrows_the_context_window() {
 }
 
 #[tokio::test]
+async fn the_kept_tail_leaves_room_for_the_prompt_on_a_small_window() {
+    // The shape an 8k eval ended on. The recent tail was held to half the
+    // budget, which ignored the system prompt and the tools: here they come
+    // to more than half of it, so eight recent messages that fit under that
+    // half could not fit beside them, and the turn stopped saying the tail
+    // left no room. Held to half of what the messages may use, fewer are
+    // kept, the rest is summarized, and the turn goes on.
+    let h = harness_with(
+        vec![
+            ScriptedTurn::text("SUMMARY OF EARLIER WORK"),
+            ScriptedTurn::text("Carrying on."),
+        ],
+        Box::new(AllowAll),
+        AgentConfig {
+            // About 2,000 tokens; with the tools' 1,650, over half of the
+            // 6,000 an 8k window leaves past the reply reserve.
+            system_prompt: "Be careful. ".repeat(670),
+            ..Default::default()
+        },
+        8_000,
+    );
+    let mut session = Session::new("fake");
+    // About 400 tokens each: seven of them come in under half the budget.
+    for i in 0..20 {
+        session.push(Message::user(format!("message {i} {}", "x".repeat(1_600))));
+    }
+
+    let (outcome, events) = run(&h, &mut session, "continue").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, UiEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, UiEvent::Compacted { .. })));
+}
+
+#[tokio::test]
 async fn a_large_window_keeps_more_than_eight_messages_when_it_summarizes() {
     // 64 messages of about 4,000 tokens each, on a 262,144-token window: well
     // over the budget, and nothing in it is tool output trimming could shrink.
@@ -4158,6 +4197,100 @@ async fn stop_during_a_summary_leaves_the_history_alone() {
     );
 }
 
+/// A reply that ran into the output limit before it called anything: a small
+/// model writing out a plan, or a file, in prose.
+fn prose_cut_off(bytes: usize) -> ScriptedTurn {
+    ScriptedTurn {
+        stop: StopReason::MaxTokens,
+        ..ScriptedTurn::text(&format!("Here is my plan. {}", "step ".repeat(bytes / 5)))
+    }
+}
+
+fn told_cut_off(session: &Session) -> usize {
+    session
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && m.text().contains("was cut off before you called"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_before_any_call_is_told_so_and_the_turn_goes_on() {
+    // Measured on a 9B model at 8k: 3,500 tokens of prose, no call, and the
+    // turn ended on half a sentence with nothing edited. Left whole, that
+    // prose is also more than the next request has room for.
+    let h = harness_with(
+        vec![
+            prose_cut_off(14_000),
+            ScriptedTurn::tool_call("r1", "list_dir", serde_json::json!({})),
+            ScriptedTurn::text("Done."),
+        ],
+        Box::new(AllowAll),
+        heavy_prompt(),
+        8_000,
+    );
+    let mut session = Session::new("fake");
+    let (outcome, events) = run(&h, &mut session, "rename the key").await;
+
+    let outcome = outcome.expect("the turn finished");
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(told_cut_off(&session), 1);
+    let prose = session
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant && m.text().starts_with("Here is my plan"))
+        .expect("the cut-off reply is still there");
+    assert!(
+        prose.text().len() < 5_000,
+        "{} bytes kept",
+        prose.text().len()
+    );
+    assert!(prose.text().contains("not kept"), "{}", prose.text());
+    assert!(
+        !events.iter().any(|e| matches!(e, UiEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert_eq!(h.provider.request_count().await, 3);
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_twice_ends_the_turn() {
+    let h = harness_with(
+        vec![prose_cut_off(400), prose_cut_off(400)],
+        Box::new(AllowAll),
+        AgentConfig::default(),
+        8_000,
+    );
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "rename the key").await;
+
+    assert_eq!(
+        outcome.expect("the turn finished").stop_reason,
+        StopReason::MaxTokens
+    );
+    assert_eq!(told_cut_off(&session), 1, "told once, not every time");
+    assert_eq!(h.provider.request_count().await, 2);
+}
+
+#[tokio::test]
+async fn a_cut_off_reply_a_large_window_can_hold_is_kept_whole() {
+    let h = harness(vec![prose_cut_off(14_000), ScriptedTurn::text("Done.")]);
+    let mut session = Session::new("fake");
+    let (outcome, _) = run(&h, &mut session, "rename the key").await;
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(told_cut_off(&session), 1);
+    let prose = session
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant && m.text().starts_with("Here is my plan"))
+        .expect("the cut-off reply is still there");
+    assert!(
+        !prose.text().contains("not kept"),
+        "shortened on a large window"
+    );
+}
+
 #[tokio::test]
 async fn a_summary_cut_off_at_the_token_limit_is_not_kept() {
     let (h, mut session) = crowded(
@@ -5108,27 +5241,49 @@ async fn an_edit_after_a_failed_check_is_owed_the_ordinary_nudge() {
         .any(|m| m.text().contains("have not run anything since")));
 }
 
+/// The text of `id`'s result in `session`.
+fn result_text(session: &Session, id: &str) -> String {
+    session
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } if tool_use_id == id => Some(content.to_text().into_owned()),
+            _ => None,
+        })
+        .expect("the call was answered")
+}
+
+/// A system prompt the size of a real one with a few instructions and skills
+/// in it: with the tools, most of what an 8k window holds.
+fn heavy_prompt() -> AgentConfig {
+    AgentConfig {
+        system_prompt: "Be careful. ".repeat(1_000),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
-async fn a_fresh_result_too_big_for_the_window_is_cut_rather_than_sent() {
-    // On an 8k window a single read can come to more than the system prompt
-    // and the tools leave room for. Sent whole, the backend refuses it and the
-    // turn ends; cut, the model reads the start and is told to ask for less.
+async fn a_read_on_a_small_window_is_sized_to_the_room_left() {
+    // On an 8k window the system prompt and the tools take most of what isn't
+    // held back for the reply. A read sized against the whole window came to
+    // more than the rest, and the turn ended on it. Sized against the room
+    // left, it fits as it is, and says where to pick up.
     let h = harness_with(
         vec![
             ScriptedTurn::tool_call("r1", "read_file", serde_json::json!({ "path": "big.txt" })),
             ScriptedTurn::text("It's a list of numbered lines."),
         ],
         Box::new(AllowAll),
-        // The size of the real system prompt with a few instructions and
-        // skills in it: with the tools, most of what an 8k window holds.
-        AgentConfig {
-            system_prompt: "Be careful. ".repeat(1_000),
-            ..Default::default()
-        },
+        heavy_prompt(),
         8_000,
     );
-    // Long lines: the read is capped at a number of lines on a small window,
-    // and two hundred of these come to more than the window has room for.
+    // Long lines: two hundred of these, the old floor, came to more than the
+    // window had room for.
     let body: String = (0..3_000)
         .map(|n| format!("line {n:05} of the file {}\n", "x".repeat(90)))
         .collect();
@@ -5141,23 +5296,78 @@ async fn a_fresh_result_too_big_for_the_window_is_cut_rather_than_sent() {
         !events.iter().any(|e| matches!(e, UiEvent::Error { .. })),
         "{events:?}"
     );
-    let results: String = session
-        .messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .find_map(|b| match b {
-            ContentBlock::ToolResult {
-                tool_use_id,
-                content,
-                ..
-            } if tool_use_id == "r1" => Some(content.to_text().into_owned()),
-            _ => None,
-        })
-        .expect("the call was answered");
-    assert!(results.contains("cut to fit"), "{results}");
     assert!(
-        results.contains("line 00000"),
-        "the start is kept: {results}"
+        !events
+            .iter()
+            .any(|e| matches!(e, UiEvent::ContextTrimmed { .. })),
+        "the read fit without being cut: {events:?}"
     );
+    let result = result_text(&session, "r1");
+    assert!(result.contains("line 00000"), "the start is kept: {result}");
+    assert!(
+        !result.contains("line 00199"),
+        "not the old floor: {result}"
+    );
+    assert!(result.contains("read again with offset"), "{result}");
+    assert_eq!(h.provider.request_count().await, 2);
+}
+
+/// A tool that answers with what it has, whatever the window: an MCP server's
+/// tool knows nothing of the budget, and neither does this one.
+struct Unbudgeted;
+
+#[async_trait::async_trait]
+impl taurus_tools::Tool for Unbudgeted {
+    fn name(&self) -> &str {
+        "dump"
+    }
+    fn description(&self) -> &str {
+        "Dumps everything."
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn effect(&self) -> taurus_tools::Effect {
+        taurus_tools::Effect::Read
+    }
+    async fn execute(&self, _: serde_json::Value, _: &ToolContext) -> taurus_tools::ToolResult {
+        Ok((0..3_000)
+            .map(|n| format!("line {n:05} of the dump {}\n", "x".repeat(90)))
+            .collect::<String>()
+            .into())
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_result_too_big_for_the_window_is_cut_rather_than_sent() {
+    // A tool that doesn't size its answer to the window can still return more
+    // than the system prompt and the tools leave room for. Sent whole, the
+    // backend refuses it and the turn ends; cut, the model reads the start and
+    // is told to ask for less.
+    let mut registry = ToolRegistry::with_builtins();
+    registry.register(Arc::new(Unbudgeted));
+    let h = harness_using(
+        FakeProvider::with_context_length(
+            vec![
+                ScriptedTurn::tool_call("r1", "dump", serde_json::json!({})),
+                ScriptedTurn::text("It's a list of numbered lines."),
+            ],
+            8_000,
+        ),
+        Box::new(AllowAll),
+        heavy_prompt(),
+        registry,
+    );
+    let mut session = Session::new("fake");
+    let (outcome, events) = run(&h, &mut session, "what's in the dump?").await;
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, UiEvent::Error { .. })),
+        "{events:?}"
+    );
+    let result = result_text(&session, "r1");
+    assert!(result.contains("cut to fit"), "{result}");
+    assert!(result.contains("line 00000"), "the start is kept: {result}");
     assert_eq!(h.provider.request_count().await, 2);
 }

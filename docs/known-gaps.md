@@ -258,7 +258,10 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   correction applied to the prose. It lags by a request. It's drawn from the
   difference between two requests where it can be, so the fixed part's own
   error cancels, and until there are two it needs messages at least as large
-  as the fixed part before it means anything. It's held between one and three
+  as the fixed part before it means anything. The two have to be a quarter of
+  the messages' room apart (between 256 and 2,000 estimated tokens), so on a
+  small window the first correction waits for a read or two, and a turn that
+  fills the window in its first large read is measured too late. It's held between one and three
   times so a stale reading can't run away with the budget.
   Closing the rest takes one of two things: a tokenizer per model in the
   harness, kept in step with every backend forever, or a count-tokens round

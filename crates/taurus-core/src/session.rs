@@ -214,6 +214,12 @@ pub struct Measured {
     /// their size and report a window it had not filled.
     #[serde(default)]
     pub before: Option<(u32, u32)>,
+    /// How far apart two readings must be to calibrate from, in estimated
+    /// message tokens. See [`calibration_span`]. `None` for a reading taken
+    /// without a window, and for sessions written before this was recorded:
+    /// both are [`MIN_CALIBRATION_SPAN`].
+    #[serde(default)]
+    pub span: Option<u32>,
 }
 
 impl Measured {
@@ -223,7 +229,7 @@ impl Measured {
     fn marginal(&self) -> Option<f32> {
         let (input, messages) = self.before?;
         let estimated = self.estimated_messages as f32 - messages as f32;
-        if estimated.abs() < MIN_CALIBRATION_SPAN as f32 {
+        if estimated.abs() < self.span.unwrap_or(MIN_CALIBRATION_SPAN) as f32 {
             return None;
         }
         let ratio = (self.input_tokens as f32 - input as f32) / estimated;
@@ -247,6 +253,26 @@ const MIN_CALIBRATION_SAMPLE: u32 = 500;
 /// along with each request — a reply's envelope, a block the estimate
 /// rounds — and over a span this wide those are a few percent at most.
 const MIN_CALIBRATION_SPAN: u32 = 2_000;
+
+/// The least span a small window may calibrate from. Below it, what rides
+/// along with each request is more than a few percent of the difference.
+const MIN_SMALL_SPAN: u32 = 256;
+
+/// How far apart two readings must be on a conversation with `room` tokens
+/// for its messages: a quarter of that room, and never more than
+/// [`MIN_CALIBRATION_SPAN`].
+///
+/// A fixed 2,000 was a span an 8k window could not reach. Its messages have
+/// about 2,600 tokens of room in all, so no two readings were ever far enough
+/// apart, calibration stayed at 1.0, and four-characters-a-token went
+/// uncorrected. Measured on a 9B model reading a file of numbers, the backend
+/// counted 2.3 tokens for each one estimated: compaction saw 5,455 of a
+/// 6,144-token budget where the backend counted 8,170 of an 8,192 window, and
+/// the reply was cut off after twenty tokens with nothing trimmed. A quarter
+/// of the room is reached in a read or two.
+pub fn calibration_span(room: u32) -> u32 {
+    (room / 4).clamp(MIN_SMALL_SPAN, MIN_CALIBRATION_SPAN)
+}
 
 /// How far a calibration may correct an estimate, at each end.
 ///
@@ -330,9 +356,23 @@ impl Session {
     /// field, and a prompted-tools fallback can all leave it empty, and taking
     /// that at face value would say the entire prompt cost nothing.
     pub fn record_request(&mut self, input_tokens: u32, estimated_overhead: u32) {
+        self.record_request_within(input_tokens, estimated_overhead, None);
+    }
+
+    /// [`Self::record_request`], on a conversation whose messages have `room`
+    /// tokens of the window: the span calibration needs is sized to it. See
+    /// [`calibration_span`].
+    pub fn record_request_within(
+        &mut self,
+        input_tokens: u32,
+        estimated_overhead: u32,
+        room: Option<u32>,
+    ) {
         if input_tokens == 0 {
             return;
         }
+        let span = room.map(calibration_span);
+        let needed = span.unwrap_or(MIN_CALIBRATION_SPAN);
         let estimated_messages = self.estimated_tokens();
         // The earlier point is the last request, unless that one is too close
         // to this to measure from — two short rounds in a row — in which case
@@ -344,7 +384,7 @@ impl Session {
             .map(|last| {
                 let span = last.estimated_messages.abs_diff(estimated_messages);
                 match last.before {
-                    Some(older) if span < MIN_CALIBRATION_SPAN => older,
+                    Some(older) if span < needed => older,
                     _ => (last.input_tokens, last.estimated_messages),
                 }
             });
@@ -353,6 +393,7 @@ impl Session {
             estimated_messages,
             estimated_overhead,
             before,
+            span,
         });
     }
 
@@ -1820,6 +1861,7 @@ mod tests {
             estimated_messages: estimated,
             estimated_overhead: 0,
             before: None,
+            span: None,
         });
         assert_eq!(session.calibration(), 1.0);
     }
@@ -1863,6 +1905,38 @@ mod tests {
         // when the anchor is the thing that is off.
         session.record_request(estimated / 2 + 300, 300);
         assert_eq!(session.calibration(), CALIBRATION_BOUNDS.0);
+    }
+
+    #[test]
+    fn a_small_window_calibrates_from_the_span_it_can_reach() {
+        // The 8k shape the evals ended on: about 3,500 tokens of tool schemas
+        // and system prompt, misestimated a little, a short request, then a
+        // read of a file of numbers the backend counts at 2.3 tokens for each
+        // one estimated. The messages have about 2,600 tokens of room, so the
+        // step between the two readings is under the fixed 2,000 a large
+        // window waits for, and the reading was thrown away.
+        const DENSITY: f32 = 2.3;
+        let (anchor, real) = (3_500, 3_900);
+        let reading = |room: Option<u32>| {
+            let mut session = sized(100);
+            let early = session.estimated_tokens();
+            session.record_request_within((early as f32 * DENSITY) as u32 + real, anchor, room);
+            session.push(Message::user("7".repeat(1_400 * 4)));
+            let later = session.estimated_tokens();
+            session.record_request_within((later as f32 * DENSITY) as u32 + real, anchor, room);
+            session.calibration()
+        };
+
+        assert_eq!(reading(None), 1.0, "a large window still waits for 2,000");
+        let small = reading(Some(2_600));
+        assert!((small - DENSITY).abs() < 0.05, "{small}");
+    }
+
+    #[test]
+    fn the_span_scales_with_the_room_between_its_bounds() {
+        assert_eq!(calibration_span(2_600), 650);
+        assert_eq!(calibration_span(200), MIN_SMALL_SPAN);
+        assert_eq!(calibration_span(150_000), MIN_CALIBRATION_SPAN);
     }
 
     #[test]
