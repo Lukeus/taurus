@@ -62,6 +62,48 @@ pub fn anthropic_redacted(signature: &str) -> Option<&str> {
     signature.strip_prefix(ANTHROPIC_REDACTED_PREFIX)
 }
 
+/// Whether Anthropic issued this, as a signature or as a withheld block. Either
+/// way the block is replayed, and so either way it is bound to the history it
+/// was written after.
+pub fn anthropic_issued(signature: &str) -> bool {
+    anthropic_signature(signature).is_some() || anthropic_redacted(signature).is_some()
+}
+
+impl Message {
+    /// Whether this message holds reasoning Anthropic will check against the
+    /// history before it. See [`crate::ProviderError::is_thinking_unbound`].
+    pub fn has_bound_reasoning(&self) -> bool {
+        self.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Thinking { signature: Some(signature), .. }
+                    if anthropic_issued(signature)
+            )
+        })
+    }
+
+    /// Lets go of the Anthropic signatures on this message's reasoning, and
+    /// answers how many it held.
+    ///
+    /// The text stays, so the reasoning is still on screen and in the
+    /// transcript. Only what is sent back changes: an unsigned block is left
+    /// out of an Anthropic request, and a withheld one with nothing to carry
+    /// is left out too. Other providers' signatures are not touched, because
+    /// their APIs don't check the history and still want them.
+    pub fn unbind_reasoning(&mut self) -> usize {
+        let mut unbound = 0;
+        for block in &mut self.content {
+            if let ContentBlock::Thinking { signature, .. } = block {
+                if signature.as_deref().is_some_and(anthropic_issued) {
+                    *signature = None;
+                    unbound += 1;
+                }
+            }
+        }
+        unbound
+    }
+}
+
 /// A thinking block's signature as Gemini should see it: past the prefix, or
 /// `None` when Gemini didn't issue it.
 pub fn gemini_signature(signature: &str) -> Option<&str> {
@@ -839,6 +881,52 @@ mod replay_tests {
         assert_eq!(gemini_signature(&withheld), None);
         assert!(!is_openai_reasoning(&withheld));
         assert_eq!(anthropic_redacted("sig"), None);
+    }
+
+    #[test]
+    fn only_anthropics_reasoning_is_unbound() {
+        let signed = |signature: String| ContentBlock::Thinking {
+            text: "weighing it".into(),
+            signature: Some(signature),
+        };
+        let mut message = Message::new(
+            Role::Assistant,
+            vec![
+                signed("sig".into()),
+                signed(format!("{ANTHROPIC_REDACTED_PREFIX}r")),
+                signed(format!("{GEMINI_THOUGHT_PREFIX}g")),
+                signed(format!("{OPENAI_REASONING_PREFIX}o")),
+                ContentBlock::thinking("never signed"),
+                ContentBlock::text("the answer"),
+            ],
+        );
+        assert!(message.has_bound_reasoning());
+
+        assert_eq!(message.unbind_reasoning(), 2);
+        assert!(!message.has_bound_reasoning());
+        let signatures: Vec<Option<&str>> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Thinking { signature, .. } => Some(signature.as_deref()),
+                _ => None,
+            })
+            .collect();
+        let gemini = format!("{GEMINI_THOUGHT_PREFIX}g");
+        let openai = format!("{OPENAI_REASONING_PREFIX}o");
+        assert_eq!(
+            signatures,
+            vec![
+                None,
+                None,
+                Some(gemini.as_str()),
+                Some(openai.as_str()),
+                None
+            ]
+        );
+        // What was thought is still there to show.
+        assert_eq!(message.content[0], ContentBlock::thinking("weighing it"));
+        assert_eq!(message.unbind_reasoning(), 0);
     }
 }
 

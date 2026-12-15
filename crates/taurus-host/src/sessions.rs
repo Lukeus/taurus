@@ -1409,6 +1409,7 @@ fn read_transcript(path: PathBuf) -> Result<Loaded, String> {
             owed,
             interrupted,
             retired_tool_ids: Default::default(),
+            sent_prefix: None,
         },
         switches,
         plan_edits,
