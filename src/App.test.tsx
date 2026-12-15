@@ -86,6 +86,8 @@ const provider = (id: string): ProviderConfig => ({
   thinking: null,
   wire_api: null,
   reasoning_effort: null,
+  prompt_cache_key: null,
+  cache_ttl: null,
 });
 
 const configured = [provider("ollama"), provider("openai"), provider("azure")];

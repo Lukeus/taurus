@@ -69,10 +69,12 @@ export const FIELDS: Record<
      * waiting for. Left blank it is capped at a default rather than unbounded.
      */
     contextCap: boolean;
+    /** Anthropic's thinking mode and its prompt cache lifetime. */
     thinking: boolean;
     /**
-     * Which OpenAI route chat goes to, and how hard the model reasons. Only
-     * an OpenAI-compatible provider has two routes to choose between.
+     * Which OpenAI route chat goes to, how hard the model reasons, and
+     * whether requests carry a cache key. Only an OpenAI-compatible provider
+     * has two routes to choose between.
      */
     openaiRoute: boolean;
   }
@@ -451,6 +453,22 @@ export function ProviderForm({
                   ))}
                 </Select>
               </Field>
+
+              <Field
+                label="Prompt cache key"
+                hint="Sends each conversation's id with its requests, so the backend keeps one conversation on one cache rather than spreading every conversation that starts the same way across machines that have never seen the rest of it. Automatic is on for OpenAI and Azure OpenAI, which document it. Turn it on for a gateway in front of either; leave it off for a server that refuses fields it doesn't know."
+              >
+                <Select
+                  value={triState(provider.prompt_cache_key)}
+                  onChange={(value) =>
+                    onChange({ prompt_cache_key: fromTriState(value) })
+                  }
+                >
+                  <option value="auto">Automatic</option>
+                  <option value="yes">On</option>
+                  <option value="no">Off</option>
+                </Select>
+              </Field>
             </>
           )}
 
@@ -482,6 +500,23 @@ export function ProviderForm({
                 <option value="">Model's default</option>
                 <option value="adaptive">Adaptive — the model decides</option>
                 <option value="disabled">Off</option>
+              </Select>
+            </Field>
+          )}
+
+          {fields.thinking && (
+            <Field
+              label="Prompt cache lifetime"
+              hint="How long a cached conversation is kept between requests. Five minutes runs out while you read an answer or a long command runs, and the next request then pays to cache the whole conversation again. An hour costs more to write each new part, and much less after a pause."
+            >
+              <Select
+                value={provider.cache_ttl ?? ""}
+                onChange={(value) =>
+                  onChange({ cache_ttl: value === "1h" ? "1h" : null })
+                }
+              >
+                <option value="">5 minutes</option>
+                <option value="1h">1 hour</option>
               </Select>
             </Field>
           )}
@@ -719,6 +754,8 @@ export function overrideOf(
     "thinking",
     "wire_api",
     "reasoning_effort",
+    "prompt_cache_key",
+    "cache_ttl",
   ];
   return fields.filter((field) => !same(global[field], match[field]));
 }
@@ -782,6 +819,8 @@ export function blankProvider(existing: ProviderConfig[]): ProviderConfig {
     thinking: null,
     wire_api: null,
     reasoning_effort: null,
+    prompt_cache_key: null,
+    cache_ttl: null,
   };
 }
 

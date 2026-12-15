@@ -763,6 +763,37 @@ pub struct ProviderConfig {
     /// tools at all. Ignored by every other kind.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Whether an OpenAI-compatible provider sends each conversation's id as
+    /// `prompt_cache_key`, which keeps one conversation on one cache.
+    ///
+    /// Unset means yes for OpenAI's own API and Azure OpenAI's hosts, which
+    /// document the field, and no for anything else, which may refuse a field
+    /// it doesn't know. Set it for a gateway in front of either. Ignored by
+    /// every other kind.
+    #[serde(default)]
+    pub prompt_cache_key: Option<bool>,
+    /// How long an Anthropic provider's prompt cache keeps what a request
+    /// writes: `5m`, the API's default, or `1h`.
+    ///
+    /// An hour costs twice a fresh read to write, against 1.25 times, and
+    /// survives the pause between turns that five minutes doesn't. Ignored by
+    /// every other kind.
+    #[serde(default)]
+    pub cache_ttl: Option<PromptCacheTtl>,
+}
+
+/// How long a prompt cache entry lives. See [`ProviderConfig::cache_ttl`].
+///
+/// An enum rather than a string read leniently: a misspelling that quietly
+/// meant five minutes would look like a setting that did nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum PromptCacheTtl {
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
 }
 
 /// The two OpenAI chat routes. See [`ProviderConfig::wire_api`].
@@ -942,6 +973,10 @@ pub struct ProviderEntry {
     pub wire_api: Option<WireApi>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<PromptCacheTtl>,
 }
 
 impl ProviderEntry {
@@ -989,6 +1024,12 @@ impl ProviderEntry {
         if self.reasoning_effort.is_some() {
             base.reasoning_effort = self.reasoning_effort.clone();
         }
+        if self.prompt_cache_key.is_some() {
+            base.prompt_cache_key = self.prompt_cache_key;
+        }
+        if self.cache_ttl.is_some() {
+            base.cache_ttl = self.cache_ttl;
+        }
     }
 
     /// Turns a standalone entry into a provider, or explains what it is missing.
@@ -1020,6 +1061,8 @@ impl ProviderEntry {
             thinking: self.thinking,
             wire_api: self.wire_api,
             reasoning_effort: self.reasoning_effort,
+            prompt_cache_key: self.prompt_cache_key,
+            cache_ttl: self.cache_ttl,
         })
     }
 }
@@ -1043,6 +1086,8 @@ impl From<&ProviderConfig> for ProviderEntry {
             thinking: config.thinking.clone(),
             wire_api: config.wire_api,
             reasoning_effort: config.reasoning_effort.clone(),
+            prompt_cache_key: config.prompt_cache_key,
+            cache_ttl: config.cache_ttl,
         }
     }
 }
@@ -1063,6 +1108,8 @@ fn default_providers() -> Vec<ProviderConfig> {
         thinking: None,
         wire_api: None,
         reasoning_effort: None,
+        prompt_cache_key: None,
+        cache_ttl: None,
     }]
 }
 
@@ -2861,7 +2908,22 @@ mod tests {
             thinking: Some("adaptive".into()),
             wire_api: Some(WireApi::Responses),
             reasoning_effort: Some("high".into()),
+            prompt_cache_key: Some(true),
+            cache_ttl: Some(PromptCacheTtl::OneHour),
         }
+    }
+
+    #[test]
+    fn a_cache_ttl_is_read_as_written_and_a_misspelling_is_refused() {
+        let read = |ttl: &str| {
+            serde_json::from_str::<ProviderEntry>(&format!(r#"{{"id":"c","cache_ttl":"{ttl}"}}"#))
+                .map(|entry| entry.cache_ttl)
+        };
+        assert_eq!(read("1h").unwrap(), Some(PromptCacheTtl::OneHour));
+        assert_eq!(read("5m").unwrap(), Some(PromptCacheTtl::FiveMinutes));
+        // Read leniently, a typo would be five minutes and look like a
+        // setting that did nothing.
+        assert!(read("1hr").is_err());
     }
 
     #[test]
@@ -3155,6 +3217,8 @@ mod tests {
             thinking: None,
             wire_api: None,
             reasoning_effort: None,
+            prompt_cache_key: None,
+            cache_ttl: None,
         };
 
         ProviderEntry {

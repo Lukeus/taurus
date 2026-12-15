@@ -1635,13 +1635,19 @@ the backend can see that:
   reads. And one goes where the previous request put that one, which is the
   entry this request reads. The plan is appended after the second mark, never
   on it. It's rebuilt for every request and isn't in the next one, so an entry
-  that ended in it would be written on every step and never read.
+  that ended in it would be written on every step and never read. An entry
+  lives five minutes unless the provider sets `cache_ttl` to `"1h"` (see
+  [Anthropic behind a gateway](configuration.md#anthropic-behind-a-gateway)).
+  Five minutes is shorter than a pause to read an answer, and the first
+  request after one writes the whole conversation again.
 - **OpenAI** caches any prefix it has seen, routed by a hash of the first part
   of the prompt. Every conversation in a workspace starts with the same
-  system prompt and tools, so requests to `api.openai.com` carry the
-  conversation's id as `prompt_cache_key`, which keeps one conversation on
-  one cache. Compatible servers aren't sent it, since one might refuse a field
-  it doesn't know.
+  system prompt and tools, so requests to `api.openai.com` and to Azure
+  OpenAI's hosts carry the conversation's id as `prompt_cache_key`, which
+  keeps one conversation on one cache. Other compatible servers aren't sent
+  it unless the provider sets `prompt_cache_key` (see
+  [Azure OpenAI](configuration.md#azure-openai-and-gateways-in-front-of-it)),
+  since one might refuse a field it doesn't know.
 - **Gemini** caches prefixes on its own, and nothing is sent for it.
 
 The Context panel shows how much input came from cache, and on Anthropic how
