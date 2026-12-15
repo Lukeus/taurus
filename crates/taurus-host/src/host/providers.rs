@@ -135,6 +135,11 @@ impl Host {
                         WireApi::Responses => OpenAiApi::Responses,
                     })
                     .with_reasoning_effort(config.reasoning_effort.as_deref())
+                    .with_prompt_cache_key(
+                        config.prompt_cache_key.unwrap_or_else(|| {
+                            taurus_provider_openai::caches_by_key(&config.base_url)
+                        }),
+                    )
                     .with_models(
                         config
                             .models
@@ -174,6 +179,10 @@ impl Host {
                             .map(AnthropicThinking::parse)
                             .unwrap_or_default(),
                     )
+                    .with_cache_ttl(match config.cache_ttl.unwrap_or_default() {
+                        PromptCacheTtl::FiveMinutes => AnthropicCacheTtl::FiveMinutes,
+                        PromptCacheTtl::OneHour => AnthropicCacheTtl::OneHour,
+                    })
                     .with_fallback_capabilities(AnthropicCapabilities {
                         vision: AnthropicCapabilities::default().vision,
                         context_length: config

@@ -146,7 +146,7 @@ impl OpenAiProvider {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         Self {
             id: id.into(),
-            prompt_cache_key: is_openai_itself(&base_url),
+            prompt_cache_key: caches_by_key(&base_url),
             base_url,
             api_prefix: DEFAULT_API_PREFIX.to_string(),
             api_key,
@@ -190,8 +190,10 @@ impl OpenAiProvider {
     /// a busy prefix — every conversation in a workspace starts with the same
     /// system prompt and tools — overflows onto machines that have never seen
     /// the rest of it. The key keeps one conversation on one place. On by
-    /// default only for OpenAI's own API: a compatible server may refuse a
-    /// field it doesn't know, and one that caches does it by prefix anyway.
+    /// default for OpenAI's own API and Azure OpenAI's, which both document
+    /// the field (see [`caches_by_key`]). Off for anything else: a compatible
+    /// server may refuse a field it doesn't know, and one that caches does it
+    /// by prefix anyway. A gateway in front of either can turn it on.
     pub fn with_prompt_cache_key(mut self, on: bool) -> Self {
         self.prompt_cache_key = on;
         self
@@ -940,13 +942,45 @@ fn normalize_prefix(prefix: &str) -> String {
 /// Whether a base URL is OpenAI's own API rather than something speaking its
 /// shape.
 pub fn is_openai_itself(base_url: &str) -> bool {
-    let host = base_url
+    host_of(base_url).eq_ignore_ascii_case("api.openai.com")
+}
+
+/// Whether a base URL is Azure OpenAI, directly or through Foundry.
+///
+/// The three hosts Azure serves its OpenAI routes from: the classic resource
+/// endpoint, the Foundry one, and the Cognitive Services one older resources
+/// still answer on. A gateway in front of them (an APIM `azure-api.net` route)
+/// is not one of these, and is configured like any other gateway.
+pub fn is_azure_openai(base_url: &str) -> bool {
+    let host = host_of(base_url).to_ascii_lowercase();
+    [
+        ".openai.azure.com",
+        ".services.ai.azure.com",
+        ".cognitiveservices.azure.com",
+    ]
+    .iter()
+    .any(|suffix| host.ends_with(suffix))
+}
+
+/// Whether requests here carry `prompt_cache_key` unless config says
+/// otherwise.
+///
+/// Azure documents the field and needs no API version for it. Without it, a
+/// workspace's conversations all start with the same system prompt and tools,
+/// so they hash to the same place and overflow onto machines that have never
+/// seen the rest of any one of them: measured on one Windows workspace, 57%
+/// of input came from cache where an agent loop should see most of it.
+pub fn caches_by_key(base_url: &str) -> bool {
+    is_openai_itself(base_url) || is_azure_openai(base_url)
+}
+
+fn host_of(base_url: &str) -> &str {
+    base_url
         .split_once("://")
         .map_or(base_url, |(_, rest)| rest)
         .split(['/', ':'])
         .next()
-        .unwrap_or("");
-    host.eq_ignore_ascii_case("api.openai.com")
+        .unwrap_or("")
 }
 
 /// The process's shared client, in the app, which has one runtime.
@@ -2018,12 +2052,45 @@ mod tests {
     }
 
     #[test]
-    fn only_openai_itself_is_sent_a_cache_key_by_default() {
+    fn only_openai_itself_and_azure_are_sent_a_cache_key_by_default() {
         assert!(is_openai_itself("https://api.openai.com"));
         assert!(is_openai_itself("https://API.openai.com:443"));
         assert!(!is_openai_itself("https://gateway.example.com/openai"));
         assert!(!is_openai_itself("http://localhost:8080"));
         assert!(!is_openai_itself("https://api.openai.com.evil.example"));
+
+        assert!(caches_by_key("https://api.openai.com"));
+        assert!(caches_by_key("https://my-res.openai.azure.com/openai"));
+        assert!(caches_by_key(
+            "https://My-Res.services.ai.azure.com/openai/v1"
+        ));
+        assert!(caches_by_key("https://my-res.cognitiveservices.azure.com"));
+        // A gateway in front of Azure is configured, not guessed.
+        assert!(!caches_by_key("https://gw.azure-api.net/openai"));
+        assert!(!caches_by_key("https://openai.azure.com.evil.example"));
+        assert!(!caches_by_key("http://localhost:8080"));
+    }
+
+    #[test]
+    fn an_azure_provider_sends_the_key_unless_told_not_to() {
+        let azure = || {
+            OpenAiProvider::new(
+                "azure",
+                "https://my-res.openai.azure.com/openai",
+                None,
+                OpenAiCapabilities::default(),
+            )
+        };
+        let mut request = ChatRequest::new("m", vec![taurus_provider::Message::user("hi")]);
+        request.cache_key = Some("conversation-1".into());
+        assert_eq!(
+            azure().cache_key(&request).as_deref(),
+            Some("conversation-1")
+        );
+        assert_eq!(
+            azure().with_prompt_cache_key(false).cache_key(&request),
+            None
+        );
     }
 
     #[tokio::test]

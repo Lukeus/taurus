@@ -43,7 +43,18 @@ const BYTES_PER_TOKEN: usize = 4;
 pub struct OutputBudget {
     /// The model's context window in tokens. `None` where nothing said.
     window: Option<u32>,
+    /// Tokens the conversation itself may use: the window less the reply
+    /// reserve, the system prompt and the tool definitions. `None` where the
+    /// caller doesn't know. See [`OutputBudget::with_room`].
+    room: Option<u32>,
 }
+
+/// The least a room-bound answer is cut to, in bytes: about 500 tokens.
+///
+/// Below this an answer stops being worth its round trip. A room this small
+/// is a model that can't hold the conversation at all, and compaction reports
+/// that; a tool answering with a dozen lines doesn't help it.
+const MIN_ROOM_BYTES: usize = 2_048;
 
 impl OutputBudget {
     /// The window these shares are anchored to.
@@ -59,7 +70,10 @@ impl OutputBudget {
     /// Every cap answers with what [`Self::ANCHOR_WINDOW`] would get, which is
     /// the constant it had before windows were consulted at all.
     pub const fn unknown() -> Self {
-        Self { window: None }
+        Self {
+            window: None,
+            room: None,
+        }
     }
 
     /// The budget for a model that holds `tokens`.
@@ -73,7 +87,34 @@ impl OutputBudget {
         }
         Self {
             window: Some(tokens),
+            room: None,
         }
+    }
+
+    /// Bounds every answer by what the conversation has left to hold it.
+    ///
+    /// A share of the window was the whole rule, and on a small window it
+    /// can't be: at 8k the system prompt and tool definitions take about half
+    /// of what isn't held back for the reply, so the floors — 200 lines of a
+    /// file, 8 KB of it — came to all the room there was. One read filled the
+    /// window, and the turn ended on the request that carried it.
+    ///
+    /// So an answer gets at most half of `tokens`, the same half compaction
+    /// keeps for the recent messages: a result and the tail it lands beside
+    /// then fit together. On a large window half the room is far past every
+    /// share, and nothing changes.
+    pub const fn with_room(mut self, tokens: u32) -> Self {
+        self.room = Some(tokens);
+        self
+    }
+
+    /// The most bytes one answer may come to under [`Self::with_room`].
+    fn room_bytes(self) -> usize {
+        self.room.map_or(usize::MAX, |room| {
+            ((room / 2) as usize)
+                .saturating_mul(BYTES_PER_TOKEN)
+                .max(MIN_ROOM_BYTES)
+        })
     }
 
     /// The window this was built from, for callers that report on it.
@@ -97,6 +138,7 @@ impl OutputBudget {
         tokens
             .saturating_mul(BYTES_PER_TOKEN)
             .clamp(floor.min(ceiling), ceiling)
+            .min(self.room_bytes())
     }
 
     /// How many items of `unit_bytes` each fit in `share` of the window.
@@ -106,8 +148,11 @@ impl OutputBudget {
     /// which is an estimate about the shape of source code and is documented
     /// where it is passed.
     pub fn count(self, share: f32, unit_bytes: usize, floor: usize, ceiling: usize) -> usize {
-        let room = self.bytes(share, 0, usize::MAX);
-        (room / unit_bytes.max(1)).clamp(floor.min(ceiling), ceiling)
+        let unit = unit_bytes.max(1);
+        let share = Self { room: None, ..self }.bytes(share, 0, usize::MAX);
+        (share / unit)
+            .clamp(floor.min(ceiling), ceiling)
+            .min((self.room_bytes() / unit).max(1))
     }
 }
 
@@ -184,6 +229,41 @@ mod tests {
         assert_eq!(
             OutputBudget::for_window(2_000_000).bytes(0.32, 8_192, 2 * 1024 * 1024),
             2 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn the_room_left_bounds_an_answer_below_its_floor() {
+        // The 8k shape the evals ended on: about 6,100 tokens past the reply
+        // reserve, 4,000 of them system prompt and tools. The floors alone
+        // were 200 lines and 8 KB of a file, all of the 2,100 left.
+        let tight = OutputBudget::for_window(8_192).with_room(2_100);
+        // Half the room, 1,050 tokens.
+        assert_eq!(tight.bytes(0.32, 8_192, 2 * 1024 * 1024), 4_200);
+        assert_eq!(tight.count(0.10, 40, 200, 10_000), 105);
+    }
+
+    #[test]
+    fn a_tiny_room_still_answers_with_something() {
+        let none_left = OutputBudget::for_window(8_192).with_room(0);
+        assert_eq!(
+            none_left.bytes(0.32, 8_192, 2 * 1024 * 1024),
+            MIN_ROOM_BYTES
+        );
+        assert_eq!(none_left.count(0.10, 40, 200, 10_000), MIN_ROOM_BYTES / 40);
+    }
+
+    #[test]
+    fn a_large_room_changes_nothing() {
+        let at = OutputBudget::for_window(OutputBudget::ANCHOR_WINDOW);
+        let roomy = at.with_room(150_000);
+        assert_eq!(
+            roomy.bytes(0.32, 8_192, 2 * 1024 * 1024),
+            at.bytes(0.32, 8_192, 2 * 1024 * 1024)
+        );
+        assert_eq!(
+            roomy.count(0.10, 40, 200, 10_000),
+            at.count(0.10, 40, 200, 10_000)
         );
     }
 

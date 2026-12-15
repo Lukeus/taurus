@@ -23,7 +23,8 @@ use taurus_core::{Agent, AgentConfig, AgentModel, ModelOverrides, SpawnSubagent}
 use taurus_mcp::{McpManager, ServerStatus};
 use taurus_provider::Provider;
 use taurus_provider_anthropic::{
-    AnthropicCapabilities, AnthropicProvider, Thinking as AnthropicThinking,
+    AnthropicCapabilities, AnthropicProvider, CacheTtl as AnthropicCacheTtl,
+    Thinking as AnthropicThinking,
 };
 use taurus_provider_gemini::{GeminiCapabilities, GeminiProvider};
 use taurus_provider_ollama::OllamaProvider;
@@ -42,7 +43,9 @@ use taurus_tools::{
 };
 
 use crate::command;
-use crate::config::{self, ProviderConfig, ProviderKind, Scope, Settings, Theme, WireApi};
+use crate::config::{
+    self, PromptCacheTtl, ProviderConfig, ProviderKind, Scope, Settings, Theme, WireApi,
+};
 use crate::credentials::{self, CredentialView};
 use crate::document::{fingerprint, Document, Saved, MAX_DOCUMENT_BYTES};
 use crate::freshness::Freshness;

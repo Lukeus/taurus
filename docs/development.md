@@ -565,7 +565,10 @@ cargo run -p taurus-host --example relay -- ornith-1.5:9b 2 20480
 # pass@1 and how many tasks passed every trial. --compare puts two result
 # files side by side. Hosted providers read their key from the environment,
 # never the keychain. Run it before and after a harness change; below about
-# fifteen trials a side, a few points either way is noise.
+# fifteen trials a side, a few points either way is noise. --requests prints
+# a line per request: the harness's estimate beside what the backend counted,
+# the output and its reasoning, and the stop reason. It's how to tell a turn
+# cut off by a full window from one that ran out of things to say.
 cargo run -p taurus-host --example evals -- --check
 cargo run -p taurus-host --example evals -- --model ornith-1.5:9b --trials 3
 cargo run -p taurus-host --example evals -- --window 8192 \
@@ -573,6 +576,7 @@ cargo run -p taurus-host --example evals -- --window 8192 \
 ANTHROPIC_API_KEY=… cargo run -p taurus-host --example evals -- \
   --provider anthropic --model claude-sonnet-5-5
 cargo run -p taurus-host --example evals -- --compare before.jsonl after.jsonl
+cargo run -p taurus-host --example evals -- --window 8192 --task deep-file --requests
 
 # Forking, end to end through the real CLI, under a throwaway TAURUS_HOME so
 # your own last-workspace setting isn't touched. Two turns, a fork before the

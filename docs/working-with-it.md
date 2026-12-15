@@ -1211,6 +1211,18 @@ problem.
 One case is deliberately never retried: a request that had already started
 streaming. You've read the first half, and a retry would write it again.
 
+### Replies cut off before a call
+
+A reply that reaches its output limit before it calls anything didn't
+finish. It ran out. A small model does this when it writes a plan, or a whole
+file, out in prose. On an 8k window that was two trials in five of a
+multi-part rename, each ending on half a sentence with nothing edited. So
+once per turn the model is told its reply was cut off and nothing happened,
+and to make its next call, changing files a piece at a time. The turn goes
+on. The cut-off prose is kept, shortened to what the window can hold beside
+the prompt, because left whole it would be more than the next request has
+room for. A second cut-off reply in the same turn ends it.
+
 ### Calls written as text
 
 A turn also used to stop for a reason that isn't on that list: the model
@@ -1406,10 +1418,20 @@ whatever it got wrong to the messages. Early in a turn that's most of the
 reading: a workspace with several MCP servers can carry tens of thousands of
 tokens of tool schemas beside a few thousand of messages, so being a fifth off
 on the schemas used to price a first turn's reads at nearly twice their size.
-So once two requests with the same fixed part are at least 2,000 estimated
-tokens of messages apart, the ratio comes from the *difference* between them.
-The fixed part is in both, so its error cancels. Until then a lone reading
-only counts once the messages are at least as large as the fixed part.
+So once two requests with the same fixed part are far enough apart in
+estimated tokens of messages, the ratio comes from the *difference* between
+them. The fixed part is in both, so its error cancels. Until then a lone
+reading only counts once the messages are at least as large as the fixed part.
+
+Far enough is 2,000 tokens on a large window, and a quarter of what the
+messages have room for on a small one, but never less than 256. A fixed 2,000
+was a distance an 8k window couldn't cover. Its messages have about 2,600
+tokens of room in all, and its fixed part is larger than that, so neither
+rule ever applied and four characters a token went uncorrected. On a file of
+numbers a 9B model's backend counted 2.3 tokens for each one estimated.
+Compaction saw a request at 5,455 of a 6,144-token budget that the backend
+counted at 8,170 of 8,192, and the reply was cut off after twenty tokens with
+nothing trimmed.
 
 Keeping the two apart is what makes the harder question answerable. "Does the
 whole prompt fit" comes out right either way, because the drift is added back
@@ -1470,13 +1492,18 @@ and so do the tool output caps below.
 **And it either makes room or says why it can't.** The verbatim tail is
 bounded by tokens as well as message count. Eight recent messages can be
 eight large tool results, and a tail bigger than the budget makes summarizing
-achieve nothing, once per iteration. When the tail alone is over budget,
+achieve nothing, once per iteration. The bound is half of what the messages
+may use once the system prompt and tool schemas are paid for, not half the
+budget. On an 8k window those two take about half the budget themselves, and
+a tail held to half the budget could not fit beside them however well
+everything older was summarized. When the tail alone is over budget,
 trimming reaches inside it too, down to the latest call and its result. That's
 the usual shape of a first turn that reads a lot: four reads of one large file
 are all recent, and nothing in the turn is old enough to cut otherwise. Where
-no boundary helps, the round just answered is cut. On an 8k window one
-read of long lines can come to more than the system prompt and tools leave
-room for, and nothing older exists to summarize. So the largest of that
+no boundary helps, the round just answered is cut. A built-in tool sizes its
+answer to the room left (see below), but an MCP server's tool knows nothing of
+the window, and on an 8k window its answer can come to more than the system
+prompt and tools leave room for, with nothing older to summarize. So the largest of that
 round's results are cut to fit, keeping their start, with a note telling the
 model to ask for less: a line range, a narrower pattern. Sent whole, the
 backend would refuse the request and the turn would end. Only where even that
@@ -1507,9 +1534,19 @@ what an 8k local model holds, so the answer overflows its own request. On a
 million-token window it's under two percent, and the model pages back through
 output it could have had at once.
 
-So each cap is anchored at 200,000 and scales with the turn's model. An 8k
-model reads 200 lines of a file and 4 KB of a build log; a million-token model
-with the working context at `0` reads 10,000 lines and 320 KB. `load_skill`
+So each cap is anchored at 200,000 and scales with the turn's model. A
+million-token model with the working context at `0` reads 10,000 lines and
+320 KB.
+
+On a small window the share isn't the whole rule. What a request carries
+besides its messages, the system prompt and the tool schemas, is about half of
+what an 8k window leaves past the reply. A read sized against the whole
+window came to all the room that was left, and the turn ended on it. So every
+answer is also held to half of what the messages may use, the same half the
+verbatim tail is held to, so that a result and the tail it lands beside fit
+together. An 8k model with a modest prompt reads about a hundred lines at a
+time, and never less than about 500 tokens' worth. On a large window half
+that room is far past every share, and nothing changes. `load_skill`
 and `read_note` are held to a command's cap too, with the whole text written
 to a file the cut points at. Where the window isn't knowable (an
 OpenAI-compatible endpoint that never declared one, or a tool run outside a
@@ -1598,13 +1635,19 @@ the backend can see that:
   reads. And one goes where the previous request put that one, which is the
   entry this request reads. The plan is appended after the second mark, never
   on it. It's rebuilt for every request and isn't in the next one, so an entry
-  that ended in it would be written on every step and never read.
+  that ended in it would be written on every step and never read. An entry
+  lives five minutes unless the provider sets `cache_ttl` to `"1h"` (see
+  [Anthropic behind a gateway](configuration.md#anthropic-behind-a-gateway)).
+  Five minutes is shorter than a pause to read an answer, and the first
+  request after one writes the whole conversation again.
 - **OpenAI** caches any prefix it has seen, routed by a hash of the first part
   of the prompt. Every conversation in a workspace starts with the same
-  system prompt and tools, so requests to `api.openai.com` carry the
-  conversation's id as `prompt_cache_key`, which keeps one conversation on
-  one cache. Compatible servers aren't sent it, since one might refuse a field
-  it doesn't know.
+  system prompt and tools, so requests to `api.openai.com` and to Azure
+  OpenAI's hosts carry the conversation's id as `prompt_cache_key`, which
+  keeps one conversation on one cache. Other compatible servers aren't sent
+  it unless the provider sets `prompt_cache_key` (see
+  [Azure OpenAI](configuration.md#azure-openai-and-gateways-in-front-of-it)),
+  since one might refuse a field it doesn't know.
 - **Gemini** caches prefixes on its own, and nothing is sent for it.
 
 The Context panel shows how much input came from cache, and on Anthropic how

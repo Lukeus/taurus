@@ -142,6 +142,8 @@ const SAVED = [
     thinking: null,
     wire_api: null,
     reasoning_effort: null,
+    prompt_cache_key: null,
+    cache_ttl: null,
   },
   {
     id: "anthropic",
@@ -158,6 +160,8 @@ const SAVED = [
     thinking: null,
     wire_api: null,
     reasoning_effort: null,
+    prompt_cache_key: null,
+    cache_ttl: null,
   },
 ];
 

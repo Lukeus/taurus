@@ -99,8 +99,8 @@ pub struct ReadFileInput {
     /// 1-based line to start at. Defaults to the start of the file.
     #[serde(default)]
     pub offset: Option<usize>,
-    /// How many lines to return. Defaults to a window sized to the model,
-    /// between 200 and 10,000 lines.
+    /// How many lines to return. Defaults to a window sized to the model:
+    /// up to 10,000 lines, and fewer on a small one.
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -1018,10 +1018,13 @@ mod tests {
         // The model plans its reads against this text. A fixed number here was
         // off by up to five times once the default was sized to the window, so
         // the range is checked against the bounds that actually apply.
+        //
+        // No lower bound is stated, because there isn't one the model could
+        // plan on: a small window's room left can hold a read under
+        // `MIN_READ_LINES` (see `OutputBudget::with_room`).
         let schema = ReadFile.input_schema().to_string();
         let range = format!(
-            "between {} and {} lines",
-            crate::test_support::grouped(MIN_READ_LINES),
+            "up to {} lines",
             crate::test_support::grouped(MAX_READ_LINES)
         );
         assert!(schema.contains(&range), "{schema}");

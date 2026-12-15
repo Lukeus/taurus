@@ -29,6 +29,8 @@ const provider = (patch: Partial<ProviderConfig> = {}): ProviderConfig => ({
   thinking: null,
   wire_api: null,
   reasoning_effort: null,
+  prompt_cache_key: null,
+  cache_ttl: null,
   ...patch,
 });
 

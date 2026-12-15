@@ -1645,6 +1645,17 @@ configured Azure APIM route, depending on which it tripped over first.
   (`/v1/models/{id}`) degrades on its own: a route that won't answer falls
   back to a 200k window with vision on. So the listing is the only part you
   need to state.
+- **`cache_ttl`.** How long the prompt cache keeps what each request writes:
+  `"5m"`, the API's default, or `"1h"`. Five minutes runs out while you read
+  a long answer or a command runs, and the next request then writes the whole
+  conversation to the cache again, at 1.25 times the price of reading it
+  fresh. An hour costs twice that to write, but each request writes only its
+  newest round, and a request after a pause reads the rest back at about a
+  tenth. For conversations that run long, with gaps between turns, `"1h"`
+  costs less. It's set on every cache breakpoint, because the API requires a
+  longer-lived entry to come before a shorter one. Anthropic documents it on
+  every platform that caches, Microsoft Foundry included. Other kinds ignore
+  it.
 
 `anthropic-version` goes on every request, whatever the key header. A gateway
 that injects its own isn't harmed by the same value, and one that passes the
@@ -1826,6 +1837,20 @@ Other fields matter more here than elsewhere:
   starts, naming the picture, instead of a round trip later with a wire error
   naming a field. Other kinds ignore it: Ollama reports vision per model, and
   every model Anthropic and Gemini serve reads images.
+
+- **`prompt_cache_key`.** Whether each request carries its conversation's id
+  as `prompt_cache_key`. OpenAI and Azure route a request to a cache by its
+  first tokens. Every conversation in a workspace starts with the same system
+  prompt and tools, so once there's enough traffic they spill onto machines
+  that have never seen the rest of any one of them, and most of each request
+  is billed fresh. The key keeps a conversation on one cache.
+
+  Unset, it's on for `api.openai.com` and for Azure's own hosts
+  (`*.openai.azure.com`, `*.services.ai.azure.com`,
+  `*.cognitiveservices.azure.com`), which document the field. It's off for
+  anything else, since a server that doesn't know the field may refuse the
+  request. Set it to `true` for an APIM route in front of Azure OpenAI, and to
+  `false` if your gateway rejects it.
 
 ### Reading replies aloud through the same gateway
 

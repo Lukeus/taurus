@@ -64,6 +64,15 @@ pub struct Session {
     /// from disk has every message, and every id with it.
     #[serde(skip)]
     pub retired_tool_ids: HashSet<String>,
+    /// A fingerprint of the system prompt and the tools the last request was
+    /// sent with. See [`Self::note_prefix`].
+    ///
+    /// Not saved. A conversation opened from disk has its whole history back,
+    /// trimmed results and all, so what it was last sent can't be known; the
+    /// first request after a resume finds out, and the loop's recovery from a
+    /// refused thinking block covers it.
+    #[serde(skip)]
+    pub sent_prefix: Option<u64>,
 }
 
 /// How many turns one request gets, counting the one that was interrupted and
@@ -214,6 +223,12 @@ pub struct Measured {
     /// their size and report a window it had not filled.
     #[serde(default)]
     pub before: Option<(u32, u32)>,
+    /// How far apart two readings must be to calibrate from, in estimated
+    /// message tokens. See [`calibration_span`]. `None` for a reading taken
+    /// without a window, and for sessions written before this was recorded:
+    /// both are [`MIN_CALIBRATION_SPAN`].
+    #[serde(default)]
+    pub span: Option<u32>,
 }
 
 impl Measured {
@@ -223,7 +238,7 @@ impl Measured {
     fn marginal(&self) -> Option<f32> {
         let (input, messages) = self.before?;
         let estimated = self.estimated_messages as f32 - messages as f32;
-        if estimated.abs() < MIN_CALIBRATION_SPAN as f32 {
+        if estimated.abs() < self.span.unwrap_or(MIN_CALIBRATION_SPAN) as f32 {
             return None;
         }
         let ratio = (self.input_tokens as f32 - input as f32) / estimated;
@@ -247,6 +262,26 @@ const MIN_CALIBRATION_SAMPLE: u32 = 500;
 /// along with each request — a reply's envelope, a block the estimate
 /// rounds — and over a span this wide those are a few percent at most.
 const MIN_CALIBRATION_SPAN: u32 = 2_000;
+
+/// The least span a small window may calibrate from. Below it, what rides
+/// along with each request is more than a few percent of the difference.
+const MIN_SMALL_SPAN: u32 = 256;
+
+/// How far apart two readings must be on a conversation with `room` tokens
+/// for its messages: a quarter of that room, and never more than
+/// [`MIN_CALIBRATION_SPAN`].
+///
+/// A fixed 2,000 was a span an 8k window could not reach. Its messages have
+/// about 2,600 tokens of room in all, so no two readings were ever far enough
+/// apart, calibration stayed at 1.0, and four-characters-a-token went
+/// uncorrected. Measured on a 9B model reading a file of numbers, the backend
+/// counted 2.3 tokens for each one estimated: compaction saw 5,455 of a
+/// 6,144-token budget where the backend counted 8,170 of an 8,192 window, and
+/// the reply was cut off after twenty tokens with nothing trimmed. A quarter
+/// of the room is reached in a read or two.
+pub fn calibration_span(room: u32) -> u32 {
+    (room / 4).clamp(MIN_SMALL_SPAN, MIN_CALIBRATION_SPAN)
+}
 
 /// How far a calibration may correct an estimate, at each end.
 ///
@@ -274,6 +309,7 @@ impl Session {
             owed: Vec::new(),
             interrupted: None,
             retired_tool_ids: HashSet::new(),
+            sent_prefix: None,
         }
     }
 
@@ -298,10 +334,50 @@ impl Session {
         self.messages.clear();
         self.messages.push(summary);
         self.messages.extend(rest);
+        // Every message the tail kept was written after the ones just
+        // replaced, so its reasoning was bound to a history that is gone.
+        self.unbind_reasoning_from(0);
         // `drop` messages left and one arrived that no transcript will hold.
         // A summary of an earlier summary drops that one too; it was never
         // written, so it was never counted.
         self.summarized_away = (self.summarized_away + drop).saturating_sub(1);
+    }
+
+    /// Lets go of the Anthropic signatures on the reasoning in every message
+    /// from `from` on, and answers how many there were.
+    ///
+    /// For after an edit to the history. Anthropic's newer models check each
+    /// signed thinking block against everything sent before it, so an edit at
+    /// `from` invalidates every block after that point, and replaying one is a
+    /// 400 on Fable 5.2 and possibly on Opus, Sonnet and Haiku 5.5. Blocks
+    /// before `from` are still valid, and the API allows the trailing run to
+    /// be left out, so what's dropped is exactly what the edit broke. The
+    /// cost is that reasoning; the text stays for the screen and the
+    /// transcript. See [`Message::unbind_reasoning`].
+    pub fn unbind_reasoning_from(&mut self, from: usize) -> usize {
+        self.messages
+            .iter_mut()
+            .skip(from)
+            .map(Message::unbind_reasoning)
+            .sum()
+    }
+
+    /// Records what the next request opens with, and lets go of every
+    /// signature in the history when it differs from the last one.
+    ///
+    /// `fingerprint` covers the system prompt and the tool set. A change to
+    /// either is a change to what every signed thinking block was written
+    /// after: an instructions file edited between turns, memory saved, a tool
+    /// loaded on demand, an MCP server connecting. Answers how many were let
+    /// go.
+    pub fn note_prefix(&mut self, fingerprint: u64) -> usize {
+        let changed = self.sent_prefix.is_some_and(|before| before != fingerprint);
+        self.sent_prefix = Some(fingerprint);
+        if changed {
+            self.unbind_reasoning_from(0)
+        } else {
+            0
+        }
     }
 
     /// Adds one request's usage, against the model that served it.
@@ -330,9 +406,23 @@ impl Session {
     /// field, and a prompted-tools fallback can all leave it empty, and taking
     /// that at face value would say the entire prompt cost nothing.
     pub fn record_request(&mut self, input_tokens: u32, estimated_overhead: u32) {
+        self.record_request_within(input_tokens, estimated_overhead, None);
+    }
+
+    /// [`Self::record_request`], on a conversation whose messages have `room`
+    /// tokens of the window: the span calibration needs is sized to it. See
+    /// [`calibration_span`].
+    pub fn record_request_within(
+        &mut self,
+        input_tokens: u32,
+        estimated_overhead: u32,
+        room: Option<u32>,
+    ) {
         if input_tokens == 0 {
             return;
         }
+        let span = room.map(calibration_span);
+        let needed = span.unwrap_or(MIN_CALIBRATION_SPAN);
         let estimated_messages = self.estimated_tokens();
         // The earlier point is the last request, unless that one is too close
         // to this to measure from — two short rounds in a row — in which case
@@ -344,7 +434,7 @@ impl Session {
             .map(|last| {
                 let span = last.estimated_messages.abs_diff(estimated_messages);
                 match last.before {
-                    Some(older) if span < MIN_CALIBRATION_SPAN => older,
+                    Some(older) if span < needed => older,
                     _ => (last.input_tokens, last.estimated_messages),
                 }
             });
@@ -353,6 +443,7 @@ impl Session {
             estimated_messages,
             estimated_overhead,
             before,
+            span,
         });
     }
 
@@ -500,6 +591,9 @@ impl Session {
         let written = written_after(&self.messages, rules.writes_to);
 
         let mut trimmed = Trimmed::default();
+        // The earliest message cut, if any: every signed thinking block from
+        // there on was written after the result it now reads differently.
+        let mut first_edit: Option<usize> = None;
         // (rank, message, block, replacement, characters saved)
         let mut candidates: Vec<(u8, usize, usize, String, usize)> = Vec::new();
         for (index, message) in self.messages.iter_mut().enumerate().take(cutoff) {
@@ -538,6 +632,7 @@ impl Session {
                         // the most expensive block in it, not keeping the
                         // picture and shortening the caption.
                         content.replace_with_text(note);
+                        first_edit = Some(first_edit.map_or(index, |at| at.min(index)));
                     }
                     continue;
                 }
@@ -581,10 +676,14 @@ impl Session {
             {
                 content.replace_with_text(replacement);
             }
+            first_edit = Some(first_edit.map_or(index, |at| at.min(index)));
             let tokens = (saved / 4) as u32;
             trimmed.results += 1;
             trimmed.tokens_saved += tokens;
             estimate = estimate.saturating_sub(tokens);
+        }
+        if let Some(from) = first_edit {
+            self.unbind_reasoning_from(from);
         }
         trimmed
     }
@@ -1380,6 +1479,92 @@ mod tests {
         assert_eq!(body_of(&session.messages[3]), bulky());
     }
 
+    /// A call that thought first, the way Anthropic's newer models reply.
+    fn signed_call(id: &str, path: &str, signature: &str) -> Message {
+        let mut message = call(id, "read_file", path);
+        message.content.insert(
+            0,
+            ContentBlock::Thinking {
+                text: "weighing it".into(),
+                signature: Some(signature.into()),
+            },
+        );
+        message
+    }
+
+    fn signatures(session: &Session) -> Vec<Option<&str>> {
+        session
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Thinking { signature, .. } => Some(signature.as_deref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_lets_go_of_the_reasoning_written_after_it_and_only_that() {
+        let mut session = Session::new("m");
+        session.messages = vec![
+            signed_call("t1", "a.rs", "sig-before"),
+            result("t1", &bulky()),
+            signed_call("t2", "a.rs", "sig-after"),
+            result("t2", &bulky()),
+            Message::assistant("done"),
+        ];
+        assert!(!session.trim_tool_results(2, &reads).is_empty());
+        // Message 1 was cut. The block before it was written against what is
+        // still there; the one after it, against a result that now reads
+        // differently.
+        assert_eq!(signatures(&session), vec![Some("sig-before"), None]);
+    }
+
+    #[test]
+    fn nothing_cut_is_nothing_let_go() {
+        let mut session = Session::new("m");
+        session.messages = vec![
+            signed_call("t1", "a.rs", "sig-1"),
+            result("t1", "short"),
+            signed_call("t2", "b.rs", "sig-2"),
+            result("t2", "short"),
+            Message::assistant("done"),
+        ];
+        assert!(session.trim_tool_results(2, &reads).is_empty());
+        assert_eq!(signatures(&session), vec![Some("sig-1"), Some("sig-2")]);
+    }
+
+    #[test]
+    fn a_summary_lets_go_of_the_reasoning_in_the_tail_it_keeps() {
+        let mut session = Session::new("m");
+        session.messages = vec![
+            signed_call("t1", "a.rs", "sig-1"),
+            result("t1", "short"),
+            signed_call("t2", "b.rs", "sig-2"),
+            result("t2", "short"),
+        ];
+        session.summarize_front(2, Message::user("what happened so far"));
+        assert_eq!(signatures(&session), vec![None]);
+        // The reasoning itself is still there to read.
+        assert!(matches!(
+            &session.messages[1].content[0],
+            ContentBlock::Thinking { text, .. } if text == "weighing it"
+        ));
+    }
+
+    #[test]
+    fn a_changed_prefix_lets_go_of_every_signature() {
+        let mut session = Session::new("m");
+        session.messages = vec![signed_call("t1", "a.rs", "sig-1"), result("t1", "short")];
+        // The first request sets it; the same one again changes nothing.
+        assert_eq!(session.note_prefix(7), 0);
+        assert_eq!(session.note_prefix(7), 0);
+        assert_eq!(signatures(&session), vec![Some("sig-1")]);
+        assert_eq!(session.note_prefix(8), 1);
+        assert_eq!(signatures(&session), vec![None]);
+    }
+
     #[test]
     fn a_different_input_is_not_a_repeat() {
         let mut session = Session::new("m");
@@ -1820,6 +2005,7 @@ mod tests {
             estimated_messages: estimated,
             estimated_overhead: 0,
             before: None,
+            span: None,
         });
         assert_eq!(session.calibration(), 1.0);
     }
@@ -1863,6 +2049,38 @@ mod tests {
         // when the anchor is the thing that is off.
         session.record_request(estimated / 2 + 300, 300);
         assert_eq!(session.calibration(), CALIBRATION_BOUNDS.0);
+    }
+
+    #[test]
+    fn a_small_window_calibrates_from_the_span_it_can_reach() {
+        // The 8k shape the evals ended on: about 3,500 tokens of tool schemas
+        // and system prompt, misestimated a little, a short request, then a
+        // read of a file of numbers the backend counts at 2.3 tokens for each
+        // one estimated. The messages have about 2,600 tokens of room, so the
+        // step between the two readings is under the fixed 2,000 a large
+        // window waits for, and the reading was thrown away.
+        const DENSITY: f32 = 2.3;
+        let (anchor, real) = (3_500, 3_900);
+        let reading = |room: Option<u32>| {
+            let mut session = sized(100);
+            let early = session.estimated_tokens();
+            session.record_request_within((early as f32 * DENSITY) as u32 + real, anchor, room);
+            session.push(Message::user("7".repeat(1_400 * 4)));
+            let later = session.estimated_tokens();
+            session.record_request_within((later as f32 * DENSITY) as u32 + real, anchor, room);
+            session.calibration()
+        };
+
+        assert_eq!(reading(None), 1.0, "a large window still waits for 2,000");
+        let small = reading(Some(2_600));
+        assert!((small - DENSITY).abs() < 0.05, "{small}");
+    }
+
+    #[test]
+    fn the_span_scales_with_the_room_between_its_bounds() {
+        assert_eq!(calibration_span(2_600), 650);
+        assert_eq!(calibration_span(200), MIN_SMALL_SPAN);
+        assert_eq!(calibration_span(150_000), MIN_CALIBRATION_SPAN);
     }
 
     #[test]

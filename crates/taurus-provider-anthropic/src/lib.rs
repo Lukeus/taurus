@@ -123,6 +123,31 @@ impl Thinking {
     }
 }
 
+/// How long a prompt cache entry lives once written.
+///
+/// Five minutes is the API's default and costs 1.25 times a fresh read to
+/// write. An hour costs twice. Five minutes is gone by the time somebody has
+/// read a long answer and typed the next message, or while one long command
+/// runs, and then the next request writes the whole conversation again: on a
+/// window kept near 200k that's the dearest request of the turn, every turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheTtl {
+    /// Sent as the bare `{"type": "ephemeral"}`, which every route accepts.
+    #[default]
+    FiveMinutes,
+    /// `"ttl": "1h"` on every breakpoint. See [`MessagesBody::set_cache_ttl`].
+    OneHour,
+}
+
+impl CacheTtl {
+    fn to_wire(self) -> Option<&'static str> {
+        match self {
+            Self::FiveMinutes => None,
+            Self::OneHour => Some("1h"),
+        }
+    }
+}
+
 pub struct AnthropicProvider {
     id: String,
     base_url: String,
@@ -134,6 +159,7 @@ pub struct AnthropicProvider {
     client: http::Client,
     capabilities: AnthropicCapabilities,
     thinking: Thinking,
+    cache_ttl: CacheTtl,
     /// Models the config named. Non-empty means `/v1/models` is never listed,
     /// which is what a gateway with no listing route needs.
     models: Vec<String>,
@@ -187,6 +213,7 @@ impl AnthropicProvider {
             client: new_client(),
             capabilities: AnthropicCapabilities::default(),
             thinking: Thinking::default(),
+            cache_ttl: CacheTtl::default(),
             models: Vec::new(),
             probed: Arc::new(RwLock::new(HashMap::new())),
             output_caps: Arc::new(RwLock::new(HashMap::new())),
@@ -203,6 +230,13 @@ impl AnthropicProvider {
 
     pub fn with_thinking(mut self, thinking: Thinking) -> Self {
         self.thinking = thinking;
+        self
+    }
+
+    /// How long the prompt cache keeps what each request writes. See
+    /// [`CacheTtl`].
+    pub fn with_cache_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.cache_ttl = ttl;
         self
     }
 
@@ -418,7 +452,10 @@ impl Provider for AnthropicProvider {
         cancel: CancellationToken,
     ) -> Result<StopReason> {
         let cap = self.output_caps.read().await.get(&request.model).copied();
-        let body = MessagesBody::from_request(&request, self.thinking.to_wire(), cap);
+        let mut body = MessagesBody::from_request(&request, self.thinking.to_wire(), cap);
+        if let Some(ttl) = self.cache_ttl.to_wire() {
+            body.set_cache_ttl(ttl);
+        }
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(StopReason::Canceled),

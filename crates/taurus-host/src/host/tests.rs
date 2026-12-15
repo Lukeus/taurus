@@ -156,6 +156,8 @@ fn keyed_provider(id: &str, base_url: &str) -> ProviderConfig {
         thinking: None,
         wire_api: None,
         reasoning_effort: None,
+        prompt_cache_key: None,
+        cache_ttl: None,
     }
 }
 

@@ -571,6 +571,57 @@ fn fits_to_summarize(session: &Session, older: &[Message], room: u32) -> Vec<Mes
 /// What stands in for a picture the current model cannot read.
 const IMAGE_OMITTED: &str = "[an image was attached here; this model cannot read images]";
 
+/// What a model is told when its reply reached the output limit before it
+/// called anything. See the loop in `Agent::run_turn`.
+const CUT_OFF_PROSE: &str = "Your last reply reached its output limit and was cut off before you \
+called a tool, so nothing happened. Don't write plans or file contents out in prose. Make the \
+next tool call now, and change files with edit_file a small piece at a time.";
+
+/// The least of a cut-off reply that is kept, in bytes: enough to show what
+/// it was doing.
+const MIN_CUT_OFF_KEPT: usize = 1_000;
+
+/// Shortens the reply just pushed, if it was prose cut off at the output
+/// limit and is more than the window can hold beside the prompt.
+///
+/// Left whole, it's the next request's problem: on an 8k window a 3,500-token
+/// reply is more than the room compaction has, and the turn ended on that
+/// instead. The start is kept, at most half of `room` like a tool result, and
+/// any reasoning blocks go with the rest: they belong to a reply that did
+/// nothing, and a signed one can't be cut.
+fn shorten_cut_off_reply(session: &mut Session, room: u32) {
+    let Some(last) = session.messages.last_mut() else {
+        return;
+    };
+    if last.role != Role::Assistant {
+        return;
+    }
+    let keep = ((room / 2) as usize * 4).max(MIN_CUT_OFF_KEPT);
+    let text = last.text();
+    let only_text = matches!(last.content.as_slice(), [ContentBlock::Text { .. }]);
+    if only_text && text.len() <= keep {
+        return;
+    }
+    let mut end = keep.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let shortened = if text.trim().is_empty() {
+        // Cut off while reasoning: there's no answer to keep the start of,
+        // and an empty text block is a request some APIs refuse.
+        "[cut off at the output limit while reasoning]".to_string()
+    } else if end < text.len() {
+        format!(
+            "{}\n\n[cut off at the output limit; {} more bytes not kept]",
+            &text[..end],
+            text.len() - end
+        )
+    } else {
+        text
+    };
+    *last = Message::new(Role::Assistant, vec![ContentBlock::text(shortened)]);
+}
+
 /// The answer to a call the reply's output limit cut off. See
 /// [`Agent::execute_one`].
 const CUT_OFF_CALL: &str = "This call was cut off: your reply reached its output limit while you \
@@ -683,6 +734,9 @@ pub struct Agent {
     /// What a reply that failed partway had already put on screen, held for
     /// the turn to write down. See [`Agent::keep_cut_off`].
     cut_off: std::sync::Mutex<Option<Message>>,
+    /// The plan as this turn last wrote it into the history, when it had to.
+    /// See [`Agent::keep_sent_plan`].
+    written_plan: std::sync::Mutex<Option<String>>,
     /// What requests that failed part-way had already been billed for. Kept
     /// so the turn can count it: Anthropic reports a request's input when the
     /// stream opens, and a request that dies after that is paid for whether
@@ -736,6 +790,7 @@ impl Agent {
             deferred: std::sync::OnceLock::new(),
             planning: false,
             cut_off: std::sync::Mutex::new(None),
+            written_plan: std::sync::Mutex::new(None),
             lost_usage: std::sync::Mutex::new(TokenUsage::default()),
         }
     }
@@ -1126,6 +1181,9 @@ impl Agent {
         // Whether a turn that could end through a tool — a delegate's
         // `finish` — has been asked to, having tried to stop in prose.
         let mut report_nudged = false;
+        // Whether a reply that hit its output limit before calling anything
+        // has been told so. See `CUT_OFF_PROSE`.
+        let mut cut_off_nudged = false;
         // Only read under `ContextStrategy::Relay`; see `crate::relay`.
         let mut relay = crate::relay::Relay::new(request);
 
@@ -1190,6 +1248,7 @@ impl Agent {
                 .await;
             let _ = ui.send(UiEvent::IterationStarted { iteration }).await;
 
+            self.check_prefix(session).await;
             let answered = match self.stream_once(session, &ui).await {
                 Ok(answer) => Ok(answer),
                 // The estimate runs a request behind what the backend counts,
@@ -1222,7 +1281,29 @@ impl Agent {
                             shrink,
                         )
                         .await;
+                    self.check_prefix(session).await;
                     self.stream_once(session, &ui).await
+                }
+                // Something before a signed thinking block changed since the
+                // block was written, and Anthropic won't take it back: on Fable
+                // 5.2 that is every account, on the 5.5 models it may be. The
+                // same body fails on every retry. The history without its
+                // signatures is accepted, so it is sent once more like that,
+                // and the session keeps it that way. Unrecorded, the next
+                // request would carry the refused blocks again. What's lost is
+                // the earlier reasoning, not the turn.
+                Err(AgentError::Provider(error)) if error.is_thinking_unbound() => {
+                    let unbound = session.unbind_reasoning_from(0);
+                    warn!(
+                        %error,
+                        unbound,
+                        "a replayed thinking block was refused; retrying without signatures"
+                    );
+                    if unbound == 0 {
+                        Err(error.into())
+                    } else {
+                        self.stream_once(session, &ui).await
+                    }
                 }
                 Err(error) => Err(error),
             };
@@ -1233,11 +1314,19 @@ impl Agent {
                     return Err(error);
                 }
             };
+            // Before the estimate below, which is then of the plan that was
+            // counted too.
+            self.keep_sent_plan(session, &assistant).await;
             total.add(&usage);
             // Before the answer is pushed: what the provider counted is what
             // was sent, and the estimate it is paired with has to be of the
             // same messages. See `Session::record_request`.
-            session.record_request(usage.input_tokens, self.request_overhead(&session.messages));
+            let room = self.room_tokens(session).await;
+            session.record_request_within(
+                usage.input_tokens,
+                self.request_overhead(&session.messages),
+                room,
+            );
             session.add_usage(self.provider.id(), &session.model.clone(), usage);
 
             let has_tools = assistant.has_tool_use();
@@ -1314,6 +1403,23 @@ impl Agent {
                     }
                 }
 
+                // Cut off, not finished. A small model that narrates a plan
+                // or writes a file out in prose runs into its output limit
+                // with nothing called, and that used to end the turn on half
+                // a sentence. Measured on a 9B model at 8k: two compat-config
+                // trials in five, each with 3,500 tokens of prose and no edit.
+                // Once per turn it's told, with the prose cut back to what the
+                // window can hold beside the prompt, and the turn goes on.
+                if stop == StopReason::MaxTokens && !cut_off_nudged {
+                    cut_off_nudged = true;
+                    info!("the reply reached its output limit before calling anything");
+                    if let Some(room) = self.room_tokens(session).await {
+                        shorten_cut_off_reply(session, room);
+                    }
+                    session.push(Message::user(CUT_OFF_PROSE));
+                    continue;
+                }
+
                 // The model thinks it is done. If it changed files and never
                 // ran anything afterwards, it has not checked its own work —
                 // and being told to in the system prompt demonstrably does not
@@ -1369,8 +1475,8 @@ impl Agent {
             } = self
                 .run_tool_calls(
                     &assistant,
+                    self.tool_budget(session).await,
                     stop == StopReason::MaxTokens,
-                    &session.model,
                     &ui,
                     pending,
                     spent,
@@ -1943,20 +2049,116 @@ impl Agent {
     /// marked point would otherwise mark the plan itself, which no later
     /// request carries. So this answers how many blocks it added, for
     /// [`ChatRequest::volatile_tail`].
+    ///
+    /// Except when the history already holds this same plan, written there by
+    /// [`Agent::keep_sent_plan`]: the model has it, and sending it again
+    /// would be a second copy of it for nothing.
     fn append_plan(&self, messages: &mut Vec<Message>) -> usize {
-        let reminder = self.plan.as_ref().and_then(|board| board.reminder());
-        // One block rather than two, so the tail is still one block long.
-        let plan = match (reminder, self.planning) {
-            (None, false) => return 0,
-            (Some(plan), false) => plan,
-            (None, true) => PLANNING_NOTE.to_string(),
-            (Some(plan), true) => format!("{plan}\n\n{PLANNING_NOTE}"),
+        let Some(plan) = self.plan_tail() else {
+            return 0;
         };
+        if self.written_plan_is(&plan) {
+            return 0;
+        }
         // Onto the last message rather than after it. Every request is built
         // with a user message last — the person's turn, a round of tool
         // results, or a nudge — and a second one beside it is a shape some of
         // these APIs reject outright.
         append_to_tail(messages, plan)
+    }
+
+    /// What [`Agent::append_plan`] puts at the end of a request, if anything.
+    fn plan_tail(&self) -> Option<String> {
+        let reminder = self.plan.as_ref().and_then(|board| board.reminder());
+        // One block rather than two, so the tail is still one block long.
+        match (reminder, self.planning) {
+            (None, false) => None,
+            (Some(plan), false) => Some(plan),
+            (None, true) => Some(PLANNING_NOTE.to_string()),
+            (Some(plan), true) => Some(format!("{plan}\n\n{PLANNING_NOTE}")),
+        }
+    }
+
+    fn written_plan_is(&self, plan: &str) -> bool {
+        self.written_plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(plan)
+    }
+
+    /// Writes the plan the last request carried into the history, when the
+    /// reply to it was reasoning Anthropic signed.
+    ///
+    /// The plan rides on a copy of the request and is never in the session,
+    /// so the next request doesn't carry it where this one did. For most
+    /// backends that costs one cached block. For Anthropic's newer models it
+    /// is an edit: a signed thinking block is checked against everything that
+    /// was sent before it, the plan included, and a later request without the
+    /// plan there is a 400 on Fable 5.2, on every round that had a plan. So
+    /// once a reply is bound to it, the plan goes into the session exactly
+    /// where it was sent, and the history then matches what the API saw.
+    ///
+    /// Only then. A small local model never signs anything, and keeps the plan
+    /// at the tail where it reads it best. Called before the reply is pushed,
+    /// while the message the plan was sent on is still the last one.
+    ///
+    /// Kept out of the transcript. That message is written down first, as it
+    /// was before the plan went onto it, because the window shows every text
+    /// block of a reopened user message as something the person said. A
+    /// conversation reopened from disk is refused once for the difference;
+    /// see "A resumed Anthropic conversation is refused once" in
+    /// docs/known-gaps.md.
+    async fn keep_sent_plan(&self, session: &mut Session, reply: &Message) {
+        if !reply.has_bound_reasoning() {
+            return;
+        }
+        let Some(plan) = self.plan_tail() else {
+            return;
+        };
+        if self.written_plan_is(&plan) {
+            return;
+        }
+        self.persist(session).await;
+        append_to_tail(&mut session.messages, plan.clone());
+        *self.written_plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(plan);
+    }
+
+    /// What every request in this conversation opens with, as one number: the
+    /// system prompt and the tools the next request will carry. See
+    /// [`Session::note_prefix`].
+    ///
+    /// The tools as a set, because Anthropic compares them that way and order
+    /// alone changes nothing it checks.
+    async fn prefix_fingerprint(&self, session: &Session) -> u64 {
+        use std::hash::{Hash, Hasher};
+        // As `build_request` decides it, so the tools are the ones it sends.
+        if let Ok(caps) = self.provider.capabilities(&session.model).await {
+            self.settle_deferral(self.working_window(caps.context_length));
+        }
+        let mut tools: Vec<String> = self
+            .request_tools(&session.messages)
+            .iter()
+            .map(|tool| serde_json::to_string(tool).unwrap_or_else(|_| tool.name.clone()))
+            .collect();
+        tools.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.config.system_prompt.hash(&mut hasher);
+        tools.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Lets go of the history's signatures when what the conversation opens
+    /// with has changed since the last request. Before every request.
+    async fn check_prefix(&self, session: &mut Session) {
+        let fingerprint = self.prefix_fingerprint(session).await;
+        let unbound = session.note_prefix(fingerprint);
+        if unbound > 0 {
+            info!(
+                unbound,
+                "the system prompt or tools changed; replaying no earlier signed reasoning"
+            );
+        }
     }
 
     /// Writes down what a failed reply had already shown, marked as cut off.
@@ -1996,23 +2198,12 @@ impl Agent {
     async fn run_tool_calls(
         &self,
         assistant: &Message,
+        budget: OutputBudget,
         cut_off: bool,
-        model: &str,
         ui: &mpsc::Sender<UiEvent>,
         background: &Arc<Pending>,
         spent: &Arc<std::sync::Mutex<Spend>>,
     ) -> RoundResults {
-        // Once per round rather than per call, and cached by every adapter, so
-        // after the first turn this is a map lookup. A window that cannot be
-        // had leaves the budget unknown, where every cap is the constant it was
-        // before any of this — a failed lookup must not silently shrink what
-        // tools may answer with.
-        let budget = self
-            .provider
-            .capabilities(model)
-            .await
-            .map(|caps| OutputBudget::for_window(self.working_window(caps.context_length)))
-            .unwrap_or_else(|_| OutputBudget::unknown());
         let calls: Vec<ToolCall> = assistant
             .tool_uses()
             .map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone()))
@@ -2289,6 +2480,41 @@ impl Agent {
             }
         }
         checked
+    }
+
+    /// Tokens the conversation may hold once the reply reserve, the system
+    /// prompt and the tools are paid for: the same `budget - overhead`
+    /// compaction keeps the messages within. `None` when the window can't be
+    /// had.
+    async fn room_tokens(&self, session: &Session) -> Option<u32> {
+        let caps = self.provider.capabilities(&session.model).await.ok()?;
+        let window = self.working_window(caps.context_length);
+        Some(
+            window
+                .saturating_sub(self.reply_reserve(window))
+                .saturating_sub(self.request_overhead(&session.messages)),
+        )
+    }
+
+    /// What each tool answer this round may come to. See [`OutputBudget`].
+    ///
+    /// Bounded by the room left as well as the window: without it a small
+    /// window's read was sized against all of the window, when half of it
+    /// was already spent before the first message.
+    async fn tool_budget(&self, session: &Session) -> OutputBudget {
+        // Once per round rather than per call, and cached by every adapter, so
+        // after the first turn this is a map lookup. A window that cannot be
+        // had leaves the budget unknown, where every cap is the constant it was
+        // before any of this — a failed lookup must not silently shrink what
+        // tools may answer with.
+        let Ok(caps) = self.provider.capabilities(&session.model).await else {
+            return OutputBudget::unknown();
+        };
+        let budget = OutputBudget::for_window(self.working_window(caps.context_length));
+        match self.room_tokens(session).await {
+            Some(room) => budget.with_room(room),
+            None => budget,
+        }
     }
 
     /// This turn's tool context, bound to one call so anything it reports lands
@@ -2571,7 +2797,15 @@ impl Agent {
         // than meant on a code-heavy session, which then failed the tail check
         // as too large on its own, or fit by a sliver and was summarized again
         // every round.
-        let keep_tokens = ((budget / 2) as f32 / session.calibration()) as u32;
+        //
+        // Half of what the messages may hold, not half the budget: the system
+        // prompt and the tools are paid for first. On a large window that's a
+        // rounding error; at 8k they come to about half the budget, and a tail
+        // of half the budget then could not fit beside them however well the
+        // head was summarized — the turn ended saying so. By here `overhead`
+        // is under `budget`, or the check above returned.
+        let keep_tokens =
+            ((budget.saturating_sub(overhead) / 2) as f32 / session.calibration()) as u32;
         let (_, kept) =
             split_for_compaction(&session.messages, self.kept_messages(window), keep_tokens);
         // Down to a low-water mark rather than to the budget: each cut edits

@@ -64,6 +64,32 @@ impl MessagesBody {
     }
 }
 
+impl MessagesBody {
+    /// Sets `ttl` on every cache breakpoint the conversion placed.
+    ///
+    /// All of them, not only the system prompt's: the API requires a longer
+    /// entry to come before a shorter one, and the history's entries are the
+    /// ones a pause between turns lets lapse. A write past the newest round is
+    /// only that round's tokens, so the dearer write costs little, and a read
+    /// after a ten-minute pause is the whole conversation at a tenth.
+    pub fn set_cache_ttl(&mut self, ttl: &str) {
+        let blocks = self
+            .system
+            .iter_mut()
+            .chain(self.messages.iter_mut().map(|m| &mut m["content"]))
+            .filter_map(serde_json::Value::as_array_mut)
+            .flatten();
+        for block in blocks {
+            if let Some(mark) = block
+                .get_mut("cache_control")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                mark.insert("ttl".into(), serde_json::json!(ttl));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ModelsResponse {
     #[serde(default, deserialize_with = "taurus_provider::null_as_default")]
@@ -318,6 +344,58 @@ mod tests {
             serde_json::from_str(r#"{"id":"m","max_input_tokens":200000,"max_tokens":8192}"#)
                 .unwrap();
         assert_eq!(entry.max_tokens, Some(8_192));
+    }
+
+    #[test]
+    fn a_cache_ttl_reaches_every_breakpoint_and_nothing_else() {
+        use taurus_provider::Message;
+        let mut request = ChatRequest::new(
+            "claude-opus-5",
+            vec![
+                Message::user("first"),
+                Message::assistant("one"),
+                Message::user("second"),
+                Message::assistant("two"),
+                Message::user("third"),
+            ],
+        );
+        request.system = Some("be brief".into());
+
+        let plain = serde_json::to_value(MessagesBody::from_request(&request, None, None)).unwrap();
+        let mut body = MessagesBody::from_request(&request, None, None);
+        body.set_cache_ttl("1h");
+        let long = serde_json::to_value(&body).unwrap();
+
+        let marks = |json: &serde_json::Value| {
+            let mut marks = Vec::new();
+            let mut walk = |blocks: &serde_json::Value| {
+                for block in blocks.as_array().into_iter().flatten() {
+                    marks.push(block.get("cache_control").cloned());
+                }
+            };
+            walk(&json["system"]);
+            for message in json["messages"].as_array().unwrap() {
+                walk(&message["content"]);
+            }
+            marks
+        };
+        let (before, after) = (marks(&plain), marks(&long));
+        assert_eq!(before.len(), after.len());
+        let mut marked = 0;
+        for (before, after) in before.iter().zip(&after) {
+            match (before, after) {
+                (None, None) => {}
+                (Some(before), Some(after)) => {
+                    marked += 1;
+                    assert!(before.get("ttl").is_none(), "{before}");
+                    assert_eq!(after["type"], "ephemeral");
+                    assert_eq!(after["ttl"], "1h");
+                }
+                _ => panic!("a mark was added or lost: {before:?} -> {after:?}"),
+            }
+        }
+        // The system prompt, the end of the history, and the previous end.
+        assert_eq!(marked, 3);
     }
 
     #[test]
