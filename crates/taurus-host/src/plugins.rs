@@ -756,6 +756,26 @@ pub fn load(root: &Path, scope: Scope, workspace: Option<&Path>) -> Plugin {
         let parsed = std::fs::read_to_string(&file)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        // Claude Code's mods list TypeScript modules in the same file as its
+        // hooks. They change Claude Code's own interface, so they're named
+        // here rather than run, and a file holding only them isn't a broken
+        // hooks file.
+        let modules = parsed
+            .as_ref()
+            .and_then(|value| value.get("modules"))
+            .is_some();
+        if modules {
+            unsupported.push(Unsupported {
+                part: format!("{}: modules", relative(root, &file)),
+                reason: "they're modules that extend Claude Code's own interface, \
+                         and Taurus doesn't load them"
+                    .into(),
+            });
+        }
+        if modules && parsed.as_ref().is_some_and(|value| value.get("hooks").is_none()) {
+            taurus_hook_files.push(file);
+            continue;
+        }
         match parsed {
             Some(value) if taurus_hooks::dialect::is_foreign(&value) => {
                 let translated = taurus_hooks::dialect::translate(&value);
@@ -1424,11 +1444,11 @@ pub fn check_name(name: &str) -> Result<(), String> {
              so it has to be lowercase letters, digits and hyphens, starting with a letter"
         ));
     }
-    let reserved = ["claude", "anthropic", "claude-code"].contains(&name)
-        || ["claude-", "anthropic-", "anthropics-"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix));
-    if reserved {
+    // Only the bare names, so nothing passes itself off as Claude Code itself.
+    // A prefix isn't reserved: Anthropic's own marketplace ships
+    // `claude-security`, `claude-md-management` and others, and Claude Code
+    // installs them.
+    if ["claude", "anthropic", "claude-code"].contains(&name) {
         return Err(format!(
             "the plugin name \"{name}\" is reserved by Claude Code, so a plugin can't use it"
         ));
@@ -1826,7 +1846,7 @@ mod tests {
     fn a_new_plugin_needs_a_usable_name_and_a_free_folder() {
         let _home = isolated_home();
         assert!(scaffold("My Kit", "", Scope::Global, None).is_err());
-        assert!(scaffold("claude-tools", "", Scope::Global, None).is_err());
+        assert!(scaffold("claude-code", "", Scope::Global, None).is_err());
         scaffold("kit", "", Scope::Global, None).unwrap();
         let err = scaffold("kit", "", Scope::Global, None).unwrap_err();
         assert!(err.contains("already a plugin folder"), "{err}");
@@ -2001,8 +2021,12 @@ mod tests {
         for bad in ["Ops", "ops_tools", "2ops", "ops.tools", ""] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
-        let reserved = check_name("claude-helpers").unwrap_err();
+        let reserved = check_name("claude-code").unwrap_err();
         assert!(reserved.contains("reserved"), "{reserved}");
+        // Anthropic's own plugins are named this way, and Claude Code installs them.
+        for theirs in ["claude-security", "claude-md-management", "anthropic-tools"] {
+            assert!(check_name(theirs).is_ok(), "{theirs}");
+        }
 
         let _home = isolated_home();
         let root = dir(Scope::Global, None).unwrap().join("x");
@@ -2083,6 +2107,44 @@ mod tests {
             plugin.summary.unsupported[0].part,
             "hooks/hooks.json: SessionStart"
         );
+    }
+
+    #[test]
+    fn a_hooks_file_of_claude_code_modules_is_named_not_refused() {
+        let _home = isolated_home();
+        // As Anthropic's theme-examples plugin has it.
+        let themes = dir(Scope::Global, None).unwrap().join("themes");
+        write(
+            &themes,
+            &[("hooks/hooks.json", r#"{ "modules": ["./register.tsx"] }"#)],
+        );
+        // Modules beside hooks: the hooks still run.
+        let both = dir(Scope::Global, None).unwrap().join("both");
+        write(
+            &both,
+            &[(
+                "hooks/hooks.json",
+                r#"{"modules": ["./ui.tsx"], "hooks": {"PreToolUse": [{"matcher": "Bash",
+                    "hooks": [{"type": "command", "command": "check"}]}]}}"#,
+            )],
+        );
+        let found = installed(None);
+        for plugin in &found {
+            assert!(!plugin.refuses(), "{:?}", plugin.summary.problems);
+            assert!(
+                plugin.summary.problems.is_empty(),
+                "{:?}",
+                plugin.summary.problems
+            );
+            assert_eq!(
+                plugin.summary.unsupported[0].part,
+                "hooks/hooks.json: modules"
+            );
+            assert_eq!(plugin.hook_files().len(), 1);
+        }
+        let by_name = |n: &str| found.iter().find(|p| p.name() == n).unwrap();
+        assert!(by_name("themes").summary.hooks.is_empty());
+        assert_eq!(by_name("both").summary.hooks, ["PreToolUse#1"]);
     }
 
     #[test]

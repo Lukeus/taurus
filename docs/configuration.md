@@ -856,8 +856,9 @@ and agent files named `<agent>.agent.md`.
 
 Only `name` is required in the manifest, and the manifest itself is optional:
 a folder without one is named after itself. A name is lowercase letters,
-digits and hyphens, starting with a letter, and can't be one Claude Code
-reserves (`claude-…`, `anthropic-…`).
+digits and hyphens, starting with a letter, and can't be `claude`,
+`anthropic` or `claude-code`. A name that only starts with one, like
+`claude-security`, is fine: Anthropic's own plugins are named that way.
 
 Plugins live in `~/.taurus/plugins/` (yours) and a project's
 `.taurus/plugins/` (the project's). Install one from a folder or a git URL:
@@ -990,6 +991,9 @@ to run them. Each is listed on the plugin by name, with why, rather than
 skipped in silence:
 
 - LSP servers, output styles, workflows, themes and monitors.
+- `modules` in a hooks file: TypeScript that extends Claude Code's own
+  interface. A hooks file that holds only `modules` isn't broken, and its
+  plugin loads.
 - `bin/`, which Claude Code puts on `PATH`. A plugin's servers and hooks can
   still name a program in it by path.
 - A plugin's own `settings.json`, `userConfig` (so `${user_config.…}` stays
