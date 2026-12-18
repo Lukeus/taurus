@@ -1295,7 +1295,7 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   Code's format, which Copilot also reads, has run against real Claude Code
   and Codex plugins.
 - `limit` **Parts of a Claude Code plugin have nothing here to run them.** Its LSP
-  servers (Taurus runs its own, from `lsp` in settings), output styles, workflows, themes, monitors, `bin/` on `PATH`, a
+  servers (Taurus runs its own, from `lsp` in settings), output styles, workflows, themes, monitors, UI `modules`, `bin/` on `PATH`, a
   plugin's own settings, `userConfig` and dependencies. Each is listed on the
   plugin by name, with why. A plugin's `commands/` aren't on that list: each
   file in them runs as a one-file skill named `plugin:file`, the way Claude
